@@ -401,6 +401,12 @@ function nearestZone(IF) {
 // priority as the main dailyRows model), reshaped into a flat, pickable list
 // for the "model after an actual session" schedule-entry option.
 const ACTIVITY_LIBRARY_DAYS = 180;
+// Seconds since local midnight from a "YYYY-MM-DDTHH:MM[:SS]" timestamp, or
+// null when it carries no time of day.
+function localStartSec(startDateLocal) {
+  const m = /^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(startDateLocal || "");
+  return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0)) : null;
+}
 function getActivityLibrary(stravaData, intervalsData) {
   const byDateStrava = {};
   for (const a of stravaData.activities) {
@@ -436,6 +442,12 @@ function getActivityLibrary(stravaData, intervalsData) {
         activityType: mapToActivityType(a.type),
         durationMin,
         startTime: /^\d{2}:\d{2}/.test((a.start_date_local || "").slice(11, 16)) ? a.start_date_local.slice(11, 16) : null,
+        // Wall-clock span (seconds since local midnight + elapsed incl. pauses),
+        // so matchDayActivities can tell a workout split into back-to-back
+        // recordings apart from two separate sessions. Strava entries cached
+        // before elapsed_time was stored fall back to moving_time.
+        startSec: localStartSec(a.start_date_local),
+        elapsedSec: a.elapsed_time || a.moving_time || 0,
         kcal: Math.round(kcal),
         intensityFactor: IF,
         zone: nearestZone(IF),
@@ -767,14 +779,46 @@ function plannedMatchKey(planned) {
 // heuristic can't also hand it to something else); present with `null` means
 // "confirmed no match" even if the heuristic would have guessed one; absent
 // entirely means "let the heuristic decide", the original behavior. A value
-// can also be an ARRAY of activity keys — this is the only way to express a
+// can also be an ARRAY of activity keys — the way to express a mixed-type
 // multi-part match (e.g. a "Triathlon" race entry actually showing up as a
-// separate swim/bike/run) since the auto heuristic only ever guesses a
-// single activity per planned item; a resolved pair's `actual` is then an
+// separate swim/bike/run), since the auto heuristic only groups same-type
+// back-to-back recordings (see below); a resolved pair's `actual` is then an
 // array too, which the calendar renders as a grouped cluster instead of one
 // chip. A single-element array collapses back to a plain object, same shape
 // as an ordinary one-to-one match, so callers only need to branch on
 // Array.isArray(actual) for the genuinely-grouped case.
+//
+// Before the auto guess runs, same-type activities recorded back to back
+// (the next one starting within BACK_TO_BACK_GAP_SEC of the previous one
+// ending, e.g. a run saved in two parts after a watch hiccup or a stop at a
+// light) are chained into one candidate: its duration is the sum of the
+// parts, and if it wins a planned item the pair's `actual` is the array of
+// parts, the same shape as a manual multi-activity match. Different types
+// are never chained, so a planned bike → run brick still matches each leg
+// on its own. Unmatched chains come back in `extras` split into their parts.
+const BACK_TO_BACK_GAP_SEC = 5 * 60;
+function groupBackToBackActivities(actuals) {
+  const timed = actuals.filter((a) => a.startSec != null).sort((a, b) => a.startSec - b.startSec);
+  const groups = actuals.filter((a) => a.startSec == null).map((a) => [a]);
+  const openByType = {}; // activityType -> the chain its latest activity ended
+  for (const a of timed) {
+    const chain = openByType[a.activityType];
+    const last = chain && chain[chain.length - 1];
+    const gap = last ? a.startSec - (last.startSec + (last.elapsedSec || last.durationMin * 60)) : null;
+    // A small negative gap tolerates rounding between devices; a real overlap
+    // (the same workout recorded twice) is not a continuation.
+    if (last && gap >= -60 && gap <= BACK_TO_BACK_GAP_SEC) {
+      chain.push(a);
+    } else {
+      const g = [a];
+      groups.push(g);
+      openByType[a.activityType] = g;
+    }
+  }
+  return groups.map((g) => g.length === 1 ? g[0] : {
+    group: g, activityType: g[0].activityType, durationMin: g.reduce((sum, x) => sum + x.durationMin, 0),
+  });
+}
 function matchDayActivities(plannedItems, actuals, overrides) {
   overrides = overrides || {};
   const byKey = {};
@@ -786,7 +830,7 @@ function matchDayActivities(plannedItems, actuals, overrides) {
     if (Array.isArray(forced)) forced.forEach((k) => claimed.add(k));
     else if (forced) claimed.add(forced);
   }
-  const remaining = actuals.filter((a) => !claimed.has(a.key));
+  const remaining = groupBackToBackActivities(actuals.filter((a) => !claimed.has(a.key)));
 
   const pairs = [];
   for (const planned of plannedItems) {
@@ -811,9 +855,9 @@ function matchDayActivities(plannedItems, actuals, overrides) {
       match = candidates[0];
       remaining.splice(remaining.indexOf(match), 1);
     }
-    pairs.push({ planned, actual: match, manual: false });
+    pairs.push({ planned, actual: match && match.group ? match.group : match, manual: false });
   }
-  return { pairs, extras: remaining };
+  return { pairs, extras: remaining.flatMap((c) => c.group || [c]) };
 }
 
 // Minimum real matched samples of a given (activityType, zone) before its

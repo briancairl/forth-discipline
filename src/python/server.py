@@ -1742,6 +1742,7 @@ class Handler(BaseHTTPRequestHandler):
                             "type": s.get("type"),
                             "start_date_local": s.get("start_date_local"),
                             "moving_time": s.get("moving_time"),
+                            "elapsed_time": s.get("elapsed_time"),
                             "kilojoules": s.get("kilojoules"),
                             "calories": detail.get("calories"),
                             "suffer_score": detail.get("suffer_score") or s.get("suffer_score"),
