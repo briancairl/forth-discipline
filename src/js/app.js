@@ -341,6 +341,10 @@
     return best.n;
   }
   const ACTIVITY_LIBRARY_DAYS = 180;
+  function localStartSec(startDateLocal) {
+    const m = /^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(startDateLocal || "");
+    return m ? +m[1] * 3600 + +m[2] * 60 + +(m[3] || 0) : null;
+  }
   function getActivityLibrary(stravaData, intervalsData) {
     const byDateStrava = {};
     for (const a of stravaData.activities) {
@@ -374,6 +378,12 @@
           activityType: mapToActivityType(a.type),
           durationMin,
           startTime: /^\d{2}:\d{2}/.test((a.start_date_local || "").slice(11, 16)) ? a.start_date_local.slice(11, 16) : null,
+          // Wall-clock span (seconds since local midnight + elapsed incl. pauses),
+          // so matchDayActivities can tell a workout split into back-to-back
+          // recordings apart from two separate sessions. Strava entries cached
+          // before elapsed_time was stored fall back to moving_time.
+          startSec: localStartSec(a.start_date_local),
+          elapsedSec: a.elapsed_time || a.moving_time || 0,
           kcal: Math.round(kcal),
           intensityFactor: IF,
           zone: nearestZone(IF)
@@ -646,6 +656,29 @@
   function plannedMatchKey(planned) {
     return planned.isRace ? `race:${planned.id}` : `session:${planned.id}`;
   }
+  const BACK_TO_BACK_GAP_SEC = 5 * 60;
+  function groupBackToBackActivities(actuals) {
+    const timed = actuals.filter((a) => a.startSec != null).sort((a, b) => a.startSec - b.startSec);
+    const groups = actuals.filter((a) => a.startSec == null).map((a) => [a]);
+    const openByType = {};
+    for (const a of timed) {
+      const chain = openByType[a.activityType];
+      const last = chain && chain[chain.length - 1];
+      const gap = last ? a.startSec - (last.startSec + (last.elapsedSec || last.durationMin * 60)) : null;
+      if (last && gap >= -60 && gap <= BACK_TO_BACK_GAP_SEC) {
+        chain.push(a);
+      } else {
+        const g = [a];
+        groups.push(g);
+        openByType[a.activityType] = g;
+      }
+    }
+    return groups.map((g) => g.length === 1 ? g[0] : {
+      group: g,
+      activityType: g[0].activityType,
+      durationMin: g.reduce((sum, x) => sum + x.durationMin, 0)
+    });
+  }
   function matchDayActivities(plannedItems, actuals, overrides) {
     overrides = overrides || {};
     const byKey = {};
@@ -656,7 +689,7 @@
       if (Array.isArray(forced)) forced.forEach((k) => claimed.add(k));
       else if (forced) claimed.add(forced);
     }
-    const remaining = actuals.filter((a) => !claimed.has(a.key));
+    const remaining = groupBackToBackActivities(actuals.filter((a) => !claimed.has(a.key)));
     const pairs = [];
     for (const planned of plannedItems) {
       const pk = plannedMatchKey(planned);
@@ -679,9 +712,9 @@
         match = candidates[0];
         remaining.splice(remaining.indexOf(match), 1);
       }
-      pairs.push({ planned, actual: match, manual: false });
+      pairs.push({ planned, actual: match && match.group ? match.group : match, manual: false });
     }
-    return { pairs, extras: remaining };
+    return { pairs, extras: remaining.flatMap((c) => c.group || [c]) };
   }
   const MIN_MATCHED_KCAL_SAMPLES = 2;
   const MATCHED_KCAL_LOOKBACK_DAYS = 120;
