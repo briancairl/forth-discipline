@@ -4236,13 +4236,16 @@
             })()
           );
         }
-        function actualChip(actual, matched, i, manual) {
+        function actualChip(actual, matched, i, manual, parts) {
           const color = ACTIVITY_COLORS[actual.activityType] || dim;
+          const status = `${matched ? "matched to the plan" : "not on the schedule"}${manual ? " \xB7 manually corrected" : ""}`;
+          const title = parts ? `${actual.activityType} \xB7 ${actual.durationMin}min \xB7 ${Math.round(actual.kcal)} kcal \xB7 ${parts.length} back-to-back sessions \xB7 ${status}
+` + parts.map((a) => `\u2022 ${a.startTime ? `${fmtStartTime(a.startTime)} \xB7 ` : ""}${a.name} \xB7 ${a.durationMin}min \xB7 ${Math.round(a.kcal)} kcal`).join("\n") : `${actual.name} \xB7 ${actual.activityType} \xB7 ${actual.durationMin}min \xB7 ${status}`;
           return /* @__PURE__ */ React.createElement(
             "div",
             {
               key: `a${i}`,
-              title: `${actual.name} \xB7 ${actual.activityType} \xB7 ${actual.durationMin}min${matched ? " \xB7 matched to the plan" : " \xB7 not on the schedule"}${manual ? " \xB7 manually corrected" : ""}`,
+              title,
               style: {
                 border: `1px solid ${color}`,
                 color,
@@ -4265,6 +4268,14 @@
           );
         }
         function actualChipGroup(actuals, i, manual) {
+          if (actuals.every((a) => a.activityType === actuals[0].activityType)) {
+            const combined = {
+              activityType: actuals[0].activityType,
+              durationMin: actuals.reduce((sum, a) => sum + a.durationMin, 0),
+              kcal: actuals.reduce((sum, a) => sum + a.kcal, 0)
+            };
+            return actualChip(combined, true, `g${i}`, manual, actuals);
+          }
           return /* @__PURE__ */ React.createElement("div", { key: `ag${i}`, style: {
             display: "flex",
             flexDirection: "column",

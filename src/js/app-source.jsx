@@ -5566,11 +5566,18 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             // apart from "actual" (outline) even before reading either chip —
             // the checkmark then further distinguishes a real match from an
             // extra, unscheduled activity that just happens to share a slot.
-            function actualChip(actual, matched, i, manual) {
+            // `parts`: the separate recordings a combined chip stands for
+            // (see actualChipGroup), listed one per line in its tooltip.
+            function actualChip(actual, matched, i, manual, parts) {
               const color = ACTIVITY_COLORS[actual.activityType] || dim;
+              const status = `${matched ? "matched to the plan" : "not on the schedule"}${manual ? " · manually corrected" : ""}`;
+              const title = parts
+                ? `${actual.activityType} · ${actual.durationMin}min · ${Math.round(actual.kcal)} kcal · ${parts.length} back-to-back sessions · ${status}\n`
+                  + parts.map((a) => `• ${a.startTime ? `${fmtStartTime(a.startTime)} · ` : ""}${a.name} · ${a.durationMin}min · ${Math.round(a.kcal)} kcal`).join("\n")
+                : `${actual.name} · ${actual.activityType} · ${actual.durationMin}min · ${status}`;
               return (
                 <div key={`a${i}`}
-                  title={`${actual.name} · ${actual.activityType} · ${actual.durationMin}min${matched ? " · matched to the plan" : " · not on the schedule"}${manual ? " · manually corrected" : ""}`}
+                  title={title}
                   style={{
                     border: `1px solid ${color}`,
                     color,
@@ -5592,12 +5599,24 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                 </div>
               );
             }
-            // A multi-part match (e.g. a "Triathlon" race grouped into its
-            // separate swim/bike/run activities) renders each real activity
-            // as its own normal actualChip, wrapped in a dashed container so
-            // the coupling reads as "these N activities together are the one
-            // planned item," not N unrelated extra activities.
+            // A multi-part match of one activity type (e.g. a run saved in
+            // two parts, auto-grouped by matchDayActivities) is one session:
+            // a single chip with the summed time and burn, the separate
+            // recordings listed in its tooltip. A mixed-type match (e.g. a
+            // "Triathlon" race grouped into its separate swim/bike/run)
+            // renders each real activity as its own normal actualChip,
+            // wrapped in a dashed container so the coupling reads as "these
+            // N activities together are the one planned item," not N
+            // unrelated extra activities.
             function actualChipGroup(actuals, i, manual) {
+              if (actuals.every((a) => a.activityType === actuals[0].activityType)) {
+                const combined = {
+                  activityType: actuals[0].activityType,
+                  durationMin: actuals.reduce((sum, a) => sum + a.durationMin, 0),
+                  kcal: actuals.reduce((sum, a) => sum + a.kcal, 0),
+                };
+                return actualChip(combined, true, `g${i}`, manual, actuals);
+              }
               return (
                 <div key={`ag${i}`} style={{
                   display: "flex", flexDirection: "column", gap: 2,
