@@ -2752,6 +2752,11 @@ function App() {
         @media (max-width: 700px) {
           .cal-chip-text { display: none; }
           .cal-chip-emoji { display: inline; }
+          .cal-month { grid-template-columns: repeat(7, minmax(0, 1fr)) !important; }
+          .cal-month .cal-wk-head { display: none; }
+          .cal-month .cal-wk-done { grid-column: 1 / -1; flex-direction: row !important; justify-content: flex-start !important; width: auto !important; padding: 4px 8px !important; gap: 10px !important; }
+          .cal-month .cal-wk-done svg { width: 34px; height: 34px; }
+          .cal-month .cal-wk-legend { flex-direction: row !important; flex-wrap: wrap; column-gap: 10px !important; }
         }
         * { scrollbar-color: ${line} transparent; scrollbar-width: thin; }
         *::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
@@ -5277,6 +5282,151 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
   );
 }
 
+// ---------- weekly completion: planned time achieved, per workout type ----------
+// Segment order around the donut. The app's per-type colors (ACTIVITY_COLORS)
+// are shared app-wide, so they're kept as-is; this order only keeps the
+// closest pairs (Ride/Swim in the dark theme, Strength/Other in the light
+// one) from touching. Each segment is also labelled in the legend beside it,
+// so a type never has to be told apart by color alone.
+const COMPLETION_TYPE_ORDER = ["Run", "Ride", "Strength", "Swim", "Other"];
+
+// One calendar week's planned time vs what was actually done, per activity
+// type. `days` are ScheduleTab calendar days (pairs, dayActuals, key).
+// Planned = that week's scheduled sessions (taper-adjusted, as the calendar
+// shows them); races are left out, since a race is one effort often logged as
+// several activities of other types. Done = every synced activity of that
+// type in the week except those matched to a race, so an extra unplanned run
+// still counts toward the run goal. The overall figure caps each type at its
+// goal, so going long on the bike can't hide a missed swim.
+function weekCompletion(days, todayKey) {
+  const planned = {}, done = {};
+  for (const day of days) {
+    const raceKeys = new Set();
+    for (const { planned: p, actual } of day.pairs) {
+      if (p.isRace) {
+        for (const a of actual ? (Array.isArray(actual) ? actual : [actual]) : []) raceKeys.add(a.key);
+        continue;
+      }
+      const t = normalizeActivityType(p.activityType);
+      planned[t] = (planned[t] || 0) + (p.durationMin || 0);
+    }
+    for (const a of day.dayActuals) {
+      if (raceKeys.has(a.key)) continue;
+      const t = normalizeActivityType(a.activityType);
+      done[t] = (done[t] || 0) + (a.durationMin || 0);
+    }
+  }
+  const types = COMPLETION_TYPE_ORDER.filter((t) => planned[t] > 0).map((t) => ({
+    type: t, plannedMin: planned[t], doneMin: done[t] || 0, pct: (done[t] || 0) / planned[t],
+  }));
+  const plannedMin = types.reduce((sum, t) => sum + t.plannedMin, 0);
+  const doneCappedMin = types.reduce((sum, t) => sum + Math.min(t.doneMin, t.plannedMin), 0);
+  return {
+    types, plannedMin, doneCappedMin,
+    pct: plannedMin ? doneCappedMin / plannedMin : null,
+    unplanned: COMPLETION_TYPE_ORDER.filter((t) => !planned[t] && done[t] > 0).map((t) => ({ type: t, min: done[t] })),
+    upcoming: days[0].key > todayKey,
+  };
+}
+
+// "1h30" / "3h" / "40m": fmtHours without the space, for the month view's narrow column.
+function fmtHoursShort(min) {
+  const h = Math.floor(min / 60), m = Math.round(min % 60);
+  return h ? `${h}h${m ? String(m).padStart(2, "0") : ""}` : `${m}m`;
+}
+function completionTitle(t) {
+  return `${t.type} · ${fmtHours(t.doneMin)} of ${fmtHours(t.plannedMin)} planned · ${Math.round(t.pct * 100)}%`;
+}
+
+// Donut: each workout type gets a segment sized by its share of the week's
+// planned time; the solid part of the segment is how much of that type's
+// goal was done (capped at the segment), the faint remainder what's left.
+// The centre is the overall share of planned time achieved.
+function WeekCompletionDonut({ stats, size = 104, compact = false }) {
+  const thick = size * (compact ? 0.17 : 0.14);
+  const r = size / 2 - thick / 2 - 1;
+  const c = size / 2;
+  const gapDeg = stats.types.length > 1 ? (2 / (2 * Math.PI * r)) * 360 : 0;
+  const pt = (deg) => {
+    const a = ((deg - 90) * Math.PI) / 180;
+    return `${(c + r * Math.cos(a)).toFixed(2)} ${(c + r * Math.sin(a)).toFixed(2)}`;
+  };
+  const arc = (from, to, color, opacity) => (to - from >= 359.99
+    ? <circle cx={c} cy={c} r={r} fill="none" stroke={color} strokeOpacity={opacity} strokeWidth={thick} />
+    : to - from > 0.05
+      ? <path d={`M ${pt(from)} A ${r} ${r} 0 ${to - from > 180 ? 1 : 0} 1 ${pt(to)}`}
+          fill="none" stroke={color} strokeOpacity={opacity} strokeWidth={thick} />
+      : null);
+  let start = 0;
+  const segs = stats.types.map((t) => {
+    const sweep = (t.plannedMin / stats.plannedMin) * 360;
+    const from = start + gapDeg / 2, to = start + sweep - gapDeg / 2;
+    start += sweep;
+    const color = ACTIVITY_COLORS[t.type] || dim;
+    return (
+      <g key={t.type}>
+        <title>{completionTitle(t)}</title>
+        {arc(from, to, color, 0.22)}
+        {arc(from, from + (to - from) * Math.min(1, t.pct), color, 1)}
+      </g>
+    );
+  });
+  const center = !stats.plannedMin ? "—" : stats.upcoming ? (compact ? fmtHoursShort : fmtHours)(stats.plannedMin) : `${Math.round(stats.pct * 100)}%`;
+  const sub = !stats.plannedMin ? "no plan" : stats.upcoming ? "planned" : "done";
+  return (
+    <svg viewBox={`0 0 ${size} ${size}`} width={size} height={size} role="img" style={{ display: "block", flexShrink: 0 }}
+      aria-label={stats.plannedMin
+        ? `${stats.upcoming ? `${fmtHours(stats.plannedMin)} planned` : `${Math.round(stats.pct * 100)}% of planned time done`}: ${stats.types.map(completionTitle).join("; ")}`
+        : "Nothing planned"}>
+      {!stats.plannedMin && <circle cx={c} cy={c} r={r} fill="none" stroke={line} strokeWidth={thick} />}
+      {segs}
+      <text x={c} y={c + (compact ? 1 : 2)} textAnchor="middle" fill={paper}
+        style={{ fontFamily: grotesk, fontWeight: 700, fontSize: size * (stats.upcoming ? 0.17 : 0.21) }}>{center}</text>
+      <text x={c} y={c + size * (compact ? 0.17 : 0.16)} textAnchor="middle" fill={dim}
+        style={{ fontFamily: body, fontSize: size * (compact ? 0.12 : 0.1) }}>{sub}</text>
+    </svg>
+  );
+}
+
+// Legend beside the donut: it doubles as the table view (exact minutes and
+// percentages), and names every segment so identity never rests on color.
+function WeekCompletionLegend({ stats, compact = false }) {
+  if (!stats.plannedMin) {
+    return <div style={{ fontSize: compact ? 10 : 12, color: dim }}>Nothing planned{compact ? "" : " this week"}.</div>;
+  }
+  const swatch = (type) => (
+    <span style={{ width: 8, height: 8, borderRadius: 2, background: ACTIVITY_COLORS[type] || dim, display: "inline-block", flexShrink: 0 }} />
+  );
+  if (compact) {
+    return (
+      <div className="cal-wk-legend" style={{ display: "flex", flexDirection: "column", gap: 1, fontSize: 10, lineHeight: 1.35 }}>
+        {stats.types.map((t) => (
+          <div key={t.type} title={completionTitle(t)} style={{ display: "flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
+            {swatch(t.type)}<span style={{ color: dim }}>{t.type}</span>
+            <span style={{ marginLeft: "auto", paddingLeft: 4, fontFamily: mono, color: paper }}>{stats.upcoming ? fmtHoursShort(t.plannedMin) : `${Math.round(t.pct * 100)}%`}</span>
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "auto auto auto", justifyContent: "start", columnGap: 14, rowGap: 3, alignItems: "center", fontSize: 12.5 }}>
+      {stats.types.map((t) => (
+        <React.Fragment key={t.type}>
+          <span title={completionTitle(t)} style={{ display: "flex", alignItems: "center", gap: 6 }}>{swatch(t.type)}{t.type}</span>
+          <span style={{ fontFamily: mono, fontSize: 11.5, color: dim }}>{fmtHours(t.doneMin)} / {fmtHours(t.plannedMin)}</span>
+          <span style={{ fontFamily: mono, fontWeight: 600, textAlign: "right" }}>{Math.round(t.pct * 100)}%</span>
+        </React.Fragment>
+      ))}
+      {stats.unplanned.length > 0 && (
+        <span style={{ gridColumn: "1 / -1", fontSize: 11, color: dim, marginTop: 2 }}>
+          Also logged, not planned: {stats.unplanned.map((u) => `${u.type} ${fmtHours(u.min)}`).join(", ")}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, intervalsData,
   matchOverrides, onSetMatchOverride,
   profile, setProfile, weightLog, matchedKcalRates, rtCal = null,
@@ -5391,6 +5541,9 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   }
   const todayKey = toLocalISODate(new Date());
   const isWeekView = embedded || calView === "week";
+  // Per calendar week (7-day rows: one in week view, four in month view).
+  const weekStats = [];
+  for (let w = 0; w * 7 < calendarDays.length; w++) weekStats.push(weekCompletion(calendarDays.slice(w * 7, w * 7 + 7), todayKey));
   const weekRelLabel = weekOffset === 0 ? "This week" : weekOffset === 1 ? "Next week" : weekOffset === -1 ? "Last week"
     : weekOffset > 0 ? `In ${weekOffset} weeks` : `${-weekOffset} weeks ago`;
   const rangeLabel = isWeekView ? weekRelLabel : "Next 4 weeks";
@@ -5477,14 +5630,43 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             )}
           </div>
         )}
-        <div ref={weekListRef} className={isWeekView ? "cal-week" : undefined}
+        {isWeekView && !embedded && (
+          <div style={{
+            display: "flex", alignItems: "center", gap: 18, flexWrap: "wrap", marginBottom: 10,
+            background: panel2, border: `1px solid ${line}`, borderRadius: 5, padding: "10px 14px",
+          }}>
+            <WeekCompletionDonut stats={weekStats[0]} />
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 13 }}>
+                Planned time {weekStats[0].upcoming ? "this week" : "completed"}
+                {!weekStats[0].upcoming && weekOffset === 0 && <span style={{ color: dim, fontWeight: 500, fontSize: 11.5 }}> · so far, of the whole week</span>}
+              </div>
+              <WeekCompletionLegend stats={weekStats[0]} />
+            </div>
+          </div>
+        )}
+        <div ref={weekListRef} className={isWeekView ? "cal-week" : "cal-month"}
           style={isWeekView
             ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gridAutoRows: "1fr", gap: 6 }
-            : { display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 6 }}>
+            : { display: "grid", gridTemplateColumns: "auto repeat(7, minmax(0, 1fr))", gap: 6 }}>
+          {!isWeekView && <div className="cal-wk-head" style={{ fontSize: 11, color: dim, textAlign: "center", paddingBottom: 2 }} title="Share of each week's planned time done, by workout type (races not included)">Done</div>}
           {!isWeekView && weekdayOrder(ws).map((n) => WEEKDAY_LABELS[n]).map((label) => (
             <div key={label} style={{ fontSize: 11, color: dim, textAlign: "center", paddingBottom: 2 }}>{label}</div>
           ))}
-          {calendarDays.map((day) => {
+          {calendarDays.map((day, dayIndex) => {
+            // Month view: each week row starts with that week's completion donut.
+            const weekCell = !isWeekView && dayIndex % 7 === 0 && (() => {
+              const stats = weekStats[dayIndex / 7];
+              return (
+                <div key={`wk-${day.key}`} className="cal-wk-done" style={{
+                  display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 5,
+                  width: 92, padding: "6px 5px", borderRadius: 5, background: panel2, border: `1px solid ${line}`,
+                }}>
+                  <WeekCompletionDonut stats={stats} size={64} compact />
+                  <WeekCompletionLegend stats={stats} compact />
+                </div>
+              );
+            })();
             const isToday = day.key === todayKey;
             const isPast = day.key < todayKey;
             const isFirstOfMonth = day.date.getDate() === 1;
@@ -5628,7 +5810,9 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             }
 
             return (
-              <div key={day.key} className="cal-day" data-today={isToday ? "true" : undefined}
+              <React.Fragment key={day.key}>
+              {weekCell}
+              <div className="cal-day" data-today={isToday ? "true" : undefined}
                 style={{
                 background: panel2,
                 border: isToday ? `2px solid ${cyan}` : day.race ? `1px solid ${gold}` : `1px solid ${line}`,
@@ -5703,6 +5887,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                 )}
                 </div>
               </div>
+              </React.Fragment>
             );
           })}
         </div>
