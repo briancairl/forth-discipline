@@ -1143,6 +1143,65 @@
     const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
     return c && rate > 0 ? { rate, ready: !!c.ready, relSe: c.relSe, reason: c.reason } : null;
   }
+  const RT_HR_ZONE_UPPER = [0.6, 0.7, 0.8, 0.9];
+  const RT_COST_REL_SE_READY = 0.1;
+  const RT_COST_MIN_SESSIONS = 6;
+  function rtActivityKcalEstimate(rt, activityType, avgHr, durationMin) {
+    var _a;
+    if (!rt || !rt.cal || !(durationMin > 0)) return null;
+    const type = normalizeActivityType(activityType);
+    const d = rt.cal.sessionCost[type];
+    if (!d || !(d.n >= RT_COST_MIN_SESSIONS)) return null;
+    const hours = durationMin / 60;
+    const cellAt = (z, source, extra = {}) => {
+      var _a2;
+      const c = (d.zones || {})[z];
+      const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
+      if (!c || !(rate > 0) || c.source === "MET (no data)") return null;
+      const se = typeof c.se === "number" ? c.se * hours : null;
+      return {
+        kcal: Math.round(rate * hours),
+        se: se !== null ? Math.round(se) : null,
+        relSe: (_a2 = c.relSe) != null ? _a2 : null,
+        accurate: !!c.ready,
+        zone: z,
+        source,
+        ...extra
+      };
+    };
+    if (type === "Strength") return cellAt(2, "your Strength rate");
+    const maxHrBpm = d.maxHr && parseFloat(d.maxHr.bpm);
+    if (!(avgHr > 0) || !(maxHrBpm > 0)) return null;
+    const x = avgHr / maxHrBpm;
+    if (x < 0.35 || x > 1.05) return null;
+    const hrPct = Math.round(x * 100);
+    let zone = 5;
+    for (let i = 0; i < RT_HR_ZONE_UPPER.length; i++) if (x < RT_HR_ZONE_UPPER[i]) {
+      zone = i + 1;
+      break;
+    }
+    const f = d.fit;
+    if (f && Array.isArray(f.hrPctRange) && x * 100 >= f.hrPctRange[0] - 4 && x * 100 <= f.hrPctRange[1] + 4) {
+      const rate = f.intercept + f.slopePerHrPct * x * 100;
+      if (rate > 0) {
+        const p = f.pred;
+        const seRate = p && p.n > 0 && p.sxx > 0 ? Math.sqrt(Math.max(0, p.s2 * (1 / p.n + (x - p.mx) ** 2 / p.sxx))) : null;
+        const cell = (d.zones || {})[zone] || {};
+        const relSe = seRate !== null ? seRate / rate : (_a = cell.relSe) != null ? _a : null;
+        return {
+          kcal: Math.round(rate * hours),
+          se: relSe !== null ? Math.round(relSe * rate * hours) : null,
+          relSe,
+          accurate: relSe !== null && relSe <= RT_COST_REL_SE_READY,
+          zone,
+          hrPct,
+          maxHrBpm,
+          source: `your ${type} heart-rate line`
+        };
+      }
+    }
+    return cellAt(zone, `your ${type} zone ${zone} rate`, { hrPct, maxHrBpm });
+  }
   function rtPlannedSessionKcal(rt, session, durationMin) {
     const src = session.sourceActivity;
     if (src && src.durationMin > 0 && src.kcal > 0) return null;
@@ -4573,7 +4632,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     }
     return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "auto auto auto", justifyContent: "start", columnGap: 14, rowGap: 3, alignItems: "center", fontSize: 12.5 } }, stats.types.map((t) => /* @__PURE__ */ React.createElement(React.Fragment, { key: t.type }, /* @__PURE__ */ React.createElement("span", { title: completionTitle(t), style: { display: "flex", alignItems: "center", gap: 6 } }, swatch(t.type), t.type), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 11.5, color: dim } }, fmtHours(t.doneMin), " / ", fmtHours(t.plannedMin)), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontWeight: 600, textAlign: "right" } }, Math.round(t.pct * 100), "%"))), stats.unplanned.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { gridColumn: "1 / -1", fontSize: 11, color: dim, marginTop: 2 } }, "Also logged, not planned: ", stats.unplanned.map((u) => `${u.type} ${fmtHours(u.min)}`).join(", ")));
   }
-  function ActivityKcalOverrideEditor({ activities, onSave, onClose, profile = {}, weightLog = {} }) {
+  function ActivityKcalOverrideEditor({ activities, onSave, onClose, profile = {}, weightLog = {}, rt = null }) {
     const [inputs, setInputs] = useState(() => Object.fromEntries(activities.map((a) => [a.key, String(a.kcal)])));
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState(null);
@@ -4632,19 +4691,40 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       },
       "Use device's"
     )), (() => {
-      const est = hrEstimate(p.a);
-      if (est !== null) {
-        return /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: dim } }, /* @__PURE__ */ React.createElement("span", { title: "Keytel et al. (2005) heart-rate equation: average HR, moving time, and your sex, age and weight that day" }, "From heart rate (avg ", Math.round(p.a.avgHr), " bpm): ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "~", fmt(est), " kcal")), p.raw !== String(est) && /* @__PURE__ */ React.createElement(
-          "button",
-          {
-            type: "button",
-            className: "btn-ghost",
-            style: { padding: "4px 8px", fontSize: 11.5 },
-            onClick: () => setInputs((prev) => ({ ...prev, [p.a.key]: String(est) }))
-          },
-          "Use this"
+      const useBtn = (value) => p.raw !== String(value) && /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          className: "btn-ghost",
+          style: { padding: "4px 8px", fontSize: 11.5, flexShrink: 0 },
+          onClick: () => setInputs((prev) => ({ ...prev, [p.a.key]: String(value) }))
+        },
+        "Use this"
+      );
+      const line2 = (key, label, title, value, note) => /* @__PURE__ */ React.createElement("div", { key, style: { display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: dim } }, /* @__PURE__ */ React.createElement("span", { title }, label, ": ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "~", fmt(value), " kcal"), note), useBtn(value));
+      const lines = [];
+      const mine = rtActivityKcalEstimate(rt, p.a.activityType, p.a.avgHr, p.a.durationMin);
+      if (mine) {
+        const hrText = mine.hrPct ? `${Math.round(p.a.avgHr)} bpm = ${mine.hrPct}% of max ${Math.round(mine.maxHrBpm)}` : null;
+        lines.push(line2(
+          "rt",
+          `From ${mine.source}${hrText ? ` (${hrText})` : ""}`,
+          "Race Training Mode's fit of your own workouts' calories against heart rate, at this workout's average heart rate and moving time. \xB1 is how sure the fit is of your typical cost at this heart rate, not this one workout.",
+          mine.kcal,
+          /* @__PURE__ */ React.createElement(React.Fragment, null, mine.se !== null && /* @__PURE__ */ React.createElement("span", null, " \xB1 ", fmt(mine.se)), !mine.accurate && /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, " \xB7 still learning", mine.relSe !== null ? ` (\xB1${Math.round(mine.relSe * 100)}%)` : ""))
         ));
       }
+      const est = hrEstimate(p.a);
+      if (est !== null) {
+        lines.push(line2(
+          "keytel",
+          `${mine ? "Generic formula" : "From heart rate"} (avg ${Math.round(p.a.avgHr)} bpm)`,
+          "Keytel et al. (2005) heart-rate equation: average HR, moving time, and your sex, age and weight that day",
+          est,
+          null
+        ));
+      }
+      if (lines.length) return /* @__PURE__ */ React.createElement(React.Fragment, null, lines);
       return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6 } }, !p.a.avgHr ? "No heart-rate data synced for this workout." : missingProfile ? "Add your weight and age in Setup \u2192 Athlete profile to estimate from heart rate." : "Heart-rate data looks off, so no estimate from it.");
     })(), !p.valid && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: coral, marginTop: 4 } }, "Enter a number from 0 to 20,000.")))), parsed.length > 1 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginTop: 12 } }, "Total: ", /* @__PURE__ */ React.createElement("b", { style: { color: amber } }, fmt(total), " kcal")), error && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: coral, marginTop: 12 } }, error), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 18, justifyContent: "flex-end" } }, /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-ghost", onClick: onClose }, "Cancel"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-primary", onClick: save, disabled: !allValid || saving }, saving ? "Saving\u2026" : "Save")));
   }
@@ -5238,7 +5318,8 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           onSave: onSetKcalOverride,
           onClose: () => setEditingKcalKeys(null),
           profile,
-          weightLog
+          weightLog,
+          rt
         }
       );
     })(), showCalendarExport && /* @__PURE__ */ React.createElement(Modal, { title: "Export to calendar", onClose: () => setShowCalendarExport(false), icon: ICONS.calendar, maxWidth: 720 }, /* @__PURE__ */ React.createElement(CalendarExportCard, null)), listView && /* @__PURE__ */ React.createElement(

@@ -1497,6 +1497,55 @@ function rtCell(rt, activityType, zone) {
   const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
   return c && rate > 0 ? { rate, ready: !!c.ready, relSe: c.relSe, reason: c.reason } : null;
 }
+// One synced workout priced with the athlete's own Race Training calibration
+// (`rt` = rtModel(...)): the type's HR line (kcal/h = intercept + slope · HR%)
+// at the workout's own average HR, when that HR lies within the HR range the
+// line was fitted on (± 4%, as the fit's own extrapolation rule); otherwise the
+// rate of the zone that HR falls in. Strength has one rate and needs no HR.
+// Returns { kcal, se, relSe, accurate, hrPct, maxHrBpm, zone, source } or null.
+// Pricing each second of a HR stream on a straight line gives the same total
+// as pricing the average, so time-in-zone wouldn't change this.
+const RT_HR_ZONE_UPPER = [0.60, 0.70, 0.80, 0.90]; // race_training.HR_ZONE_UPPER
+const RT_COST_REL_SE_READY = 0.10;                // race_training.COST_REL_SE_READY
+const RT_COST_MIN_SESSIONS = 6;                   // race_training.COST_MIN_SESSIONS
+function rtActivityKcalEstimate(rt, activityType, avgHr, durationMin) {
+  if (!rt || !rt.cal || !(durationMin > 0)) return null;
+  const type = normalizeActivityType(activityType);
+  const d = rt.cal.sessionCost[type];
+  // Too few sessions of this type to say anything personal yet.
+  if (!d || !(d.n >= RT_COST_MIN_SESSIONS)) return null;
+  const hours = durationMin / 60;
+  const cellAt = (z, source, extra = {}) => {
+    const c = (d.zones || {})[z];
+    const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
+    if (!c || !(rate > 0) || c.source === "MET (no data)") return null;
+    const se = typeof c.se === "number" ? c.se * hours : null;
+    return { kcal: Math.round(rate * hours), se: se !== null ? Math.round(se) : null, relSe: c.relSe ?? null,
+      accurate: !!c.ready, zone: z, source, ...extra };
+  };
+  if (type === "Strength") return cellAt(2, "your Strength rate");
+  const maxHrBpm = d.maxHr && parseFloat(d.maxHr.bpm);
+  if (!(avgHr > 0) || !(maxHrBpm > 0)) return null;
+  const x = avgHr / maxHrBpm;
+  if (x < 0.35 || x > 1.05) return null; // same glitch rule as the fit
+  const hrPct = Math.round(x * 100);
+  let zone = 5;
+  for (let i = 0; i < RT_HR_ZONE_UPPER.length; i++) if (x < RT_HR_ZONE_UPPER[i]) { zone = i + 1; break; }
+  const f = d.fit;
+  if (f && Array.isArray(f.hrPctRange) && x * 100 >= f.hrPctRange[0] - 4 && x * 100 <= f.hrPctRange[1] + 4) {
+    const rate = f.intercept + f.slopePerHrPct * x * 100;
+    if (rate > 0) {
+      const p = f.pred;
+      const seRate = p && p.n > 0 && p.sxx > 0 ? Math.sqrt(Math.max(0, p.s2 * (1 / p.n + (x - p.mx) ** 2 / p.sxx))) : null;
+      // Calibrations fitted before `pred` existed: the zone cell's accuracy stands in.
+      const cell = (d.zones || {})[zone] || {};
+      const relSe = seRate !== null ? seRate / rate : (cell.relSe ?? null);
+      return { kcal: Math.round(rate * hours), se: relSe !== null ? Math.round(relSe * rate * hours) : null, relSe,
+        accurate: relSe !== null && relSe <= RT_COST_REL_SE_READY, zone, hrPct, maxHrBpm, source: `your ${type} heart-rate line` };
+    }
+  }
+  return cellAt(zone, `your ${type} zone ${zone} rate`, { hrPct, maxHrBpm });
+}
 // Personalized kcal for one planned session, or null when its type/zone
 // cell isn't accurate yet — the caller then uses the standard
 // estimatePlannedKcal. A session modeled on a picked actual activity
@@ -6099,7 +6148,7 @@ function WeekCompletionLegend({ stats, compact = false }) {
 // each); a row left blank or set back to the device's figure drops its
 // override. Saved to `activity-kcal-overrides`, which the dashboard, the
 // learned burn rates, Race Training Mode's fit and the expenditure audit all read.
-function ActivityKcalOverrideEditor({ activities, onSave, onClose, profile = {}, weightLog = {} }) {
+function ActivityKcalOverrideEditor({ activities, onSave, onClose, profile = {}, weightLog = {}, rt = null }) {
   const [inputs, setInputs] = useState(() => Object.fromEntries(activities.map((a) => [a.key, String(a.kcal)])));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
@@ -6167,22 +6216,39 @@ function ActivityKcalOverrideEditor({ activities, onSave, onClose, profile = {},
               )}
             </div>
             {(() => {
+              const useBtn = (value) => p.raw !== String(value) && (
+                <button type="button" className="btn-ghost" style={{ padding: "4px 8px", fontSize: 11.5, flexShrink: 0 }}
+                  onClick={() => setInputs((prev) => ({ ...prev, [p.a.key]: String(value) }))}>
+                  Use this
+                </button>
+              );
+              const line = (key, label, title, value, note) => (
+                <div key={key} style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: dim }}>
+                  <span title={title}>{label}: <b style={{ color: paper }}>~{fmt(value)} kcal</b>{note}</span>
+                  {useBtn(value)}
+                </div>
+              );
+              const lines = [];
+              // 1. The athlete's own calibration (Race Training Mode), when it has this type.
+              const mine = rtActivityKcalEstimate(rt, p.a.activityType, p.a.avgHr, p.a.durationMin);
+              if (mine) {
+                const hrText = mine.hrPct ? `${Math.round(p.a.avgHr)} bpm = ${mine.hrPct}% of max ${Math.round(mine.maxHrBpm)}` : null;
+                lines.push(line("rt", `From ${mine.source}${hrText ? ` (${hrText})` : ""}`,
+                  "Race Training Mode's fit of your own workouts' calories against heart rate, at this workout's average heart rate and moving time. ± is how sure the fit is of your typical cost at this heart rate, not this one workout.",
+                  mine.kcal,
+                  <>
+                    {mine.se !== null && <span> ± {fmt(mine.se)}</span>}
+                    {!mine.accurate && <span style={{ color: amber }}> · still learning{mine.relSe !== null ? ` (±${Math.round(mine.relSe * 100)}%)` : ""}</span>}
+                  </>));
+              }
+              // 2. The generic heart-rate equation.
               const est = hrEstimate(p.a);
               if (est !== null) {
-                return (
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: dim }}>
-                    <span title="Keytel et al. (2005) heart-rate equation: average HR, moving time, and your sex, age and weight that day">
-                      From heart rate (avg {Math.round(p.a.avgHr)} bpm): <b style={{ color: paper }}>~{fmt(est)} kcal</b>
-                    </span>
-                    {p.raw !== String(est) && (
-                      <button type="button" className="btn-ghost" style={{ padding: "4px 8px", fontSize: 11.5 }}
-                        onClick={() => setInputs((prev) => ({ ...prev, [p.a.key]: String(est) }))}>
-                        Use this
-                      </button>
-                    )}
-                  </div>
-                );
+                lines.push(line("keytel", `${mine ? "Generic formula" : "From heart rate"} (avg ${Math.round(p.a.avgHr)} bpm)`,
+                  "Keytel et al. (2005) heart-rate equation: average HR, moving time, and your sex, age and weight that day",
+                  est, null));
               }
+              if (lines.length) return <>{lines}</>;
               return (
                 <div style={{ fontSize: 11, color: dim, marginTop: 6 }}>
                   {!p.a.avgHr ? "No heart-rate data synced for this workout."
@@ -6812,7 +6878,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
         const acts = editingKcalKeys.map((k) => activityLibrary.find((a) => a.key === k)).filter(Boolean);
         if (!acts.length) return null;
         return <ActivityKcalOverrideEditor activities={acts} onSave={onSetKcalOverride} onClose={() => setEditingKcalKeys(null)}
-          profile={profile} weightLog={weightLog} />;
+          profile={profile} weightLog={weightLog} rt={rt} />;
       })()}
 
       {showCalendarExport && (

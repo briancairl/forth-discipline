@@ -328,9 +328,18 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   (existing recurring entries can still be edited/deleted here).
   Clicking a **matched** actual chip (one paired with a planned session, auto or by hand; not an extra)
   opens `ActivityKcalOverrideEditor`: the workout's calories burned, one field per recording for a multi-part
-  match, the device's figure, and an estimate from the activity's average heart rate (`hrKcalEstimate`,
-  Keytel et al. 2005: avg HR, moving time, sex, age, weight logged that day) with "Use this" when HR was
-  synced. See "Manual calories per activity" below.
+  match, the device's figure, and up to two estimates, each with "Use this":
+  - **Personal** (`rtActivityKcalEstimate`, Race Training Mode on with a calibration, ≥6 sessions of the type):
+    the type's HR line (`sessionCost[type].fit`: intercept + slopePerHrPct · HR%) at the workout's own average
+    HR ÷ that sport's max HR, when inside the fitted HR range ± 4%; ± from `fit.pred` (prediction SE of the
+    line, so the typical cost at that HR, not the single workout); "still learning" above 10% relative SE.
+    Outside the range or with no line: the rate of the zone the HR falls in. Strength: its single rate.
+  - **Generic** (`hrKcalEstimate`, Keytel et al. 2005: avg HR, moving time, sex, age, weight logged that day).
+  Time in zone / HR streams would not help: on a straight line, pricing every second sums to pricing the
+  average. They'd only matter if the cost model became non-linear in HR.
+  Feedback: an override taken from the personal line goes back into the next fit as a point on that line,
+  which slightly overstates its precision; with dozens of sessions per type the effect is small.
+  See "Manual calories per activity" below.
 - Designer (`TrainingDesignerTab`): bulk editing of planned sessions. A stacked bar chart of weekly volume
   (hours per activity type, `ACTIVITY_COLORS`, Sun–Sat weeks, stored durations) over 8–52 weeks,
   source switchable between Planned and Actual (synced activities, read-only, from `getActivityLibrary`).
