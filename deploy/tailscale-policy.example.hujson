@@ -1,0 +1,48 @@
+// Tailscale policy for sharing ONE app instance on your host with a friend,
+// and nothing else on that machine.
+//
+// Setup, once:
+//   1. Run the friend's instance:  deploy/deploy.sh --instance friend --port 8083 <host or local>
+//   2. Tailscale admin console → Machines → (your app host) → ⋯ → Share…,
+//      and send the invite to your friend. They accept it in their own
+//      tailnet; they see only that one machine.
+//   3. Admin console → Access controls (https://login.tailscale.com/admin/acls/file):
+//      put in the rules below, with your host's Tailscale IP and your
+//      instance's ports. Saving checks the syntax.
+//
+// Why the default rule has to go: a new tailnet's policy lets every device
+// reach every port on every device ("src": ["*"], "dst": ["*"]), and that
+// includes people you've shared a machine with, so your friend could reach
+// your own instance's port (and SSH etc.) on the host. Your instance still
+// asks for your password, but they shouldn't be able to reach it at all.
+//
+// Traffic over Tailscale is encrypted either way; the HTTPS port (8084 here)
+// is what the browser treats as secure, and what Strava sign-in should use.
+// 8083 (plain HTTP) is allowed only as a fallback; drop it once HTTPS works.
+{
+	"hosts": {
+		// Your app host's Tailscale IP: Machines page, or `tailscale ip -4` on it.
+		"app-host": "100.x.y.z",
+	},
+
+	// Newer tailnets use "grants". Use THIS block, or the "acls" one below if
+	// your policy file has "acls" instead (don't mix a second allow-all in).
+	"grants": [
+		// Your own devices (members of your tailnet): everything, as before.
+		{"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]},
+
+		// People you've shared a machine with: only the friend instance's
+		// ports, only on the app host.
+		{"src": ["autogroup:shared"], "dst": ["app-host"], "ip": ["tcp:8084", "tcp:8083"]},
+
+		// If you use tags (e.g. servers that start connections of their own),
+		// they aren't "members": keep a rule for them, e.g.
+		// {"src": ["tag:server"], "dst": ["tag:server"], "ip": ["*"]},
+	],
+
+	// The same two rules in the older "acls" form:
+	// "acls": [
+	//   {"action": "accept", "src": ["autogroup:member"], "dst": ["*:*"]},
+	//   {"action": "accept", "src": ["autogroup:shared"], "dst": ["app-host:8084,8083"]},
+	// ],
+}
