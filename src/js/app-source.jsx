@@ -2967,6 +2967,7 @@ function App() {
           .cal-month .cal-wk-done { grid-column: 1 / -1; flex-direction: row !important; justify-content: flex-start !important; width: auto !important; padding: 4px 8px !important; gap: 10px !important; }
           .cal-month .cal-wk-done svg { width: 34px; height: 34px; }
           .cal-month .cal-wk-legend { flex-direction: row !important; flex-wrap: wrap; column-gap: 10px !important; }
+          .cal-month .cal-limit-text { display: none; }
         }
         * { scrollbar-color: ${line} transparent; scrollbar-width: thin; }
         *::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
@@ -5628,6 +5629,9 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   // and outline the occurrences whose `${id}@${date}` is in highlightKeys.
   embedWeekStart = null, highlightKeys = null }) {
   const [editor, setEditor] = useState(null); // null | { id: string|null, form }
+  // Designer per-date limit overrides, marked on their days.
+  const dateLimitOverrides = (profile && profile.designerDateLimits) || {};
+  const hasDateOverrides = Object.keys(dateLimitOverrides).length > 0;
   const [confirmDelete, setConfirmDelete] = useState(null); // null | { planned, dateKey }
   const [listView, setListView] = useState(null); // null | "races" | "single" | "recurring"
   const [showCalendarExport, setShowCalendarExport] = useState(false);
@@ -5789,6 +5793,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
           <span>{embedded ? "Outlined = in the designer selection" : rangeLabel} · hover a day for <b style={{ color: paper }}>+</b> to add, a session for <Icon path={ICONS.trash} size={10} color={coral} /> to remove, click a session to edit</span>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.flame} size={10} color={amber} /> pre-loads the day before</span>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.flame} size={10} color={gold} /> carb-loading</span>
+          {hasDateOverrides && <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.gauge} size={10} color={lavender} /> limit override</span>}
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.trophy} size={10} color={gold} /> race day</span>
           {showActual && (
             <>
@@ -6020,6 +6025,20 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                     ? <>{day.date.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })}{isToday && <span style={{ fontSize: 10.5, color: cyan, marginLeft: 4 }}>today</span>}</>
                     : isFirstOfMonth ? day.date.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : day.date.getDate()}
                   {day.carbLoad && <span title={`Carb-loading ahead of ${day.carbLoad.race.notes || day.carbLoad.race.activityType} in ${day.carbLoad.daysToRace}d`}><Icon path={ICONS.flame} size={9} color={gold} /></span>}
+                  {dateLimitOverrides[day.key] && (() => {
+                    const row = dateLimitOverrides[day.key];
+                    const limText = fmtLimitRow(parseLimitRow(row));
+                    const note = (row.note || "").trim();
+                    return (
+                      <span title={`Limit override for this date: ${limText}${note ? ` — ${note}` : ""} (Designer → Day limits)`}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 3, color: lavender, fontSize: 10.5, fontWeight: 600, minWidth: isWeekView ? 12 : 10, overflow: "hidden", flexShrink: 1 }}>
+                        <span style={{ display: "flex", flexShrink: 0 }}><Icon path={ICONS.gauge} size={isWeekView ? 10 : 9} color={lavender} /></span>
+                        <span className="cal-limit-text" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {limText === "no limit" ? "no limit" : `≤ ${limText}`}{isWeekView && note ? ` · ${note}` : ""}
+                        </span>
+                      </span>
+                    );
+                  })()}
                   <span style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4 }}>
                     {showActual && (day.pairs.length > 0 || day.dayActuals.length > 0) && (
                       <button type="button" title="Correct planned/actual matches for this day"
