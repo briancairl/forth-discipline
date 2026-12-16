@@ -234,6 +234,16 @@
     if (!res.ok) throw new Error(data.error || `Save failed (${res.status}).`);
     return data;
   }
+  async function apiSetActivityKcalOverride(activityKey, kcal) {
+    const res = await fetchWithRetry("/api/activity/kcal-override", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ activityKey, kcal })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Save failed (${res.status}).`);
+    return data;
+  }
   async function apiSaveWeightDay(date, kg) {
     const res = await fetchWithRetry(`/api/weight/day?date=${date}`, {
       method: "POST",
@@ -280,6 +290,21 @@
     if (typeof act.calories === "number" && act.calories > 0) return act.calories;
     if (typeof act.kilojoules === "number") return act.kilojoules / 4.184 / 0.24;
     return 0;
+  }
+  function kcalOverrideFor(kcalOverrides, provider, act) {
+    const ov = kcalOverrides && kcalOverrides[`${provider}-${act.id}`];
+    return typeof ov === "number" && ov >= 0 ? ov : null;
+  }
+  function hrKcalEstimate(avgHr, durationMin, sex, weightKg, age) {
+    if (!(avgHr >= 60 && avgHr <= 230) || !(durationMin > 0) || !(weightKg > 0) || !(age > 0)) return null;
+    const kjPerMin = sex === "female" ? -20.4022 + 0.4472 * avgHr - 0.1263 * weightKg + 0.074 * age : -55.0969 + 0.6309 * avgHr + 0.1988 * weightKg + 0.2017 * age;
+    const kcal = kjPerMin / 4.184 * durationMin;
+    return kcal > 0 ? Math.round(kcal) : null;
+  }
+  function effectiveActivityKcal(provider, act, kcalOverrides) {
+    const ov = kcalOverrideFor(kcalOverrides, provider, act);
+    if (ov !== null) return ov;
+    return provider === "strava" ? stravaActivityKcal(act) : activityKcal(act);
   }
   function intensityFactor(act) {
     if (typeof act.icu_intensity === "number") return act.icu_intensity;
@@ -365,7 +390,7 @@
     const m = /^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(startDateLocal || "");
     return m ? +m[1] * 3600 + +m[2] * 60 + +(m[3] || 0) : null;
   }
-  function getActivityLibrary(stravaData, intervalsData) {
+  function getActivityLibrary(stravaData, intervalsData, kcalOverrides) {
     const byDateStrava = {};
     for (const a of stravaData.activities) {
       const d = (a.start_date_local || "").slice(0, 10);
@@ -385,9 +410,11 @@
       const stravaActs = byDateStrava[d] || [];
       const acts = stravaActs.length ? stravaActs.map((a) => ({ provider: "strava", raw: a })) : (byDateIntervals[d] || []).map((a) => ({ provider: "intervals", raw: a }));
       for (const { provider, raw: a } of acts) {
-        const kcal = provider === "strava" ? stravaActivityKcal(a) : activityKcal(a);
+        const deviceKcal = provider === "strava" ? stravaActivityKcal(a) : activityKcal(a);
+        const override = kcalOverrideFor(kcalOverrides, provider, a);
+        const kcal = override !== null ? override : deviceKcal;
         const durationMin = Math.round((a.moving_time || 0) / 60);
-        if (!kcal || !durationMin) continue;
+        if (!durationMin || !kcal && override === null) continue;
         const IF = provider === "strava" ? stravaIntensityFactor(a) : intensityFactor(a);
         out.push({
           key: `${provider}-${a.id}`,
@@ -405,6 +432,9 @@
           startSec: localStartSec(a.start_date_local),
           elapsedSec: a.elapsed_time || a.moving_time || 0,
           kcal: Math.round(kcal),
+          kcalOverridden: override !== null,
+          deviceKcal: Math.round(deviceKcal),
+          avgHr: typeof a.average_heartrate === "number" && a.average_heartrate > 0 ? a.average_heartrate : null,
           intensityFactor: IF,
           zone: nearestZone(IF)
         });
@@ -910,8 +940,8 @@
   }
   const MIN_MATCHED_KCAL_SAMPLES = 2;
   const MATCHED_KCAL_LOOKBACK_DAYS = 120;
-  function buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrides) {
-    const activityLibrary = getActivityLibrary(stravaData, intervalsData);
+  function buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrides, kcalOverrides) {
+    const activityLibrary = getActivityLibrary(stravaData, intervalsData, kcalOverrides);
     const byDate = {};
     for (const a of activityLibrary) (byDate[a.date] || (byDate[a.date] = [])).push(a);
     const races = getRaces(schedule);
@@ -1160,11 +1190,6 @@
   function rtCarbGPerKgForLoad(sessionKcal) {
     return rtInterp(RT_CARB_LOAD_ANCHORS, Math.max(0, sessionKcal || 0));
   }
-  function rtStravaKcal(act, kcalOverrides) {
-    const ov = kcalOverrides && kcalOverrides[`strava-${act.id}`];
-    if (typeof ov === "number" && ov >= 0) return ov;
-    return typeof act.calories === "number" && act.calories > 0 ? act.calories : typeof act.kilojoules === "number" ? act.kilojoules / 4.184 / 0.24 : 0;
-  }
   const RT_CARB_SHARE_BY_ZONE = { 1: 0.45, 2: 0.55, 3: 0.7, 4: 0.85, 5: 0.95 };
   const RT_EFFORT_SHAPES = {
     recovery: { label: "Easy / recovery", pre: null, post: null, note: "Normal meals; nothing extra needed." },
@@ -1407,6 +1432,7 @@
     const [weightLog, setWeightLog] = useState({});
     const [schedule, setSchedule] = useState([]);
     const [matchOverrides, setMatchOverrides] = useState({});
+    const [kcalOverrides, setKcalOverrides] = useState({});
     const [csvPreview, setCsvPreview] = useState(null);
     const [colMap, setColMap] = useState({ date: "", calories: "", protein: "", carbs: "", fat: "" });
     const [intervalsData, setIntervalsData] = useState({ activities: [], wellness: [], syncedDates: [] });
@@ -1428,19 +1454,19 @@
     const [macrosfirstPushing, setMacrosfirstPushing] = useState(false);
     const [macrosfirstPushRequest, setMacrosfirstPushRequest] = useState(0);
     const [rtCal, setRtCal] = useState(null);
-    const [kcalOverrides, setKcalOverrides] = useState({});
     const [rtCalibrating, setRtCalibrating] = useState(false);
     const [rtCalError, setRtCalError] = useState(null);
     const [rtProjection, setRtProjection] = useState(null);
     const [rtProjectionError, setRtProjectionError] = useState(null);
     useEffect(() => {
       (async () => {
-        const [p, n, w, sched, matchOv, cached, stravaCached, mfLastSync] = await Promise.all([
+        const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync] = await Promise.all([
           storageGet("profile", null),
           storageGet("nutrition-log", {}),
           storageGet("weight-log", {}),
           storageGet("training-schedule", []),
           storageGet("schedule-match-overrides", {}),
+          storageGet("activity-kcal-overrides", {}),
           storageGet("intervals-cache", null),
           storageGet("strava-cache", null),
           storageGet("macrosfirst-last-auto-sync", null)
@@ -1449,6 +1475,7 @@
         setWeightLog(w);
         setSchedule(sched.map((e) => e.activityType && !ACTIVITY_TYPES.includes(e.activityType) ? { ...e, activityType: "Other" } : e));
         setMatchOverrides(matchOv);
+        setKcalOverrides(kcalOv || {});
         setMacrosfirstLastAutoSync(mfLastSync);
         const latestWeightDate = Object.keys(w).sort().pop();
         const merged = migrateIronmanProfile({ ...p || {} });
@@ -1499,9 +1526,8 @@
     useEffect(() => {
       if (!loaded || !profile.raceTrainingMode) return;
       let cancelled = false;
-      Promise.all([storageGet("race-training-calibration", null), storageGet("activity-kcal-overrides", {})]).then(([cal, ov]) => {
+      storageGet("race-training-calibration", null).then((cal) => {
         if (cancelled) return;
-        setKcalOverrides(ov || {});
         if (cal && cal.version === RT_CAL_VERSION) setRtCal(cal);
         else recalibrateRaceTraining();
       });
@@ -1578,6 +1604,22 @@
         return next;
       });
       await apiSetScheduleMatchOverride(date, plannedKey, actualKey);
+    }
+    async function setActivityKcalOverride(activityKey, kcal) {
+      const prevValue = kcalOverrides[activityKey];
+      const apply = (value) => setKcalOverrides((prev) => {
+        const next = { ...prev };
+        if (value === null || value === void 0) delete next[activityKey];
+        else next[activityKey] = value;
+        return next;
+      });
+      apply(kcal);
+      try {
+        await apiSetActivityKcalOverride(activityKey, kcal);
+      } catch (e) {
+        apply(prevValue);
+        throw e;
+      }
     }
     const bmr = useMemo(
       () => calcBMR(profile.sex, parseFloat(profile.weightKg), parseFloat(profile.heightCm), parseFloat(profile.age)),
@@ -1872,8 +1914,8 @@
       }
     }
     const matchedKcalRates = useMemo(
-      () => buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrides),
-      [schedule, stravaData, intervalsData, matchOverrides]
+      () => buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrides, kcalOverrides),
+      [schedule, stravaData, intervalsData, matchOverrides, kcalOverrides]
     );
     const dailyRows = useMemo(() => {
       var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k;
@@ -1901,7 +1943,7 @@
       const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
       const sortedWeightKeys = Object.keys(weightLog).sort();
       const libraryByDate = {};
-      for (const a of getActivityLibrary(stravaData, intervalsData)) (libraryByDate[a.date] || (libraryByDate[a.date] = [])).push(a);
+      for (const a of getActivityLibrary(stravaData, intervalsData, kcalOverrides)) (libraryByDate[a.date] || (libraryByDate[a.date] = [])).push(a);
       const days = [];
       const rt = rtModel(profile, rtCal);
       const rtActive = !!(rt && rt.active);
@@ -1927,7 +1969,7 @@
         if (stravaActs.length) {
           source = "strava";
           for (const a of stravaActs) {
-            const kcal = rtActive ? rtStravaKcal(a, kcalOverrides) : typeof a.calories === "number" && a.calories > 0 ? a.calories : typeof a.kilojoules === "number" ? a.kilojoules / 4.184 / 0.24 : 0;
+            const kcal = effectiveActivityKcal("strava", a, kcalOverrides);
             exerciseKcal += kcal;
             const IF = stravaIntensityFactor(a);
             epocKcal += kcal * epocFactorFor(IF) * profile.epocSensitivity;
@@ -1937,7 +1979,7 @@
         } else if (intervalsActs.length) {
           source = "intervals";
           for (const a of intervalsActs) {
-            const kcal = activityKcal(a);
+            const kcal = effectiveActivityKcal("intervals", a, kcalOverrides);
             exerciseKcal += kcal;
             const IF = intensityFactor(a);
             epocKcal += kcal * epocFactorFor(IF) * profile.epocSensitivity;
@@ -2455,6 +2497,8 @@
         onSetMatchOverride: setScheduleMatchOverride,
         profile,
         setProfile,
+        kcalOverrides,
+        onSetKcalOverride: setActivityKcalOverride,
         weightLog,
         matchedKcalRates,
         rtCal
@@ -2473,6 +2517,8 @@
         onSetMatchOverride: setScheduleMatchOverride,
         profile,
         setProfile,
+        kcalOverrides,
+        onSetKcalOverride: setActivityKcalOverride,
         weightLog,
         matchedKcalRates,
         rtCal
@@ -3746,7 +3792,6 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         const date = (a.start_date_local || "").slice(0, 10);
         if (!date) continue;
         stravaDates.add(date);
-        const ov = kcalOverrides && kcalOverrides[`strava-${a.id}`];
         out.push({
           key: `strava-${a.id}`,
           date,
@@ -3755,7 +3800,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           type: a.type || "",
           durationMin: Math.round((a.moving_time || 0) / 60),
           kcal: stravaActivityKcal(a),
-          override: typeof ov === "number" && ov >= 0 ? ov : null,
+          override: kcalOverrideFor(kcalOverrides, "strava", a),
           IF: stravaIntensityFactor(a)
         });
       }
@@ -3770,7 +3815,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           type: a.type || "",
           durationMin: Math.round((a.moving_time || 0) / 60),
           kcal: activityKcal(a),
-          override: null,
+          override: kcalOverrideFor(kcalOverrides, "intervals", a),
           IF: intensityFactor(a)
         });
       }
@@ -3784,7 +3829,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       return terms.every((t) => hay.includes(t));
     }) : rows;
     const syncedDays = (/* @__PURE__ */ new Set([...stravaData.syncedDates, ...intervalsData.syncedDates])).size;
-    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, rows.length, " cached activit", rows.length === 1 ? "y" : "ies", " across ", syncedDays, " synced day", syncedDays === 1 ? "" : "s", ". Read-only \u2014 this is what the server has cached from Strava and intervals.icu. On days Strava has data, intervals.icu copies are ignored by the model (shown dimmed). Change how many days get pulled in Setup \u2192 Training data."), rows.length > 0 && /* @__PURE__ */ React.createElement(
+    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, rows.length, " cached activit", rows.length === 1 ? "y" : "ies", " across ", syncedDays, " synced day", syncedDays === 1 ? "" : "s", ". Read-only \u2014 this is what the server has cached from Strava and intervals.icu. On days Strava has data, intervals.icu copies are ignored by the model (shown dimmed). Change how many days get pulled in Setup \u2192 Training data. A kcal marked * is your own figure: click a matched workout on the Schedule calendar to change or reset it."), rows.length > 0 && /* @__PURE__ */ React.createElement(
       "input",
       {
         className: "inp",
@@ -3794,7 +3839,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         placeholder: "Filter by date, name or type\u2026",
         style: { marginBottom: 12, maxWidth: 320 }
       }
-    ), shown.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Date"), /* @__PURE__ */ React.createElement("th", { style: { textAlign: "left" } }, "Activity"), /* @__PURE__ */ React.createElement("th", { style: { textAlign: "left" } }, "Type"), /* @__PURE__ */ React.createElement("th", null, "Duration"), /* @__PURE__ */ React.createElement("th", null, "kcal"), /* @__PURE__ */ React.createElement("th", null, "IF"))), /* @__PURE__ */ React.createElement("tbody", null, shown.map((r) => /* @__PURE__ */ React.createElement("tr", { key: r.key, style: r.superseded ? { opacity: 0.45 } : void 0, title: r.superseded ? "Superseded by Strava data for this day" : void 0 }, /* @__PURE__ */ React.createElement("td", { style: { whiteSpace: "nowrap" } }, r.date, /* @__PURE__ */ React.createElement(ProviderBadge, { provider: r.provider })), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, r.name), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left", color: dim } }, r.type), /* @__PURE__ */ React.createElement("td", null, r.durationMin ? `${Math.floor(r.durationMin / 60)}:${String(r.durationMin % 60).padStart(2, "0")}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: amber } }, r.override !== null ? /* @__PURE__ */ React.createElement("span", { title: `Overridden \u2014 device reported ${fmt(r.kcal)} kcal (used in Race Training Mode once its models are active)` }, fmt(r.override), "*") : r.kcal ? fmt(r.kcal) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.IF, 2))))))), rows.length > 0 && shown.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "No activities match \u201C", filter.trim(), "\u201D."));
+    ), shown.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Date"), /* @__PURE__ */ React.createElement("th", { style: { textAlign: "left" } }, "Activity"), /* @__PURE__ */ React.createElement("th", { style: { textAlign: "left" } }, "Type"), /* @__PURE__ */ React.createElement("th", null, "Duration"), /* @__PURE__ */ React.createElement("th", null, "kcal"), /* @__PURE__ */ React.createElement("th", null, "IF"))), /* @__PURE__ */ React.createElement("tbody", null, shown.map((r) => /* @__PURE__ */ React.createElement("tr", { key: r.key, style: r.superseded ? { opacity: 0.45 } : void 0, title: r.superseded ? "Superseded by Strava data for this day" : void 0 }, /* @__PURE__ */ React.createElement("td", { style: { whiteSpace: "nowrap" } }, r.date, /* @__PURE__ */ React.createElement(ProviderBadge, { provider: r.provider })), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, r.name), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left", color: dim } }, r.type), /* @__PURE__ */ React.createElement("td", null, r.durationMin ? `${Math.floor(r.durationMin / 60)}:${String(r.durationMin % 60).padStart(2, "0")}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: amber } }, r.override !== null ? /* @__PURE__ */ React.createElement("span", { title: `Your figure \u2014 the device reported ${fmt(r.kcal)} kcal. Change or reset it from the workout on the Schedule calendar.` }, fmt(r.override), "*") : r.kcal ? fmt(r.kcal) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.IF, 2))))))), rows.length > 0 && shown.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "No activities match \u201C", filter.trim(), "\u201D."));
   }
   function ProviderBadge({ provider }) {
     const isStrava = provider === "strava";
@@ -4528,6 +4573,81 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     }
     return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "auto auto auto", justifyContent: "start", columnGap: 14, rowGap: 3, alignItems: "center", fontSize: 12.5 } }, stats.types.map((t) => /* @__PURE__ */ React.createElement(React.Fragment, { key: t.type }, /* @__PURE__ */ React.createElement("span", { title: completionTitle(t), style: { display: "flex", alignItems: "center", gap: 6 } }, swatch(t.type), t.type), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 11.5, color: dim } }, fmtHours(t.doneMin), " / ", fmtHours(t.plannedMin)), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontWeight: 600, textAlign: "right" } }, Math.round(t.pct * 100), "%"))), stats.unplanned.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { gridColumn: "1 / -1", fontSize: 11, color: dim, marginTop: 2 } }, "Also logged, not planned: ", stats.unplanned.map((u) => `${u.type} ${fmtHours(u.min)}`).join(", ")));
   }
+  function ActivityKcalOverrideEditor({ activities, onSave, onClose, profile = {}, weightLog = {} }) {
+    const [inputs, setInputs] = useState(() => Object.fromEntries(activities.map((a) => [a.key, String(a.kcal)])));
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState(null);
+    const parsed = activities.map((a) => {
+      const raw = (inputs[a.key] || "").trim();
+      const n = raw === "" ? null : Number(raw);
+      return { a, raw, n, valid: raw === "" || Number.isFinite(n) && n >= 0 && n <= 2e4 };
+    });
+    const allValid = parsed.every((p) => p.valid);
+    const target = (p) => p.n === null || Math.round(p.n) === p.a.deviceKcal ? null : Math.round(p.n);
+    const changes = parsed.filter((p) => p.valid && target(p) !== (p.a.kcalOverridden ? p.a.kcal : null));
+    async function save() {
+      if (!allValid || saving) return;
+      setSaving(true);
+      setError(null);
+      try {
+        for (const p of changes) await onSave(p.a.key, target(p));
+        onClose();
+      } catch (e) {
+        setError(e.message || "Couldn't save.");
+        setSaving(false);
+      }
+    }
+    const age = parseFloat(profile.age);
+    const hrEstimate = (a) => {
+      const kg = parseFloat(weightLog[a.date]) || parseFloat(profile.weightKg);
+      return a.avgHr ? hrKcalEstimate(a.avgHr, a.durationMin, profile.sex, kg, age) : null;
+    };
+    const missingProfile = !(parseFloat(profile.weightKg) > 0) || !(age > 0);
+    const total = parsed.reduce((sum, p) => sum + (p.valid && p.n !== null ? Math.round(p.n) : p.a.deviceKcal), 0);
+    return /* @__PURE__ */ React.createElement(Modal, { title: "Calories burned", onClose, icon: ICONS.flame, iconColor: amber, maxWidth: 420 }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginBottom: 14, lineHeight: 1.5 } }, "Use your own figure when the device's estimate is off, or the estimate from the workout's heart rate. It replaces the device's number everywhere the app counts this workout. Leave a field blank to go back to the device's number."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 14 } }, parsed.map((p, i) => /* @__PURE__ */ React.createElement("div", { key: p.a.key }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 2, display: "flex", alignItems: "center", gap: 6 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 2, background: ACTIVITY_COLORS[p.a.activityType] || dim, display: "inline-block", flexShrink: 0 } }), p.a.name, /* @__PURE__ */ React.createElement(ProviderBadge, { provider: p.a.provider })), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 6 } }, p.a.date, p.a.startTime ? ` \xB7 ${fmtStartTime(p.a.startTime)}` : "", " \xB7 ", p.a.activityType, " \xB7 ", p.a.durationMin, "m", " ", "\xB7 device: ", p.a.deviceKcal, " kcal"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8 } }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: "number",
+        min: "0",
+        step: "1",
+        inputMode: "numeric",
+        autoFocus: i === 0,
+        "aria-label": `Calories burned, ${p.a.name}`,
+        value: inputs[p.a.key],
+        placeholder: String(p.a.deviceKcal),
+        onChange: (e) => setInputs((prev) => ({ ...prev, [p.a.key]: e.target.value })),
+        onKeyDown: (e) => {
+          if (e.key === "Enter") save();
+        },
+        style: { width: 120, borderColor: p.valid ? void 0 : coral }
+      }
+    ), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: dim } }, "kcal"), p.raw !== "" && p.raw !== String(p.a.deviceKcal) && /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        className: "btn-ghost",
+        style: { padding: "5px 9px", fontSize: 11.5, marginLeft: "auto" },
+        onClick: () => setInputs((prev) => ({ ...prev, [p.a.key]: String(p.a.deviceKcal) }))
+      },
+      "Use device's"
+    )), (() => {
+      const est = hrEstimate(p.a);
+      if (est !== null) {
+        return /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: dim } }, /* @__PURE__ */ React.createElement("span", { title: "Keytel et al. (2005) heart-rate equation: average HR, moving time, and your sex, age and weight that day" }, "From heart rate (avg ", Math.round(p.a.avgHr), " bpm): ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "~", fmt(est), " kcal")), p.raw !== String(est) && /* @__PURE__ */ React.createElement(
+          "button",
+          {
+            type: "button",
+            className: "btn-ghost",
+            style: { padding: "4px 8px", fontSize: 11.5 },
+            onClick: () => setInputs((prev) => ({ ...prev, [p.a.key]: String(est) }))
+          },
+          "Use this"
+        ));
+      }
+      return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6 } }, !p.a.avgHr ? "No heart-rate data synced for this workout." : missingProfile ? "Add your weight and age in Setup \u2192 Athlete profile to estimate from heart rate." : "Heart-rate data looks off, so no estimate from it.");
+    })(), !p.valid && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: coral, marginTop: 4 } }, "Enter a number from 0 to 20,000.")))), parsed.length > 1 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginTop: 12 } }, "Total: ", /* @__PURE__ */ React.createElement("b", { style: { color: amber } }, fmt(total), " kcal")), error && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: coral, marginTop: 12 } }, error), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 18, justifyContent: "flex-end" } }, /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-ghost", onClick: onClose }, "Cancel"), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-primary", onClick: save, disabled: !allValid || saving }, saving ? "Saving\u2026" : "Save")));
+  }
   function ScheduleTab({
     schedule,
     onAdd,
@@ -4537,6 +4657,8 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     intervalsData,
     matchOverrides,
     onSetMatchOverride,
+    kcalOverrides = {},
+    onSetKcalOverride = null,
     profile,
     setProfile,
     weightLog,
@@ -4556,6 +4678,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const [listView, setListView] = useState(null);
     const [showCalendarExport, setShowCalendarExport] = useState(false);
     const [editingMatchDay, setEditingMatchDay] = useState(null);
+    const [editingKcalKeys, setEditingKcalKeys] = useState(null);
     const [calView, setCalViewState] = useState(() => {
       try {
         return localStorage.getItem("schedule-view") === "week" ? "week" : "month";
@@ -4577,8 +4700,8 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const showCalories = profile.scheduleShowCalories !== false;
     const rt = rtModel(profile, rtCal);
     const activityLibrary = useMemo(
-      () => getActivityLibrary(stravaData, intervalsData),
-      [stravaData, intervalsData]
+      () => getActivityLibrary(stravaData, intervalsData, kcalOverrides),
+      [stravaData, intervalsData, kcalOverrides]
     );
     const actualsByDate = useMemo(() => {
       const map = {};
@@ -4707,7 +4830,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         checked: showCalories,
         onChange: (e) => setProfile((p) => ({ ...p, scheduleShowCalories: e.target.checked }))
       }
-    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), hasDateOverrides && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " limit override"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"), isWeekView && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 per session: ~ estimated", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, ", * personal rate")))), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
+    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit", showActual && onSetKcalOverride ? ", click a matched workout to set its calories" : ""), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), hasDateOverrides && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " limit override"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"), isWeekView && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 per session: ~ estimated", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, ", * personal rate")))), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-ghost",
@@ -4879,15 +5002,32 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         }
         function actualChip(actual, matched, i, manual, parts) {
           const color = ACTIVITY_COLORS[actual.activityType] || dim;
+          const recordings = parts || [actual];
+          const overridden = recordings.some((a) => a.kcalOverridden);
+          const editable = matched && !!onSetKcalOverride;
           const status = `${matched ? "matched to the plan" : "not on the schedule"}${manual ? " \xB7 manually corrected" : ""}`;
-          const title = parts ? `${actual.activityType} \xB7 ${actual.durationMin}min \xB7 ${Math.round(actual.kcal)} kcal \xB7 ${parts.length} back-to-back sessions \xB7 ${status}
-` + parts.map((a) => `\u2022 ${a.startTime ? `${fmtStartTime(a.startTime)} \xB7 ` : ""}${a.name} \xB7 ${a.durationMin}min \xB7 ${Math.round(a.kcal)} kcal`).join("\n") : `${actual.name} \xB7 ${actual.activityType} \xB7 ${actual.durationMin}min \xB7 ${status}`;
+          const kcalNote = `${overridden ? " \xB7 calories set by you" : ""}${editable ? " \u2014 click to set calories burned" : ""}`;
+          const title = parts ? `${actual.activityType} \xB7 ${actual.durationMin}min \xB7 ${Math.round(actual.kcal)} kcal \xB7 ${parts.length} back-to-back sessions \xB7 ${status}${kcalNote}
+` + parts.map((a) => `\u2022 ${a.startTime ? `${fmtStartTime(a.startTime)} \xB7 ` : ""}${a.name} \xB7 ${a.durationMin}min \xB7 ${Math.round(a.kcal)} kcal${a.kcalOverridden ? " (yours)" : ""}`).join("\n") : `${actual.name} \xB7 ${actual.activityType} \xB7 ${actual.durationMin}min \xB7 ${Math.round(actual.kcal)} kcal \xB7 ${status}${kcalNote}`;
           return /* @__PURE__ */ React.createElement(
             "div",
             {
               key: `a${i}`,
               title,
+              role: editable ? "button" : void 0,
+              tabIndex: editable ? 0 : void 0,
+              onClick: editable ? (e) => {
+                e.stopPropagation();
+                setEditingKcalKeys(recordings.map((a) => a.key));
+              } : void 0,
+              onKeyDown: editable ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setEditingKcalKeys(recordings.map((a) => a.key));
+                }
+              } : void 0,
               style: {
+                cursor: editable ? "pointer" : void 0,
                 border: `1px solid ${color}`,
                 color,
                 borderRadius: 3,
@@ -4905,6 +5045,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, actual.activityType, " \xB7 ", actual.durationMin, "m"),
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-emoji" }, ACTIVITY_EMOJI[actual.activityType] || "\u{1F3AF}"),
             manual && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 8, color }),
+            overridden && /* @__PURE__ */ React.createElement("span", { style: { display: "flex" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 8, color })),
             kcalBadge(actual.kcal, false, false)
           );
         }
@@ -5087,6 +5228,19 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           }
         ), a.activityType, " \xB7 ", a.durationMin, "m \xB7 ", a.name)))), mode === "auto" && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10.5, color: dim, marginTop: 4 } }, "Auto-detected", actualNames.length ? ` \u2014 matched to "${actualNames.join('", "')}"` : " \u2014 no match found"));
       }), day.dayActuals.length === 0 && day.pairs.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim } }, "No Strava/intervals.icu activities synced for this day.")));
+    })(), editingKcalKeys && (() => {
+      const acts = editingKcalKeys.map((k) => activityLibrary.find((a) => a.key === k)).filter(Boolean);
+      if (!acts.length) return null;
+      return /* @__PURE__ */ React.createElement(
+        ActivityKcalOverrideEditor,
+        {
+          activities: acts,
+          onSave: onSetKcalOverride,
+          onClose: () => setEditingKcalKeys(null),
+          profile,
+          weightLog
+        }
+      );
     })(), showCalendarExport && /* @__PURE__ */ React.createElement(Modal, { title: "Export to calendar", onClose: () => setShowCalendarExport(false), icon: ICONS.calendar, maxWidth: 720 }, /* @__PURE__ */ React.createElement(CalendarExportCard, null)), listView && /* @__PURE__ */ React.createElement(
       Modal,
       {
@@ -5506,6 +5660,8 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     intervalsData,
     matchOverrides,
     onSetMatchOverride,
+    kcalOverrides,
+    onSetKcalOverride,
     profile,
     setProfile,
     weightLog,
@@ -5553,7 +5709,10 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       setSel(null);
       setExcluded(/* @__PURE__ */ new Set());
     }, [ws]);
-    const activityLibrary = useMemo(() => getActivityLibrary(stravaData, intervalsData), [stravaData, intervalsData]);
+    const activityLibrary = useMemo(
+      () => getActivityLibrary(stravaData, intervalsData, kcalOverrides),
+      [stravaData, intervalsData, kcalOverrides]
+    );
     const chartTo = shiftDateKey(chartFrom, chartWeeks * 7 - 1);
     const occsFor = (from, to) => source === "planned" ? expandPlannedOccurrences(schedule, from, to) : actualOccurrences(activityLibrary, from, to);
     const races = useMemo(() => getRaces(schedule), [schedule]);
@@ -6113,6 +6272,8 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         onSetMatchOverride,
         profile,
         setProfile,
+        kcalOverrides,
+        onSetKcalOverride,
         weightLog,
         matchedKcalRates,
         rtCal,

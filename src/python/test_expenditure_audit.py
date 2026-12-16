@@ -90,6 +90,21 @@ class AuditTests(unittest.TestCase):
         self.assertIn("meanDailyExpenditure", r["split"])
         self.assertTrue(ea.format_report(r))
 
+    def test_kcal_overrides_replace_device_calories(self):
+        store = make_store(days=10)
+        store["intervals-cache"] = {"activities": [
+            {"id": "i9", "start_date_local": "2026-07-01T07:00:00", "moving_time": 3600, "calories": 500}]}
+        a = store["strava-cache"]["activities"][1]
+        day = a["start_date_local"][:10]
+        store["activity-kcal-overrides"] = {f"strava-{a['id']}": 123, "intervals-i9": 77}
+        start = dt.date.fromisoformat(day)
+        rows = ea.build_days(store, start, start, {})
+        self.assertEqual(rows[0]["exKcal"], 123)
+        self.assertEqual(ea.intervals_kcal(store["intervals-cache"]["activities"][0],
+                                           store["activity-kcal-overrides"]), 77)
+        # without an override, the device's figure stands
+        self.assertEqual(ea.strava_kcal(a, {}), a["calories"])
+
 
 if __name__ == "__main__":
     unittest.main()
