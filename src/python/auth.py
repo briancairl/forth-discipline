@@ -391,6 +391,30 @@ class Auth:
             self._save(data)
         self.limiter.clear(address)
 
+    def set_password_locally(self, password, username=None):
+        """Sets the password from the machine itself, with no current password
+        or setup code: for an installer creating the account, or a "reset
+        password" run by the person at that computer (anyone who can run
+        this can already read the data). Creates the account if there's none
+        (username, default "athlete"); otherwise keeps its username. Signs
+        out every device."""
+        check_new_password(password)
+        with self._lock:
+            acct = self._account()
+            now = int(self.clock())
+            if acct:
+                data = self._load()
+                data["account"]["password_hash"] = hash_password(password)
+                data["account"]["password_changed_at"] = now
+            else:
+                data = {"account": {"username": clean_username(username or "athlete"),
+                                    "password_hash": hash_password(password),
+                                    "created_at": now, "password_changed_at": now}}
+            data["sessions"] = {}
+            self._save(data)
+            self._setup_code = None
+            return data["account"]["username"]
+
     def import_legacy(self, username, password):
         """Moves a pre-existing Basic Auth login (config.json's plain-text
         access_username/access_password) into the hashed account, once."""

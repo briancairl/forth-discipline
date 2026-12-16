@@ -11,16 +11,19 @@ name on purpose, so existing installs and their data carry over untouched.
 ## Windows: setup wizard
 
 No Docker, Python or admin rights needed. Download
-**`FourthDiscipline-Setup.exe`** from the
+[**`FourthDiscipline-Setup.exe`**](https://github.com/briancairl/forth-discipline/releases/latest/download/FourthDiscipline-Setup.exe)
+(always the newest; also on the
 [latest release](https://github.com/briancairl/forth-discipline/releases/latest)
-and run it.
+page) and run it.
 
 - Windows may say "Windows protected your PC" (the installer isn't
   code-signed): click **More info**, then **Run anyway**. Each release also
   has a `.sha256` file to check the download against.
 - The wizard asks who can open the app (**only this computer**, the default,
   or also your phone on the same network), a username, and the port. It
-  generates a password and shows it at the end.
+  creates your sign-in with a generated password and shows it at the end
+  (only a hash of it is stored). Change it in Setup → Account; forgot it?
+  Start menu → **Reset Fourth Discipline password** sets a new one.
 - It installs to `%LOCALAPPDATA%\Programs\FourthDiscipline`, with your data
   kept separately in `%LOCALAPPDATA%\FourthDiscipline\data`. It adds Start
   menu shortcuts (open, stop, data folder) and, if you leave it ticked,
@@ -30,16 +33,24 @@ and run it.
   For Strava, create your own API application with **localhost** as its
   Authorization Callback Domain.
 - **Updating**: run a newer `FourthDiscipline-Setup.exe`. It replaces the
-  app and keeps your data, login and connections.
+  app and keeps your data, sign-in and connections.
 - **Uninstalling** (Settings → Apps) asks whether to delete your data too;
   the default keeps it.
 - Logs: `%LOCALAPPDATA%\FourthDiscipline\data\logs\server.log`.
 
 The installer bundles Python from python.org's official Windows build, so it
 doesn't touch any Python you have installed. It's built and tested on a real
-Windows machine by `.github/workflows/windows-installer.yml`: install, run,
-update and uninstall. **Releasing**: push a tag such as `v1.0.0`, and the
-workflow attaches the tested installer to that release.
+Windows machine by `.github/workflows/windows-installer.yml`: install, sign
+in, run, update and uninstall.
+
+**Publishing** is automatic: every push to `main` that changes the app (or
+the installer) builds and tests it, then publishes a new GitHub release
+tagged `vYYYY.MM.DD.N`, with the installer and its `.sha256`. Only a build
+that passed is published. Pushing a tag like `v1.0.0` publishes a release
+under that name, and Actions → Windows installer → **Run workflow** (with
+"publish" ticked) publishes from `main` on demand. Branches and pull
+requests only build and test; their installer is a downloadable artifact of
+the run.
 
 ## Running with Docker
 

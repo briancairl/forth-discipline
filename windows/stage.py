@@ -42,7 +42,7 @@ PYTHON_SKIP = ("tools/Lib/site-packages/", "tools/Lib/test/", "tools/Lib/idlelib
                "tools/include/", "tools/libs/")
 
 # What the server serves or runs (see STATIC_ASSETS / ROOT in server.py).
-APP_FILES = ["index.html", "configs/manifest.json", "configs/config.example.json"]
+APP_FILES = ["index.html", "signin.html", "configs/manifest.json", "configs/config.example.json"]
 APP_DIRS = ["assets", "src/js", "src/python"]
 
 

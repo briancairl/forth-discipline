@@ -2,8 +2,16 @@ name: Windows installer
 
 # Builds FourthDiscipline-Setup.exe (windows/installer/FourthDiscipline.iss),
 # then installs, runs, updates and uninstalls it on a real Windows machine
-# (windows/ci/smoke-test.ps1). Pushing a tag vX.Y.Z also attaches the tested
-# installer to the GitHub release for that tag, creating the release if needed.
+# (windows/ci/smoke-test.ps1). Only a build that passed is published.
+#
+# Publishing (the "release" job), so the newest installer is always at
+#   https://github.com/<owner>/<repo>/releases/latest/download/FourthDiscipline-Setup.exe
+# - every push to main that changes the app: a new release, tagged
+#   vYYYY.MM.DD.N (N = this workflow's run number);
+# - a pushed tag vX.Y.Z: a release for that tag;
+# - "Run workflow" on main with "publish" ticked: a new release, as for a push.
+# Branches and pull requests only build and test; the installer is kept as a
+# downloadable artifact of the run.
 
 on:
   push:
@@ -14,6 +22,7 @@ on:
       - 'windows/**'
       - 'src/**'
       - 'index.html'
+      - 'signin.html'
       - 'assets/**'
       - 'configs/manifest.json'
       - '.github/workflows/windows-installer.yml'
@@ -22,20 +31,35 @@ on:
       - 'windows/**'
       - 'src/**'
       - 'index.html'
+      - 'signin.html'
       - 'assets/**'
       - 'configs/manifest.json'
       - '.github/workflows/windows-installer.yml'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the tested installer as a new release (main only)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+# One build per branch/PR at a time; a newer push cancels an older branch
+# build, but never a main or tag build that may be publishing.
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
     name: Build and test the setup wizard
     runs-on: windows-latest
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
 
@@ -44,15 +68,27 @@ jobs:
         shell: pwsh
         env:
           # Via env, never interpolated into the script.
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
         run: |
-          if ($env:REF_TYPE -eq 'tag') { $v = $env:REF_NAME -replace '^v', '' }
-          else { $v = '0.0.0-dev.' + $env:SHA.Substring(0, 7) }
+          $onMain = $env:REF -eq 'refs/heads/main'
+          if ($env:REF_TYPE -eq 'tag') {
+            $tag = $env:REF_NAME; $v = $tag -replace '^v', ''; $publish = $true
+          } elseif ($onMain -and ($env:EVENT -eq 'push' -or ($env:EVENT -eq 'workflow_dispatch' -and $env:PUBLISH_INPUT -eq 'true'))) {
+            $v = (Get-Date).ToUniversalTime().ToString('yyyy.MM.dd') + ".$env:RUN_NUMBER"; $tag = "v$v"; $publish = $true
+          } else {
+            $v = '0.0.0-dev.' + $env:SHA.Substring(0, 7); $tag = ''; $publish = $false
+          }
           if ($v -notmatch '^[0-9A-Za-z.+-]+$') { throw "unexpected version '$v'" }
           "version=$v" >> $env:GITHUB_OUTPUT
-          Write-Host "version $v"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "publish=$($publish.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "version $v; publish: $publish $tag"
 
       - name: Stage files (pinned Python and tzdata, SHA-256 checked)
         run: python windows/stage.py --out build/windows
@@ -79,6 +115,7 @@ jobs:
 
       - name: Smoke test (install, run, update, uninstall)
         shell: pwsh
+        timeout-minutes: 15
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
         run: windows/ci/smoke-test.ps1 -Installer dist\FourthDiscipline-Setup.exe -Version $env:APP_VERSION
@@ -92,9 +129,9 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Attach to the GitHub release
+    name: Publish to GitHub Releases
     needs: build
-    if: github.ref_type == 'tag'
+    if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -107,9 +144,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA: ${{ github.sha }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "Fourth Discipline $TAG" --generate-notes
+          set -euo pipefail
+          hash="$(cut -d' ' -f1 dist/FourthDiscipline-Setup.exe.sha256)"
+          {
+            echo "## Install on Windows"
+            echo
+            echo "Download **FourthDiscipline-Setup.exe** below and run it. No admin rights, Docker or Python needed."
+            echo "Windows may say \"Windows protected your PC\" (the installer isn't code-signed): click **More info**, then **Run anyway**."
+            echo "To update, run a newer installer: your data, sign-in and connections are kept."
+            echo
+            echo "SHA-256 of the installer: \`$hash\`"
+            echo
+            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" -f target_commitish="$SHA" --jq .body || true
+          } > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --target "$SHA" --title "Fourth Discipline $VERSION" --notes-file notes.md --latest
           fi
           gh release upload "$TAG" dist/FourthDiscipline-Setup.exe dist/FourthDiscipline-Setup.exe.sha256 --clobber
+          echo "Published $TAG: https://github.com/$GH_REPO/releases/tag/$TAG"

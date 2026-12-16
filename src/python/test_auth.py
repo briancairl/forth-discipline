@@ -164,6 +164,23 @@ class AuthTests(unittest.TestCase):
         self.auth.sign_in("athlete", "old-basic-pw")
         self.assertFalse(self.auth.import_legacy("x", "y"))
 
+    def test_set_password_locally(self):
+        # No account: creates one, no setup code needed, setup mode ends.
+        self.assertEqual(self.auth.set_password_locally("first-pass-1", "kim"), "kim")
+        self.assertTrue(self.auth.has_account())
+        self.assertIsNone(self.auth.setup_code())
+        token = self.auth.sign_in("kim", "first-pass-1")
+        # Existing account: keeps the username, replaces the password, signs everyone out.
+        self.assertEqual(self.auth.set_password_locally("second-pass-2", "ignored"), "kim")
+        self.assertIsNone(self.auth.session(token))
+        with self.assertRaises(auth.AuthError):
+            self.auth.sign_in("kim", "first-pass-1")
+        self.assertTrue(self.auth.sign_in("kim", "second-pass-2"))
+        with self.assertRaises(auth.AuthError):
+            self.auth.set_password_locally("short")
+        with open(self.path) as f:
+            self.assertNotIn("second-pass-2", f.read())
+
     def test_helpers(self):
         self.assertEqual(auth.read_cookie("a=1; fd_session=abc; b=2"), "abc")
         self.assertIsNone(auth.read_cookie("a=1"))

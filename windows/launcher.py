@@ -17,8 +17,12 @@ Data lives apart from the app, so reinstalling (updating) never touches it:
     launcher.py status        print whether it's running
     launcher.py serve         run the server in this process (what `start` spawns)
     launcher.py init-config --port P [--network] [--username U]
-                              write config.json for a new install; leaves an
-                              existing one alone (an update keeps your login)
+                              new install: write config.json and create the
+                              sign-in account with a generated password
+                              (printed once). An update keeps both as they are.
+    launcher.py reset-password
+                              set a new generated password (signs out every
+                              device) and show it
 
 Stdlib only, and also runs on Linux/macOS so it can be tested anywhere.
 """
@@ -57,6 +61,22 @@ def pid_path():
 
 def log_path():
     return os.path.join(data_dir(), "logs", "server.log")
+
+
+def auth_path():
+    return os.path.join(data_dir(), "secrets", "auth.json")
+
+
+def app_modules():
+    """Makes the app's own modules (server, auth) and vendored tzdata importable."""
+    for p in (os.path.join(APP_DIR, "vendor"), os.path.join(APP_DIR, "src", "python")):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
+def new_password():
+    # 16 characters from letters, digits, - and _ (about 96 bits).
+    return secrets.token_urlsafe(12)
 
 
 def read_config():
@@ -166,7 +186,7 @@ def cmd_serve(_args):
     os.environ.setdefault("EB_UPDATE_MODE", "windows")
     if app_version():
         os.environ["EB_APP_VERSION"] = app_version()
-    sys.path[:0] = [os.path.join(APP_DIR, "src", "python"), os.path.join(APP_DIR, "vendor")]
+    app_modules()
 
     with open(pid_path(), "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
@@ -243,39 +263,62 @@ def cmd_status(_args):
 
 
 def cmd_init_config(args):
-    """Writes config.json for a NEW install and prints its login as JSON (the
-    installer shows it). An existing config is left as is: updating never
-    changes the port or login."""
+    """New install: writes config.json and creates the sign-in account with a
+    generated password, printed once as JSON for the installer to show (only
+    its hash is stored, in secrets/auth.json). An update keeps the existing
+    config and account untouched."""
+    app_modules()
+    import auth
     path = config_path()
-    if os.path.exists(path):
-        cfg = read_config()
-        print(json.dumps({"created": False, "username": cfg.get("access_username"), "port": cfg.get("port")}))
-        return 0
-    if not 1024 <= args.port <= 65535:
-        print(json.dumps({"error": "port must be from 1024 to 65535"}))
-        return 2
-    cfg = {
-        "port": args.port,
-        "bind_address": "0.0.0.0" if args.network else "127.0.0.1",
-        "access_username": args.username,
-        "access_password": secrets.token_urlsafe(12),
-        "tls_enabled": False,
-        "macrosfirst_sync_time": "04:00",
-    }
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, path)
-    print(json.dumps({"created": True, "username": cfg["access_username"],
-                      "password": cfg["access_password"], "port": cfg["port"]}))
+    if not os.path.exists(path):
+        if not 1024 <= args.port <= 65535:
+            print(json.dumps({"error": "port must be from 1024 to 65535"}))
+            return 2
+        cfg = {
+            "port": args.port,
+            "bind_address": "0.0.0.0" if args.network else "127.0.0.1",
+            "tls_enabled": False,
+            "macrosfirst_sync_time": "04:00",
+        }
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp, path)
+    a = auth.Auth(auth_path())
+    out = {"created": False, "username": a.username(), "port": port()}
+    if not a.has_account():
+        try:
+            password = new_password()
+            out.update(created=True, username=a.set_password_locally(password, args.username),
+                       password=password)
+        except auth.AuthError as e:
+            print(json.dumps({"error": str(e)}))
+            return 2
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_reset_password(_args):
+    """Forgot the password: sets a new generated one and shows it. Every
+    signed-in device has to sign in again with it."""
+    app_modules()
+    import auth
+    password = new_password()
+    username = auth.Auth(auth_path()).set_password_locally(password)
+    if WINDOWS and sys.stdout is None:
+        message(f"Your new Fourth Discipline password:\n\n    Username:  {username}\n    Password:  {password}\n\n"
+                "Every device was signed out: sign in again with it. (Ctrl+C copies this message.)\n"
+                "Change it any time in Setup > Account.")
+    else:
+        print(json.dumps({"username": username, "password": password}))
     return 0
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="launcher.py", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("open", "start", "stop", "status", "serve"):
+    for name in ("open", "start", "stop", "status", "serve", "reset-password"):
         sub.add_parser(name)
     ic = sub.add_parser("init-config")
     ic.add_argument("--port", type=int, default=8081)
@@ -283,7 +326,8 @@ def main(argv=None):
     ic.add_argument("--username", default="athlete")
     args = ap.parse_args(argv)
     handler = {"open": cmd_open, "start": cmd_start, "stop": cmd_stop, "status": cmd_status,
-               "serve": cmd_serve, "init-config": cmd_init_config}[args.cmd]
+               "serve": cmd_serve, "init-config": cmd_init_config,
+               "reset-password": cmd_reset_password}[args.cmd]
     return handler(args) or 0
 
 

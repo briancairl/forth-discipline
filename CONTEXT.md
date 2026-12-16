@@ -92,8 +92,12 @@ side by side, status/backup/config-set/rollback per instance, data and login iso
 ## Windows setup wizard (`windows/`)
 
 For running the app natively on Windows, no Docker. Released as `FourthDiscipline-Setup.exe` on GitHub
-Releases; `.github/workflows/windows-installer.yml` builds it on `windows-latest` for pushes touching the
-app or `windows/`, smoke-tests it, and on a `v*` tag attaches it (and a `.sha256`) to that release.
+Releases (stable link: `releases/latest/download/FourthDiscipline-Setup.exe`).
+`.github/workflows/windows-installer.yml` builds it on `windows-latest` for pushes and PRs touching the app
+or `windows/`, smoke-tests it, and only then publishes (job `release`, the only one with `contents: write`):
+every push to `main` → a new release `vYYYY.MM.DD.<run number>`; a `v*` tag → that release; Run workflow on
+main with `publish` → a new release. Notes carry install steps, the SHA-256 and GitHub's generated notes.
+Releases are created with the workflow token, which doesn't trigger another run.
 
 - `windows/stage.py`: stages what the installer packs. Python **3.14.x** for Windows from the official
   `python` NuGet package (pip, tests, Tk, headers stripped), `tzdata` from PyPI into `app/vendor/`
@@ -103,19 +107,25 @@ app or `windows/`, smoke-tests it, and on a `v*` tag attaches it (and a `.sha256
   `x64compatible`): per-user install, no admin (`PrivilegesRequired=lowest`). App in
   `%LOCALAPPDATA%\Programs\FourthDiscipline` (replaced wholesale on update via `[InstallDelete]`), data in
   `%LOCALAPPDATA%\FourthDiscipline\data` (`EB_DATA_DIR`, never touched by an update). Wizard pages for a new
-  install only: who can connect (`bind_address` 127.0.0.1 or 0.0.0.0), username, port; the password comes from
-  `launcher.py init-config` and is shown on the last page. Updates stop the running server first
+  install only: who can connect (`bind_address` 127.0.0.1 or 0.0.0.0), username, port. `launcher.py
+  init-config` writes config.json and creates the in-app sign-in account directly
+  (`auth.Auth.set_password_locally`, no setup code: pythonw has no terminal to show one) with a generated
+  password, printed once and shown on the last page; only its hash is stored. Start menu "Reset Fourth
+  Discipline password" runs `launcher.py reset-password` (new generated password, every device signed out,
+  shown in a dialog). Updates stop the running server first
   (`PrepareToInstall`) and restart it if it was running. Silent install takes `/PORT= /NETWORK= /USERNAME=`.
   Uninstall asks before deleting data (a silent uninstall keeps it). Keep the file ASCII-only (no BOM).
 - `windows/launcher.py` (stdlib; also runs on Linux for testing): `open` / `start` / `stop` / `status` /
-  `serve` / `init-config`. `serve` sets `EB_DATA_DIR`, `EB_UPDATE_MODE=windows`, `EB_APP_VERSION`, logs to
+  `serve` / `init-config` / `reset-password`. `serve` sets `EB_DATA_DIR`, `EB_UPDATE_MODE=windows`, `EB_APP_VERSION`, logs to
   `data/logs/server.log` (pythonw has no console) and writes `server.pid`; `start` spawns it detached with
   `pythonw.exe` and waits for the port; `stop` kills the pid only after checking it's this install's
   pythonw (a stale pid can't kill another program). Dialogs only under pythonw, never under python.exe.
 - Server bits for it: `bind_address` in config.json (`get_bind_address()`), and `EB_UPDATE_MODE=windows`
   (Update card links to the latest release; `/api/update` answers 409; `/api/update/status` has `version`).
-- `windows/ci/smoke-test.ps1`: silent install, files/config/shortcuts, server answers with a login and 401
-  without, loopback only, update keeps data and login and restarts the server, stop, uninstall keeps data.
+- `windows/ci/smoke-test.ps1`: silent install, files/config/shortcuts, the account exists (hash only, no
+  plain text anywhere), signed out → redirect to /signin and 401 on the API, reset-password + cookie sign-in,
+  loopback only, update keeps data and account (and the session) and restarts the server, stop, uninstall
+  keeps data.
 
 ## Build process
 

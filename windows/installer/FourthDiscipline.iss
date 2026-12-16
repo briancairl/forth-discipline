@@ -68,6 +68,7 @@ Source: "{#StageDir}\launcher.py"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\{#AppName}\{#AppName}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\launcher.py"" open"; WorkingDir: "{app}"; IconFilename: "{app}\app\assets\app.ico"; Comment: "Open Fourth Discipline in your browser"
 Name: "{autoprograms}\{#AppName}\Stop {#AppName}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\launcher.py"" stop"; WorkingDir: "{app}"; IconFilename: "{app}\app\assets\app.ico"; Comment: "Stop the Fourth Discipline server"
+Name: "{autoprograms}\{#AppName}\Reset {#AppName} password"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\launcher.py"" reset-password"; WorkingDir: "{app}"; IconFilename: "{app}\app\assets\app.ico"; Comment: "Forgot your password? Sets a new one and shows it"
 Name: "{autoprograms}\{#AppName}\{#AppName} data folder"; Filename: "{localappdata}\FourthDiscipline\data"; Comment: "Your settings, connections and logs"
 Name: "{autoprograms}\{#AppName}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\launcher.py"" open"; WorkingDir: "{app}"; IconFilename: "{app}\app\assets\app.ico"; Tasks: desktopicon
@@ -101,7 +102,7 @@ begin
   Result := DataDir() + '\configs\config.json';
 end;
 
-{ An update keeps its config: the port and login pages are only for a new install. }
+{ An update keeps its config and account: the access and sign-in pages are only for a new install. }
 function IsUpdate(): Boolean;
 begin
   Result := FileExists(ConfigFile());
@@ -164,8 +165,8 @@ begin
     AccessPage.SelectedValueIndex := 0;
 
   LoginPage := CreateInputQueryPage(AccessPage.ID,
-    'Login', 'Fourth Discipline asks for a login, so other people and programs can''t open it.',
-    'A password is generated for you and shown at the end. Your browser can remember it.');
+    'Sign-in', 'Fourth Discipline asks you to sign in, so other people and programs can''t open it.',
+    'A password is generated for you and shown at the end. Your browser can remember it, and you can change it in the app.');
   LoginPage.Add('Username:', False);
   LoginPage.Add('Port (leave as is unless another program already uses it):', False);
   LoginPage.Values[0] := ExpandConstant('{param:USERNAME|athlete}');
@@ -252,12 +253,13 @@ begin
   if CurPageID <> wpFinished then Exit;
   Text := 'Fourth Discipline is installed. It opens in your browser at http://localhost:' + LoginPort + '/';
   if NewLogin then
-    Text := Text + #13#10#13#10 + 'Your login (your browser can remember it):' + #13#10 +
+    Text := Text + #13#10#13#10 + 'Your sign-in (write it down, or let your browser remember it):' + #13#10 +
             '    Username:  ' + LoginUser + #13#10 +
             '    Password:  ' + LoginPassword + #13#10#13#10 +
-            'It''s also saved in ' + ConfigFile() + '. Next, connect your apps in Setup > Connected Apps.'
+            'Change it any time in Setup > Account. Forgot it? Start menu > Reset Fourth Discipline password.' +
+            #13#10#13#10 + 'Next, connect your apps in Setup > Connected Apps.'
   else if LoginUser <> '' then
-    Text := Text + #13#10#13#10 + 'Your data, login (' + LoginUser + ') and connections were kept.';
+    Text := Text + #13#10#13#10 + 'Your data, sign-in (' + LoginUser + ') and connections were kept.';
   WizardForm.FinishedLabel.Caption := Text;
   WizardForm.FinishedLabel.AutoSize := True;
 end;
