@@ -125,8 +125,10 @@ startup_log() {
 
 # Waits (up to ~60s — `tailscale cert` can take a while) for the server to
 # finish starting after `since`, then says whether HTTPS came up, and if not,
-# why. Sets HTTPS_URL on success.
+# why. Sets HTTPS_URL on success, and SETUP_CODE when the server has no
+# account yet (it prints a one-time code for creating it in the app).
 HTTPS_URL=""
+SETUP_CODE=""
 report_https() {
   local since="${1:-}" logs="" i waited=0
   # Done = HTTPS up, a definite failure, or startup finished without TLS.
@@ -146,6 +148,7 @@ report_https() {
     fi
     sleep 2
   done
+  SETUP_CODE="$(printf '%s' "$logs" | sed -n 's/.*setup code: //p' | tail -1)"
   if [ -z "$logs" ]; then
     warn "no startup output from the server yet — check: ssh $HOST 'cd $REMOTE_DIR && docker compose logs'"
     return
@@ -427,4 +430,8 @@ if [ -n "$HTTPS_URL" ]; then
   log "Done — $REVISION is running on $HOST. Open $HTTPS_URL (plain HTTP is also on port ${port:-8081})"
 else
   log "Done — $REVISION is running on $HOST at http://${HOST#*@}:${port:-8081}/ (HTTP only, see above)"
+fi
+if [ -n "$SETUP_CODE" ]; then
+  log "No account on $HOST yet: open the app and create one with setup code $SETUP_CODE"
+  log "  (valid until the server restarts; a restart prints a new one in its log)"
 fi

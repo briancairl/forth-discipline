@@ -6,6 +6,28 @@ const {
 } = Recharts;
 const Papa = window.Papa;
 
+// ---------- sign-in ----------
+// server.py answers an API call with 401 {signin: true} when this device's
+// session is gone (signed out from another device, password changed,
+// --reset-login). Send the page to the app's sign-in screen then, and leave
+// the request pending so nothing flashes an error on the way out.
+(function () {
+  const realFetch = window.fetch.bind(window);
+  let leaving = false;
+  window.fetch = async (...args) => {
+    const res = await realFetch(...args);
+    if (res.status !== 401) return res;
+    let flagged = false;
+    try { flagged = !!(await res.clone().json()).signin; } catch { /* not JSON */ }
+    if (!flagged) return res;
+    if (!leaving) {
+      leaving = true;
+      window.location.assign("/signin?next=" + encodeURIComponent(window.location.pathname + window.location.search + window.location.hash));
+    }
+    return new Promise(() => {});
+  };
+})();
+
 // ---------- design tokens ----------
 // These resolve through CSS custom properties (defined in index.html for
 // both `:root` and `:root[data-theme="light"]`) rather than fixed hex, so
@@ -3818,6 +3840,10 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
       keywords: "google calendar ics ical export sync apple outlook subscribe feed webcal workouts start time",
       content: <CalendarExportCard /> },
 
+    { id: "account", title: "Account", icon: ICONS.user,
+      keywords: "account sign in sign out log out login logout password change devices sessions username",
+      content: <AccountCard /> },
+
     { id: "update", title: "App update", icon: ICONS.download,
       keywords: "update upgrade git pull docker rebuild version",
       content: <UpdateCard /> },
@@ -4095,6 +4121,156 @@ function CalendarExportCard() {
 // server restarts mid-update, so polling tolerates failed requests and the
 // page reloads once a new version has been deployed.
 const UPDATE_STALE_MS = 2 * 60 * 1000;
+// ---------- account ----------
+// The app's one login (src/python/auth.py): who's signed in, the devices
+// that are, signing out, and changing the password. Self-contained like
+// UpdateCard.
+function fmtAgo(sec) {
+  if (!sec) return "";
+  const mins = Math.round((Date.now() / 1000 - sec) / 60);
+  if (mins < 15) return "active now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.round(hours / 24);
+  return days < 45 ? `${days} day${days === 1 ? "" : "s"} ago` : new Date(sec * 1000).toLocaleDateString();
+}
+
+function AccountCard() {
+  const [info, setInfo] = useState(null);
+  const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const [busy, setBusy] = useState(null); // "signout" | "others" | "password" | <device id> | null
+  const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
+  const [showPw, setShowPw] = useState(false);
+
+  async function load() {
+    try {
+      const res = await fetch("/api/auth/account");
+      if (!res.ok) throw new Error();
+      setInfo(await res.json());
+    } catch {
+      setError("Could not load the account from the local server.");
+    }
+  }
+  // Refresh when the page comes back into view: devices sign in and out
+  // elsewhere while this one sits open.
+  useEffect(() => {
+    load();
+    const onVisible = () => { if (document.visibilityState === "visible") load(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+
+  async function act(kind, url, body, after) {
+    setBusy(kind); setError(null); setNotice(null);
+    try {
+      const data = await postJson(url, body);
+      if (after) after(data);
+      await load();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function signOut() {
+    setBusy("signout");
+    postJson("/api/auth/signout").finally(() => window.location.assign("/signin"));
+  }
+
+  function changePassword(e) {
+    e.preventDefault();
+    const min = info?.minPasswordLength || 8;
+    if (pw.next.length < min) return setError(`Use at least ${min} characters for the new password.`);
+    if (pw.next !== pw.confirm) return setError("The two new passwords don't match.");
+    act("password", "/api/auth/password", { current: pw.current, new: pw.next }, () => {
+      setPw({ current: "", next: "", confirm: "" });
+      setNotice("Password changed. Every other device was signed out and needs the new password.");
+    });
+  }
+
+  if (!info) return error ? <Banner kind="error">{error}</Banner> : <div style={{ fontSize: 12.5, color: dim }}>Loading…</div>;
+  const others = info.sessions.filter((s) => !s.current).length;
+  const pwType = showPw ? "text" : "password";
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ fontSize: 13 }}>
+          Signed in as <b style={{ fontFamily: mono }}>{info.username}</b>
+        </div>
+        <button className="btn-ghost" onClick={signOut} disabled={!!busy}>
+          {busy === "signout" ? "Signing out…" : "Sign out"}
+        </button>
+      </div>
+
+      <div className="fieldlabel" style={{ marginTop: 20 }}>Signed-in devices</div>
+      <div style={{ border: `1px solid ${line}`, borderRadius: 4 }}>
+        {info.sessions.map((s, i) => (
+          <div key={s.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 12px", borderTop: i ? `1px solid ${line}` : "none", fontSize: 12.5 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontWeight: 600 }}>
+                {s.device}
+                {s.current && <span style={{ marginLeft: 8, fontSize: 10.5, fontWeight: 700, color: cyan, letterSpacing: "0.06em", textTransform: "uppercase" }}>This device</span>}
+              </div>
+              <div style={{ fontSize: 11.5, color: dim, fontFamily: mono, marginTop: 2 }}>
+                {[s.address, s.current ? "active now" : fmtAgo(s.last_seen), s.created_at && `since ${new Date(s.created_at * 1000).toLocaleDateString()}`].filter(Boolean).join(" · ")}
+              </div>
+            </div>
+            {!s.current && (
+              <button className="btn-ghost" style={{ padding: "5px 10px", fontSize: 12 }} disabled={!!busy}
+                onClick={() => act(s.id, "/api/auth/revoke", { id: s.id })}>
+                {busy === s.id ? "…" : "Sign out"}
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+      {others > 0 && (
+        <button className="btn-ghost" style={{ marginTop: 10 }} disabled={!!busy}
+          onClick={() => act("others", "/api/auth/signout-others", {}, (d) => setNotice(`Signed out ${d.signedOut} other device${d.signedOut === 1 ? "" : "s"}.`))}>
+          {busy === "others" ? "Signing out…" : `Sign out ${others} other device${others === 1 ? "" : "s"}`}
+        </button>
+      )}
+
+      <form onSubmit={changePassword} style={{ marginTop: 24, paddingTop: 18, borderTop: `1px solid ${line}` }}>
+        <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 10 }}>Change password</div>
+        <input type="text" autoComplete="username" value={info.username} readOnly hidden />
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
+          <Field label="Current password">
+            <input className="inp" type={pwType} autoComplete="current-password" value={pw.current}
+              onChange={(e) => setPw((p) => ({ ...p, current: e.target.value }))} />
+          </Field>
+          <Field label="New password">
+            <input className="inp" type={pwType} autoComplete="new-password" value={pw.next}
+              onChange={(e) => setPw((p) => ({ ...p, next: e.target.value }))} />
+          </Field>
+          <Field label="Confirm new password">
+            <input className="inp" type={pwType} autoComplete="new-password" value={pw.confirm}
+              onChange={(e) => setPw((p) => ({ ...p, confirm: e.target.value }))} />
+          </Field>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 14, marginTop: 14, flexWrap: "wrap" }}>
+          <button className="btn-primary" type="submit" disabled={!!busy || !pw.current || !pw.next}>
+            {busy === "password" ? "Saving…" : "Change password"}
+          </button>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: dim, cursor: "pointer" }}>
+            <input type="checkbox" checked={showPw} onChange={(e) => setShowPw(e.target.checked)} /> Show passwords
+          </label>
+        </div>
+        <div style={{ fontSize: 11.5, color: dim, marginTop: 10, lineHeight: 1.5 }}>
+          Changing it signs out every other device. Forgot it? On the server, run
+          <code> python3 src/python/server.py --reset-login</code> and create the account again from the
+          sign-in page with the new setup code. Your data is kept.
+        </div>
+      </form>
+      {notice && <Banner kind="success">{notice}</Banner>}
+      {error && <Banner kind="error">{error}</Banner>}
+    </div>
+  );
+}
+
 function UpdateCard() {
   const [info, setInfo] = useState(null);
   const [requesting, setRequesting] = useState(false);
