@@ -103,6 +103,41 @@ container restarts on boot as long as the Docker daemon is enabled at boot. The
 in-app Update button is turned off on a remote install; update it with
 `deploy.sh` from here.
 
+## A second instance for someone else
+
+To let a friend use the app without sharing anything with you, run a
+separate copy of it on the same host:
+
+```bash
+deploy/deploy.sh --instance friend --port 8083 local      # on the host itself
+deploy/deploy.sh --instance friend --port 8083 user@host  # or over ssh
+```
+
+- It gets its own compose project, data volume (`energy-balance-friend-data`),
+  image tags and ports (HTTP 8083, HTTPS 8084), so it can't touch your data,
+  and updating or rolling back one doesn't affect the other.
+- It starts **empty**: a fresh login (printed once at the end) and no
+  connected apps. None of your data or secrets is copied into it, and
+  `--force-data` is refused with `--instance`.
+- Your friend connects their own apps in Setup → Connected Apps, including
+  their own Strava API application with your host's `*.ts.net` name as its
+  callback domain (which also avoids Strava's limit on athletes per app).
+- Manage it with the same commands plus `--instance friend`: update
+  (`deploy/deploy.sh --instance friend local`), `--status`, `--backup`,
+  `--rollback`, `--config-set`. `--port` is only needed the first time; the
+  script refuses ports already in use on the host.
+- `local` deploys onto the machine you run the script on, without ssh. It
+  works for the default install too.
+
+**Share only that instance over Tailscale.** Share the host from the
+Tailscale admin console (Machines → ⋯ → Share), then limit people you share
+with to the friend's ports with the rules in
+[`deploy/tailscale-policy.example.hujson`](deploy/tailscale-policy.example.hujson).
+Without them, Tailscale's default policy lets them reach every port on the
+host, including your own instance.
+
+You run the host, so you can still read your friend's data; tell them.
+
 ## Connected Apps
 
 Setup → **Connected Apps** connects Strava, intervals.icu and MacrosFirst from

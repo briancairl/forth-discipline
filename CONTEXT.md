@@ -73,6 +73,20 @@ the node's own name). After start/restart, deploy.sh reads the server's startup 
 (`PYTHONUNBUFFERED=1` in the image makes it show up) and reports whether HTTPS came up.
 `--config-set KEY=VALUE` edits the volume's config.json via `deploy/config_set.py`.
 
+**Named instances** (`--instance NAME`, for a second user on the same host): every name that could
+collide is derived from NAME. Compose project `energy-balance-NAME`, volume `energy-balance-NAME-data`,
+images `energy-balance:NAME-app` / `NAME-previous` / `NAME-deploy-*`, remote dir `~/energy-balance-NAME`.
+`docker-compose.remote.yml` reads them from `.env` (`EB_PROJECT`, `EB_VOLUME`, `EB_IMAGE`) and defaults
+to the original names, so existing installs upgrade in place. A new instance is seeded with a **fresh**
+config only (`--port P`: port P, tls_port P+1, tls_enabled, username NAME, random password printed
+once), never this machine's data; `--force-data` is refused with `--instance`. Before a new instance
+starts, `deploy.sh` refuses ports already published by another compose project or listening (`ss`).
+Host `local` runs everything on this machine without ssh (no image transfer). Tested end to end against
+a real Docker daemon and over ssh to it: default install, upgrading an old-format remote, two instances
+side by side, status/backup/config-set/rollback per instance, data and login isolation.
+`deploy/tailscale-policy.example.hujson`: the tailnet rules that limit shared users
+(`autogroup:shared`) to one instance's ports on the host, replacing the default allow-all.
+
 ## Build process
 
 Frontend source is `src/js/app-source.jsx`. After editing it, recompile with (from the project root):
