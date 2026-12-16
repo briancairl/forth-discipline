@@ -529,7 +529,7 @@
     const added = [];
     for (const o of occs) {
       if (o.actual) continue;
-      const next = Math.max(0, Math.round(fn(o.durationMin)));
+      const next = Math.max(0, Math.round(fn(o.durationMin, o)));
       if (next === o.durationMin) continue;
       if (o.recurring) {
         (skips.get(o.id) || skips.set(o.id, []).get(o.id)).push(o.date);
@@ -551,8 +551,6 @@
     reps,
     scalePct,
     progressPct,
-    quantStep,
-    quantMode,
     typeScalePct = null,
     typeProgressPct = null
   }) {
@@ -564,11 +562,132 @@
         const typePct = typeScalePct ? (_a = typeScalePct[type]) != null ? _a : 100 : 100;
         const prog = typeProgressPct && typeProgressPct[type] != null ? typeProgressPct[type] : progressPct;
         const factor = scalePct / 100 * (typePct / 100) * Math.pow(1 + prog / 100, r);
-        const dur = quantizeMinutes(Math.round(o.durationMin * factor), quantStep, quantMode);
+        const dur = Math.round(o.durationMin * factor);
         if (dur <= 0) continue;
         out.push({ occ: o, date: shiftDateKey(targetStart, placeOf(o) + r * blockDays), durationMin: dur, rep: r });
       }
     }
+    return out;
+  }
+  function capDayDurations(items, dayMaxMin, quantStep = 0) {
+    const out = items.map((it) => it.durationMin);
+    if (!dayMaxMin) return out;
+    const byDate = /* @__PURE__ */ new Map();
+    items.forEach((it, i) => (byDate.get(it.date) || byDate.set(it.date, []).get(it.date)).push(i));
+    for (const [date, idxs] of byDate) {
+      const max = dayMaxMin[weekdayOfKey(date)];
+      if (!(max > 0)) continue;
+      const total = idxs.reduce((s, i) => s + out[i], 0);
+      if (total <= max) continue;
+      const f = max / total;
+      for (const i of idxs) {
+        const d = out[i] * f;
+        const q = quantStep ? Math.floor(d / quantStep) * quantStep : 0;
+        out[i] = q > 0 ? q : Math.max(1, Math.floor(d));
+      }
+    }
+    return out;
+  }
+  function getDayLimitsMin(profile) {
+    const raw = profile && profile.designerDayLimits || {};
+    const out = {};
+    for (let d = 0; d < 7; d++) {
+      const h = parseFloat(raw[d]);
+      if (h > 0) out[d] = Math.round(h * 60);
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  function finishPlan(plan, { quantStep = 0, quantMode = "nearest", dayLimits = null } = {}) {
+    let out = quantStep ? plan.map((p) => ({ ...p, durationMin: quantizeMinutes(p.durationMin, quantStep, quantMode) })) : plan;
+    if (dayLimits) {
+      const capped = capDayDurations(out, dayLimits, quantStep);
+      out = out.map((p, i) => capped[i] === p.durationMin ? p : { ...p, durationMin: capped[i], capped: true });
+    }
+    return out;
+  }
+  function raceBuildFrame(startWeek, raceDate, weekStart, cycleLen, taperWeeks) {
+    const raceWeek = weekStartKey(raceDate, weekStart);
+    const avail = Math.round(daysBetweenKeys(startWeek, shiftDateKey(raceWeek, -7 * taperWeeks)) / 7);
+    if (avail < 0) return null;
+    const cycles = Math.floor(avail / cycleLen);
+    return { raceWeek, cycles, lead: avail - cycles * cycleLen };
+  }
+  function raceBuildPush(weeks, startWeek) {
+    return (w) => weeks.push({ wk: shiftDateKey(startWeek, 7 * weeks.length), src: 0, ...w });
+  }
+  function pushTaper(push, taperWeeks, src) {
+    for (let i = 1; i <= taperWeeks; i++) push({ phase: "taper", taper: i, src, label: i === taperWeeks ? "Race week" : `Taper ${i}` });
+  }
+  function periodizedWeeks({ startWeek, raceDate, weekStart = 0, up = 3, down = 1, taperWeeks = 3 }) {
+    const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, up + down), taperWeeks);
+    if (!frame) return null;
+    const weeks = [];
+    const push = raceBuildPush(weeks, startWeek);
+    for (let i = 0; i < frame.lead; i++) push({ phase: "lead", label: `Lead-in ${i + 1}` });
+    for (let c = 0; c < frame.cycles; c++) {
+      for (let k = 0; k < up; k++) push({ phase: "build", cycle: c, step: k, label: `Cycle ${c + 1} \xB7 build ${k + 1}` });
+      for (let k = 0; k < down; k++) push({ phase: "recovery", cycle: c, label: `Cycle ${c + 1} \xB7 recovery${down > 1 ? ` ${k + 1}` : ""}` });
+    }
+    push({ phase: "peak", cycle: frame.cycles, step: Math.max(0, up - 1), label: "Peak week" });
+    pushTaper(push, taperWeeks, 0);
+    return { weeks, ...frame };
+  }
+  function baseCycleWeeks({ startWeek, raceDate, weekStart = 0, cycleLen, peakSrc = 0, taperWeeks = 3 }) {
+    const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, cycleLen), taperWeeks);
+    if (!frame) return null;
+    const weeks = [];
+    const push = raceBuildPush(weeks, startWeek);
+    for (let i = 0; i < frame.lead; i++) {
+      const src = cycleLen - frame.lead + i;
+      push({ phase: "lead", src, tick: String(src + 1), label: `Lead-in (base week ${src + 1})` });
+    }
+    for (let c = 0; c < frame.cycles; c++) {
+      for (let k = 0; k < cycleLen; k++) push({ phase: "cycle", cycle: c, src: k, tick: String(k + 1), label: `Cycle ${c + 1} \xB7 week ${k + 1}` });
+    }
+    push({ phase: "peak", cycle: frame.cycles, step: 0, src: peakSrc, label: `Peak week (base week ${peakSrc + 1})` });
+    pushTaper(push, taperWeeks, peakSrc);
+    return { weeks, ...frame };
+  }
+  function raceBuildPlan(occs, {
+    weeks,
+    weekOf = () => 0,
+    dayOf,
+    raceDate,
+    progressKeys = /* @__PURE__ */ new Set(),
+    buildPct = 10,
+    growthPct = 5,
+    typeGrowthPct = null,
+    typeScalePct = null,
+    downPct = 65,
+    peakPct = 100,
+    raceWeekPct = 50
+  }) {
+    const taperWeeks = weeks.filter((w) => w.phase === "taper").length;
+    const peakWeek = weeks.find((w) => w.phase === "peak");
+    const out = [];
+    weeks.forEach((w, i) => {
+      var _a;
+      for (const o of occs) {
+        if (weekOf(o) !== w.src) continue;
+        const date = shiftDateKey(w.wk, dayOf(o));
+        if (date >= raceDate) continue;
+        const t = normalizeActivityType(o.activityType);
+        const g = 1 + (typeGrowthPct && typeGrowthPct[t] != null ? typeGrowthPct[t] : growthPct) / 100;
+        const build = (step) => progressKeys.has(o.key) ? Math.pow(1 + buildPct / 100, step) : 1;
+        const base = typeScalePct ? ((_a = typeScalePct[t]) != null ? _a : 100) / 100 : 1;
+        let f;
+        if (w.phase === "lead") f = 1;
+        else if (w.phase === "build") f = Math.pow(g, w.cycle) * build(w.step);
+        else if (w.phase === "cycle") f = Math.pow(g, w.cycle);
+        else if (w.phase === "recovery") f = Math.pow(g, w.cycle) * downPct / 100;
+        else {
+          const peak = Math.pow(g, peakWeek.cycle) * build(peakWeek.step) * peakPct / 100;
+          f = w.phase === "peak" ? peak : peak * (100 - (100 - raceWeekPct) * w.taper / taperWeeks) / 100;
+        }
+        const dur = Math.round(o.durationMin * base * f);
+        if (dur > 0) out.push({ occ: o, date, durationMin: dur, rep: i, phase: w.phase });
+      }
+    });
     return out;
   }
   function weeksToRanges(weekKeys) {
@@ -614,29 +733,6 @@
   }
   function daysBetween(fromStr, toStr) {
     return Math.round((/* @__PURE__ */ new Date(toStr + "T00:00:00") - /* @__PURE__ */ new Date(fromStr + "T00:00:00")) / 864e5);
-  }
-  const TAPER_VOLUME_FLOOR = 0.4;
-  const TAPER_INTENSITY_FLOOR = 0.9;
-  function getTaperState(schedule, dateStr) {
-    const race = getUpcomingRace(schedule, dateStr);
-    if (!race || !race.taperDays) return null;
-    const daysToRace = daysBetween(dateStr, race.raceDate);
-    if (daysToRace <= 0 || daysToRace > race.taperDays) return null;
-    const progress = race.taperDays > 1 ? (daysToRace - 1) / (race.taperDays - 1) : 0;
-    const volumeFactor = TAPER_VOLUME_FLOOR + (1 - TAPER_VOLUME_FLOOR) * progress;
-    const intensityFactor2 = TAPER_INTENSITY_FLOOR + (1 - TAPER_INTENSITY_FLOOR) * progress;
-    return { race, daysToRace, volumeFactor, intensityFactor: intensityFactor2 };
-  }
-  function getEffectiveSessionsForDate(schedule, dateStr) {
-    const sessions = getScheduledSessionsForDate(schedule, dateStr);
-    const taper = getTaperState(schedule, dateStr);
-    if (!taper) return { sessions, taper: null };
-    const tapered = sessions.map((s) => ({
-      ...s,
-      durationMin: Math.max(0, Math.round(s.durationMin * taper.volumeFactor)),
-      taperIntensityFactor: taper.intensityFactor
-    }));
-    return { sessions: tapered, taper };
   }
   const CARB_LOAD_DAYS = 3;
   const CARB_LOAD_MIN_DURATION = 90;
@@ -728,7 +824,7 @@
     const totals = {};
     for (const dateKey of Object.keys(byDate)) {
       if (dateKey < cutoff || dateKey >= todayKey) continue;
-      const { sessions } = getEffectiveSessionsForDate(schedule, dateKey);
+      const sessions = getScheduledSessionsForDate(schedule, dateKey);
       const raceToday = races.find((r) => r.raceDate === dateKey);
       const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...sessions] : sessions;
       if (!plannedItems.length) continue;
@@ -1699,7 +1795,7 @@
         const stravaActs = stravaByDate[key] || [];
         const intervalsActs = actByDate[key] || [];
         const stravaSynced = stravaSyncedSet.has(key);
-        const { sessions: scheduledSessions, taper } = getEffectiveSessionsForDate(schedule, key);
+        const scheduledSessions = getScheduledSessionsForDate(schedule, key);
         const carbLoad = getCarbLoadState(schedule, key);
         const upcomingRace = getUpcomingRace(schedule, key);
         const raceToday = upcomingRace && upcomingRace.raceDate === key ? upcomingRace : null;
@@ -1731,14 +1827,13 @@
           source = "planned";
           for (const s of scheduledSessions) {
             const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
-            const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF;
             const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt);
             const kcal = cost.kcal;
             plannedKcalById.set(s.id, cost);
             exerciseKcal += kcal;
-            epocKcal += kcal * epocFactorFor(effIF) * profile.epocSensitivity;
+            epocKcal += kcal * epocFactorFor(baseIF) * profile.epocSensitivity;
             durationSec += s.durationMin * 60;
-            ifWeightedSum += effIF * (s.durationMin * 60);
+            ifWeightedSum += baseIF * (s.durationMin * 60);
           }
         } else if (raceToday) {
           source = "planned";
@@ -1759,13 +1854,12 @@
           for (const { planned: s, actual } of pairs) {
             if (actual || s.isRace || !s.stackOnActuals) continue;
             const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
-            const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF;
             const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt);
             plannedKcalById.set(s.id, cost);
             exerciseKcal += cost.kcal;
-            epocKcal += cost.kcal * epocFactorFor(effIF) * profile.epocSensitivity;
+            epocKcal += cost.kcal * epocFactorFor(baseIF) * profile.epocSensitivity;
             durationSec += s.durationMin * 60;
-            ifWeightedSum += effIF * (s.durationMin * 60);
+            ifWeightedSum += baseIF * (s.durationMin * 60);
             stackedKcal += cost.kcal;
             stackedSessions.push(s);
           }
@@ -1932,9 +2026,8 @@
             target: targetDisplay,
             rt: rtActive
           },
-          taper,
           raceLoading,
-          race: (taper == null ? void 0 : taper.race) || (carbLoad == null ? void 0 : carbLoad.race) || raceToday || null,
+          race: (carbLoad == null ? void 0 : carbLoad.race) || raceToday || null,
           // Weight-change rate over this day's fixed target window (same
           // regression the trend correction uses), and the goal's rate.
           actualRateKgWk: dayTrend.insufficient ? null : dayTrend.actualWeeklyRateKg,
@@ -3511,7 +3604,6 @@
   const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const ACTIVITY_COLORS = { Run: coral, Ride: cyan, Swim: mint, Strength: gold, Other: amber };
   const ACTIVITY_EMOJI = { Run: "\u{1F3C3}", Ride: "\u{1F6B4}", Swim: "\u{1F3CA}", Strength: "\u{1F3CB}\uFE0F", Other: "\u26A1" };
-  const DEFAULT_TAPER_DAYS = 10;
   function emptyScheduleForm() {
     return {
       kind: "recurring",
@@ -3531,8 +3623,6 @@
       stackOnActuals: false,
       // count its estimate on top of the day's synced workouts until it's matched (see dailyRows)
       raceDate: toLocalISODate(/* @__PURE__ */ new Date()),
-      taperEnabled: true,
-      taperDays: String(DEFAULT_TAPER_DAYS),
       carbLoadEnabled: true,
       carbLoadDays: String(CARB_LOAD_DAYS),
       sourceActivity: null
@@ -3570,7 +3660,6 @@
         kind: "race",
         ...base,
         raceDate: form.raceDate,
-        taperDays: form.taperEnabled ? Math.max(1, parseInt(form.taperDays) || DEFAULT_TAPER_DAYS) : 0,
         carbLoadDays: form.carbLoadEnabled ? Math.max(1, parseInt(form.carbLoadDays) || CARB_LOAD_DAYS) : 0
       };
     }
@@ -3585,7 +3674,6 @@
     };
   }
   function scheduleFormFromEntry(s) {
-    var _a;
     const common = {
       ...emptyScheduleForm(),
       activityType: normalizeActivityType(s.activityType),
@@ -3602,8 +3690,6 @@
         ...common,
         kind: "race",
         raceDate: s.raceDate,
-        taperEnabled: ((_a = s.taperDays) != null ? _a : DEFAULT_TAPER_DAYS) > 0,
-        taperDays: String(s.taperDays || DEFAULT_TAPER_DAYS),
         carbLoadEnabled: raceCarbLoadDays(s) > 0,
         carbLoadDays: String(raceCarbLoadDays(s) || CARB_LOAD_DAYS)
       };
@@ -3769,7 +3855,7 @@
     }
     return /* @__PURE__ */ React.createElement("div", { onKeyDown: (e) => {
       if (e.key === "Enter" && e.target.tagName === "INPUT" && e.target.type !== "checkbox") handleSubmit();
-    } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, form.kind === "race" ? "A one-off event on a specific date. Training in the taper window before it is automatically scaled down, and carbs load up in the final days." : form.kind === "single" ? "A single session on one specific date \u2014 doesn't repeat, and won't affect any other day." : requireEndDate ? "Adds one single session on each picked weekday between the start and end dates. Each one can then be edited, scaled or removed on its own." : /* @__PURE__ */ React.createElement(React.Fragment, null, "Repeats on the days you pick, within the date range. Projects up to ", FORWARD_DAYS, " days ahead on the dashboard as an estimate \u2014 once a real activity syncs in for that day, it takes over automatically.")), !isEdit && allowedKinds.length > 1 && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, marginBottom: 16 } }, allowedKinds.includes("recurring") && /* @__PURE__ */ React.createElement(
+    } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, form.kind === "race" ? "A one-off event on a specific date. Carbs load up in the final days before it; plan the taper itself as shorter sessions (the Designer's periodized template builds one)." : form.kind === "single" ? "A single session on one specific date \u2014 doesn't repeat, and won't affect any other day." : requireEndDate ? "Adds one single session on each picked weekday between the start and end dates. Each one can then be edited, scaled or removed on its own." : /* @__PURE__ */ React.createElement(React.Fragment, null, "Repeats on the days you pick, within the date range. Projects up to ", FORWARD_DAYS, " days ahead on the dashboard as an estimate \u2014 once a real activity syncs in for that day, it takes over automatically.")), !isEdit && allowedKinds.length > 1 && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, marginBottom: 16 } }, allowedKinds.includes("recurring") && /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -3813,18 +3899,7 @@
       const mins = parseFloat(form.durationMin);
       const src = form.sourceActivity;
       return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 2 } }, src ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Costed from the picked activity (", fmt(src.kcal / src.durationMin * 60), " kcal/h).") : /* @__PURE__ */ React.createElement(React.Fragment, null, "kcal/h per zone for ", normalizeActivityType(form.activityType), " as planned sessions are costed (bold = your personal rate, * = standard estimate", zr.cell && !zr.personalized ? `; your Z${zr.zone} rate is still learning: ${zr.cell.reason}` : "", ").", mins > 0 && zr.rate > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, " This session: ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "~", fmt(zr.rate * mins / 60), " kcal"), ".")));
-    })()), form.kind === "race" ? /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 14, marginTop: 14, alignItems: "end" } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Race date" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: form.raceDate, onChange: (e) => setForm((f) => ({ ...f, raceDate: e.target.value })) }))), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Taper starts (days before race)" }, /* @__PURE__ */ React.createElement(
-      "input",
-      {
-        className: "inp",
-        type: "number",
-        min: "1",
-        value: form.taperDays,
-        disabled: !form.taperEnabled,
-        onChange: (e) => setForm((f) => ({ ...f, taperDays: e.target.value })),
-        style: { opacity: form.taperEnabled ? 1 : 0.5 }
-      }
-    ))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.taperEnabled, onChange: (e) => setForm((f) => ({ ...f, taperEnabled: e.target.checked })) }), "Enable tapering"), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Carb-load starts (days before race)" }, /* @__PURE__ */ React.createElement(
+    })()), form.kind === "race" ? /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 14, marginTop: 14, alignItems: "end" } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Race date" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: form.raceDate, onChange: (e) => setForm((f) => ({ ...f, raceDate: e.target.value })) }))), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Carb-load starts (days before race)" }, /* @__PURE__ */ React.createElement(
       "input",
       {
         className: "inp",
@@ -4123,7 +4198,7 @@
       const d = new Date(calendarStart);
       d.setDate(d.getDate() + i);
       const key = toLocalISODate(d);
-      const { sessions, taper } = getEffectiveSessionsForDate(schedule, key);
+      const sessions = getScheduledSessionsForDate(schedule, key);
       const raceToday = races.find((r) => r.raceDate === key);
       const carbLoad = getCarbLoadState(schedule, key);
       const ordered = orderDaySessions(sessions);
@@ -4140,7 +4215,6 @@
         key,
         date: d,
         sessions,
-        taper,
         race: raceToday,
         carbLoad,
         pairs,
@@ -4216,7 +4290,7 @@
         checked: showCalories,
         onChange: (e) => setProfile((p) => ({ ...p, scheduleShowCalories: e.target.checked }))
       }
-    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " tapering"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"), isWeekView && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 per session: ~ estimated", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, ", * personal rate")))), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
+    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"), isWeekView && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 per session: ~ estimated", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, ", * personal rate")))), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-ghost",
@@ -4359,7 +4433,7 @@
             "div",
             {
               onClick,
-              title: `${planned.after ? `Brick: right after ${shortSessionLabel(planned.after)} \xB7 ` : ""}${planned.startTime ? `${fmtStartTime(planned.startTime)} \xB7 ` : ""}${planned.activityType} \xB7 ${ZONES[planned.zone - 1].label.split(" \xB7 ")[1]} \xB7 ${planned.durationMin}min${planned.notes ? ` \xB7 ${planned.notes}` : ""}${day.taper ? " \xB7 tapered" : ""}${isGroup ? " \xB7 matched to multiple activities" : ""} \u2014 click to edit`,
+              title: `${planned.after ? `Brick: right after ${shortSessionLabel(planned.after)} \xB7 ` : ""}${planned.startTime ? `${fmtStartTime(planned.startTime)} \xB7 ` : ""}${planned.activityType} \xB7 ${ZONES[planned.zone - 1].label.split(" \xB7 ")[1]} \xB7 ${planned.durationMin}min${planned.notes ? ` \xB7 ${planned.notes}` : ""}${isGroup ? " \xB7 matched to multiple activities" : ""} \u2014 click to edit`,
               style: {
                 cursor: "pointer",
                 background: ACTIVITY_COLORS[planned.activityType] || dim,
@@ -4372,7 +4446,6 @@
                 display: "flex",
                 alignItems: "center",
                 gap: 3,
-                opacity: day.taper ? 0.65 : 1,
                 overflow: "hidden"
               }
             },
@@ -4454,7 +4527,7 @@
               opacity: isPast ? 0.5 : 1
             }
           },
-          /* @__PURE__ */ React.createElement("div", { style: { fontSize: isWeekView ? 12.5 : 11, color: isToday ? cyan : isWeekView ? paper : dim, fontWeight: isToday ? 700 : 600, display: "flex", alignItems: "center", gap: 4 } }, isWeekView ? /* @__PURE__ */ React.createElement(React.Fragment, null, day.date.toLocaleDateString(void 0, { weekday: "long", month: "short", day: "numeric" }), isToday && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: cyan, marginLeft: 4 } }, "today")) : isFirstOfMonth ? day.date.toLocaleDateString(void 0, { month: "short", day: "numeric" }) : day.date.getDate(), day.taper && /* @__PURE__ */ React.createElement("span", { title: `Tapering for ${day.taper.race.notes || day.taper.race.activityType} in ${day.taper.daysToRace}d \u2014 ~${Math.round(day.taper.volumeFactor * 100)}% volume` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 9, color: lavender })), day.carbLoad && /* @__PURE__ */ React.createElement("span", { title: `Carb-loading ahead of ${day.carbLoad.race.notes || day.carbLoad.race.activityType} in ${day.carbLoad.daysToRace}d` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: gold })), /* @__PURE__ */ React.createElement("span", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: 4 } }, showActual && (day.pairs.length > 0 || day.dayActuals.length > 0) && /* @__PURE__ */ React.createElement(
+          /* @__PURE__ */ React.createElement("div", { style: { fontSize: isWeekView ? 12.5 : 11, color: isToday ? cyan : isWeekView ? paper : dim, fontWeight: isToday ? 700 : 600, display: "flex", alignItems: "center", gap: 4 } }, isWeekView ? /* @__PURE__ */ React.createElement(React.Fragment, null, day.date.toLocaleDateString(void 0, { weekday: "long", month: "short", day: "numeric" }), isToday && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: cyan, marginLeft: 4 } }, "today")) : isFirstOfMonth ? day.date.toLocaleDateString(void 0, { month: "short", day: "numeric" }) : day.date.getDate(), day.carbLoad && /* @__PURE__ */ React.createElement("span", { title: `Carb-loading ahead of ${day.carbLoad.race.notes || day.carbLoad.race.activityType} in ${day.carbLoad.daysToRace}d` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: gold })), /* @__PURE__ */ React.createElement("span", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: 4 } }, showActual && (day.pairs.length > 0 || day.dayActuals.length > 0) && /* @__PURE__ */ React.createElement(
             "button",
             {
               type: "button",
@@ -4499,7 +4572,7 @@
             /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "/"),
             /* @__PURE__ */ React.createElement("span", { style: { color: amber, fontWeight: 600 } }, Math.round(day.actualKcal))
           ),
-          /* @__PURE__ */ React.createElement("div", { className: "cal-chips", style: { display: "flex", flexDirection: "column", gap: isWeekView ? 4 : 3, maxWidth: isWeekView ? 640 : void 0 } }, isWeekView && day.pairs.length === 0 && day.extras.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim } }, day.taper ? "Rest \xB7 tapering" : "Rest day"), showActual ? /* @__PURE__ */ React.createElement(React.Fragment, null, day.pairs.map(({ planned, actual, manual }, i) => {
+          /* @__PURE__ */ React.createElement("div", { className: "cal-chips", style: { display: "flex", flexDirection: "column", gap: isWeekView ? 4 : 3, maxWidth: isWeekView ? 640 : void 0 } }, isWeekView && day.pairs.length === 0 && day.extras.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim } }, "Rest day"), showActual ? /* @__PURE__ */ React.createElement(React.Fragment, null, day.pairs.map(({ planned, actual, manual }, i) => {
             const isGroup = Array.isArray(actual);
             return /* @__PURE__ */ React.createElement("div", { key: `pair${i}`, className: "cal-pair", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 3 } }, plannedChip(planned, i, isGroup), isGroup ? actualChipGroup(actual, i, manual) : actual ? actualChip(actual, true, i, manual) : day.key <= todayKey ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10, color: dim, display: "flex", alignItems: "center" } }, "not logged") : null);
           }), day.extras.map((actual, i) => /* @__PURE__ */ React.createElement("div", { key: `extra${i}`, className: "cal-pair", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 3 } }, /* @__PURE__ */ React.createElement("div", null), actualChip(actual, false, i)))) : day.pairs.map(({ planned }, i) => plannedChip(planned, i)))
@@ -4660,7 +4733,7 @@
     return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, entries.map((s) => /* @__PURE__ */ React.createElement("div", { key: s.id, style: scheduleRowStyle(false) }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1, minWidth: 0 } }, s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.notes || s.activityType), " \xB7 ", s.activityType, " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.activityType), " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min"), /* @__PURE__ */ React.createElement("div", { style: { color: dim, fontSize: 11, marginTop: 2 } }, s.followsId && /* @__PURE__ */ React.createElement(React.Fragment, null, "right after ", (() => {
       const p = s.kind !== "race" && entries.concat(allEntries || []).find((x) => sessionLinkId(x) === s.followsId);
       return p ? shortSessionLabel(p) : "a session no longer scheduled";
-    })(), " \xB7 "), !s.followsId && s.startTime && /* @__PURE__ */ React.createElement(React.Fragment, null, fmtStartTime(s.startTime), " \xB7 "), s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.raceDate, " \xB7 ", s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper", " \xB7 ", raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load") : s.kind === "single" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.date, s.notes ? ` \xB7 ${s.notes}` : "") : /* @__PURE__ */ React.createElement(React.Fragment, null, s.daysOfWeek.map((n) => WEEKDAY_LABELS[n]).join(", "), " \xB7 from ", s.startDate, s.endDate ? ` to ${s.endDate}` : " (ongoing)", s.notes ? ` \xB7 ${s.notes}` : "", s.skipDates && s.skipDates.length ? ` \xB7 ${s.skipDates.length} day${s.skipDates.length === 1 ? "" : "s"} skipped` : ""), s.sourceActivity && ` \xB7 modeled on ${s.sourceActivity.date} (${s.sourceActivity.name})`, s.source && ` \xB7 from ${s.source}`)), /* @__PURE__ */ React.createElement("button", { title: "Edit", onClick: () => onEdit(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 13, color: dim })), /* @__PURE__ */ React.createElement("button", { title: "Delete", onClick: () => onDelete(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral })))));
+    })(), " \xB7 "), !s.followsId && s.startTime && /* @__PURE__ */ React.createElement(React.Fragment, null, fmtStartTime(s.startTime), " \xB7 "), s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.raceDate, " \xB7 ", raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load") : s.kind === "single" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.date, s.notes ? ` \xB7 ${s.notes}` : "") : /* @__PURE__ */ React.createElement(React.Fragment, null, s.daysOfWeek.map((n) => WEEKDAY_LABELS[n]).join(", "), " \xB7 from ", s.startDate, s.endDate ? ` to ${s.endDate}` : " (ongoing)", s.notes ? ` \xB7 ${s.notes}` : "", s.skipDates && s.skipDates.length ? ` \xB7 ${s.skipDates.length} day${s.skipDates.length === 1 ? "" : "s"} skipped` : ""), s.sourceActivity && ` \xB7 modeled on ${s.sourceActivity.date} (${s.sourceActivity.name})`, s.source && ` \xB7 from ${s.source}`)), /* @__PURE__ */ React.createElement("button", { title: "Edit", onClick: () => onEdit(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 13, color: dim })), /* @__PURE__ */ React.createElement("button", { title: "Delete", onClick: () => onDelete(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral })))));
   }
   const DESIGNER_QUANT_STEPS = [0, 5, 10, 15, 30];
   const DESIGNER_WEEK_COUNTS = [8, 12, 16, 26, 52];
@@ -4725,6 +4798,260 @@
       label
     )));
   }
+  const defaultSportScale = () => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"]));
+  const defaultSportProgress = () => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, ""]));
+  function parseSportPct(map, fallback) {
+    return Object.fromEntries(ACTIVITY_TYPES.map((t) => {
+      const v = parseFloat(map[t]);
+      return [t, isNaN(v) ? fallback : v];
+    }));
+  }
+  function SportScaleFields({
+    scale,
+    setScale,
+    progress = null,
+    setProgress = null,
+    overallProgress = "0",
+    progressWord = "repeat",
+    srcBySport,
+    afterBySport,
+    lastBySport = null,
+    reps = 1,
+    lastLabel = null,
+    onReset
+  }) {
+    const inp = { padding: "6px 8px", fontSize: 13 };
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12, paddingLeft: 22 } }, ACTIVITY_TYPES.map((t) => /* @__PURE__ */ React.createElement("div", { key: t, style: { opacity: srcBySport[t] > 0 ? 1 : 0.5 } }, /* @__PURE__ */ React.createElement("span", { className: "fieldlabel", style: { display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" } }), t), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 } }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: "number",
+        min: "0",
+        step: "5",
+        value: scale[t],
+        "aria-label": `${t} scale %`,
+        title: "Scale %",
+        onChange: (e) => {
+          const v = e.target.value;
+          setScale((m) => ({ ...m, [t]: v }));
+        },
+        style: { ...inp, width: 70 }
+      }
+    ), setProgress && /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: "number",
+        step: "1",
+        value: progress[t],
+        "aria-label": `${t} +% per ${progressWord}`,
+        title: `+% per ${progressWord} (blank = overall, ${overallProgress || 0}%)`,
+        placeholder: `+${overallProgress || 0}`,
+        onChange: (e) => {
+          const v = e.target.value;
+          setProgress((m) => ({ ...m, [t]: v }));
+        },
+        style: { ...inp, width: 62 }
+      }
+    )), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 9.5, color: dim, marginTop: 2 } }, setProgress ? `scale % \xB7 +%/${progressWord}` : "scale %"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10.5, color: dim, fontFamily: mono, marginTop: 2 } }, srcBySport[t] > 0 ? /* @__PURE__ */ React.createElement(React.Fragment, null, fmtHours(srcBySport[t]), " \u2192 ", fmtHours(afterBySport[t]), lastBySport && (lastLabel || reps > 1) ? /* @__PURE__ */ React.createElement(React.Fragment, null, " \u2026 ", lastLabel || `#${reps}`, " ", fmtHours(lastBySport[t])) : null) : "none selected"))), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-ghost", onClick: onReset, style: { alignSelf: "center", padding: "6px 10px", fontSize: 12 } }, "Reset"));
+  }
+  const PHASE_TICK = { lead: "L", build: "B", recovery: "R", peak: "P", taper: "T" };
+  function PlanPreviewTooltip({ active, payload }) {
+    if (!active || !payload || !payload.length) return null;
+    const row = payload[0].payload;
+    return /* @__PURE__ */ React.createElement("div", { style: { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper } }, /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginBottom: 6 } }, row.label, " \xB7 week of ", fmtWeekKey(row.wk, true)), ACTIVITY_TYPES.filter((t) => row[t] > 0).map((t) => /* @__PURE__ */ React.createElement("div", { key: t, style: { display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 6 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" } }), t), /* @__PURE__ */ React.createElement("span", null, fmtHours(row[t] * 60)))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", gap: 16, marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("span", null, "Total"), /* @__PURE__ */ React.createElement("span", null, fmtHours(row.total * 60))));
+  }
+  function PlanPreviewTick({ x, y, payload, rows }) {
+    const row = rows.find((r) => r.wk === payload.value);
+    if (!row) return null;
+    const race = row.phase === "taper" && row.last;
+    return /* @__PURE__ */ React.createElement("g", { transform: `translate(${x},${y})` }, /* @__PURE__ */ React.createElement("text", { dy: 12, textAnchor: "middle", fill: row.phase === "peak" ? paper : dim, fontSize: 10.5, fontFamily: mono, fontWeight: row.phase === "peak" ? 700 : 400 }, race ? "\u{1F3C6}" : row.tick || PHASE_TICK[row.phase]));
+  }
+  function PlanPreviewChart({ rows }) {
+    return /* @__PURE__ */ React.createElement("div", { style: { width: "100%", height: 170 } }, /* @__PURE__ */ React.createElement(ResponsiveContainer, { width: "100%", height: "100%" }, /* @__PURE__ */ React.createElement(ComposedChart, { data: rows, margin: { top: 6, right: 4, left: -22, bottom: 0 }, barCategoryGap: "14%" }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "wk", interval: 0, axisLine: { stroke: line }, tickLine: false, tick: /* @__PURE__ */ React.createElement(PlanPreviewTick, { rows }) }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 10.5, fontFamily: mono }, axisLine: false, tickLine: false, unit: "h", allowDecimals: false }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(PlanPreviewTooltip, null)), cursor: { fill: "rgba(127,127,127,0.12)" } }), ACTIVITY_TYPES.map((t) => /* @__PURE__ */ React.createElement(Bar, { key: t, dataKey: t, stackId: "vol", fill: ACTIVITY_COLORS[t], stroke: panel, strokeWidth: 1, isAnimationActive: false })))));
+  }
+  function PlanFinishFields({ quant, setQuant, quantMode, setQuantMode, cap, setCap, dayLimits, replace, setReplace, replaceNote, smallInp }) {
+    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 10 } }, /* @__PURE__ */ React.createElement(Field, { label: "Quantize" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: quant, onChange: (e) => setQuant(parseInt(e.target.value)), style: { ...smallInp, width: 95 } }, DESIGNER_QUANT_STEPS.map((q) => /* @__PURE__ */ React.createElement("option", { key: q, value: q }, q ? `${q} min` : "off")))), quant > 0 && /* @__PURE__ */ React.createElement(Field, { label: "Rounding" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: quantMode, onChange: (e) => setQuantMode(e.target.value), style: { ...smallInp, width: 100 } }, /* @__PURE__ */ React.createElement("option", { value: "nearest" }, "nearest"), /* @__PURE__ */ React.createElement("option", { value: "up" }, "up"), /* @__PURE__ */ React.createElement("option", { value: "down" }, "down")))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 8, opacity: dayLimits ? 1 : 0.55 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: cap && !!dayLimits, disabled: !dayLimits, onChange: (e) => setCap(e.target.checked) }), "Cap each day at its day limit", !dayLimits ? " (none set \u2014 see Day limits)" : ""), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: replace, onChange: (e) => setReplace(e.target.checked) }), replaceNote));
+  }
+  function defaultProgressKeys(occs) {
+    const best = {};
+    for (const o of occs) {
+      const t = normalizeActivityType(o.activityType);
+      if (!["Run", "Ride", "Swim"].includes(t)) continue;
+      if (!best[t] || o.durationMin > best[t].durationMin) best[t] = o;
+    }
+    return new Set(Object.values(best).map((o) => o.key));
+  }
+  function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWeek, dayLimits, commit, onShowRange, isActual, smallInp }) {
+    const isCycle = mode === "cycle";
+    const [start, setStart] = useState("");
+    const [raceId, setRaceId] = useState("");
+    const [up, setUp] = useState("3");
+    const [down, setDown] = useState("1");
+    const [peakSrcSel, setPeakSrcSel] = useState("");
+    const [taperN, setTaperN] = useState("3");
+    const [buildPct, setBuildPct] = useState("10");
+    const [growthPct, setGrowthPct] = useState("5");
+    const [downPct, setDownPct] = useState("65");
+    const [peakPct, setPeakPct] = useState("100");
+    const [raceWeekPct, setRaceWeekPct] = useState("50");
+    const [perSport, setPerSport] = useState(false);
+    const [sportScale, setSportScale] = useState(defaultSportScale);
+    const [sportGrowth, setSportGrowth] = useState(defaultSportProgress);
+    const [progressSel, setProgressSel] = useState(null);
+    const [quant, setQuant] = useState(5);
+    const [quantMode, setQuantMode] = useState("nearest");
+    const [cap, setCap] = useState(true);
+    const [replace, setReplace] = useState(true);
+    const baseSig = base.map((o) => o.key).join("|");
+    useEffect(() => {
+      setProgressSel(null);
+      setPeakSrcSel("");
+    }, [baseSig]);
+    const progressKeys = isCycle ? /* @__PURE__ */ new Set() : progressSel || defaultProgressKeys(base);
+    const toggleProgress = (key) => setProgressSel(() => {
+      const n = new Set(progressKeys);
+      if (n.has(key)) n.delete(key);
+      else n.add(key);
+      return n;
+    });
+    const baseIndex = new Map(baseWeeks.map((wk, i) => [wk, i]));
+    const weekOf = (o) => baseIndex.get(weekStartKey(o.date, ws));
+    const dayOf = (o) => daysBetweenKeys(weekStartKey(o.date, ws), o.date);
+    const baseWeekMin = baseWeeks.map((_, i) => sumMinutes(base.filter((o) => weekOf(o) === i)));
+    const biggest = baseWeekMin.indexOf(Math.max(...baseWeekMin));
+    const peakSrc = peakSrcSel !== "" && parseInt(peakSrcSel) < baseWeeks.length ? parseInt(peakSrcSel) : Math.max(0, biggest);
+    const num = (v, d, min = -Infinity, max = Infinity) => {
+      const n = parseFloat(v);
+      return isNaN(n) ? d : Math.min(max, Math.max(min, n));
+    };
+    const X = Math.round(num(up, 3, 1, 12)), Y = Math.round(num(down, 1, 0, 4)), N = Math.round(num(taperN, 3, 1, 8));
+    const cycleLen = isCycle ? baseWeeks.length : X + Y;
+    const nextWeek = shiftDateKey(thisWeek, 7);
+    const lastBase = baseWeeks[baseWeeks.length - 1];
+    const afterBase = lastBase ? shiftDateKey(lastBase, 7) : nextWeek;
+    const startWeek = start ? weekStartKey(start, ws) : afterBase > nextWeek ? afterBase : nextWeek;
+    const layoutFor = (raceDate) => isCycle ? baseCycleWeeks({ startWeek, raceDate, weekStart: ws, cycleLen, peakSrc, taperWeeks: N }) : periodizedWeeks({ startWeek, raceDate, weekStart: ws, up: X, down: Y, taperWeeks: N });
+    const upcoming = races.filter((r) => r.raceDate > startWeek).sort((a, b) => a.raceDate < b.raceDate ? -1 : 1);
+    const race = upcoming.find((r) => r.id === raceId) || upcoming.find((r) => !!layoutFor(r.raceDate)) || upcoming[0] || null;
+    const layout = race ? layoutFor(race.raceDate) : null;
+    const dayBeforeRace = race ? shiftDateKey(race.raceDate, -1) : null;
+    const overlaps = !!(race && baseWeeks.some((wk) => wk >= startWeek && wk <= race.raceDate));
+    const raw = layout && baseWeeks.length ? raceBuildPlan(base, {
+      weeks: layout.weeks,
+      weekOf,
+      dayOf,
+      raceDate: race.raceDate,
+      progressKeys,
+      buildPct: num(buildPct, 10),
+      growthPct: num(growthPct, 0),
+      downPct: num(downPct, 65, 0),
+      peakPct: num(peakPct, 100, 0),
+      raceWeekPct: num(raceWeekPct, 50, 0),
+      typeScalePct: perSport ? parseSportPct(sportScale, 100) : null,
+      typeGrowthPct: perSport ? parseSportPct(sportGrowth, null) : null
+    }) : [];
+    const plan = finishPlan(raw, { quantStep: quant, quantMode, dayLimits: cap ? dayLimits : null });
+    const cappedCount = plan.filter((p) => p.capped).length;
+    const rows = layout ? layout.weeks.map((w, i) => {
+      const row = { wk: w.wk, label: w.label, phase: w.phase, tick: w.tick, last: i === layout.weeks.length - 1, total: 0 };
+      for (const t of ACTIVITY_TYPES) row[t] = 0;
+      for (const p of plan) {
+        if (p.rep !== i) continue;
+        const t = normalizeActivityType(p.occ.activityType);
+        row[t] += p.durationMin / 60;
+        row.total += p.durationMin / 60;
+      }
+      for (const t of ACTIVITY_TYPES) row[t] = Math.round(row[t] * 100) / 100;
+      return row;
+    }) : [];
+    const existing = race ? expandPlannedOccurrences(schedule, startWeek, dayBeforeRace) : [];
+    const baseMin = sumMinutes(base);
+    const peakRow = rows.find((r) => r.phase === "peak");
+    const srcBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, sumMinutes(base.filter((o) => normalizeActivityType(o.activityType) === t))]));
+    const firstCycle = rows.filter((r) => r.phase !== "lead").slice(0, isCycle ? cycleLen : 1);
+    const afterBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, firstCycle.reduce((s, r) => s + r[t], 0) * 60]));
+    const peakBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, (peakRow ? peakRow[t] : 0) * 60]));
+    const raceName = race ? race.notes || `${race.activityType} race` : "";
+    const cycleDesc = isCycle ? `${cycleLen}-week` : `${X}:${Y}`;
+    function apply() {
+      if (!plan.length || overlaps) return;
+      const next = designerCopy(schedule, plan, startWeek, dayBeforeRace, replace);
+      commit(next, `${isCycle ? "Base-cycle" : "Periodized"} build \u2192 ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}\xD7 ${cycleDesc}${isCycle ? " cycle" : ""}, peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " \u2014 switch the chart to Planned to see them" : ""}`);
+      onShowRange(startWeek, layout.raceWeek);
+    }
+    if (!races.length) return /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Add a race first (Schedule \u2192 + on the race day): this template builds toward it.");
+    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Start week of" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: startWeek, onChange: (e) => setStart(e.target.value) }))), /* @__PURE__ */ React.createElement("div", { style: { flex: "2 1 200px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Build toward" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: race ? race.id : "", onChange: (e) => setRaceId(e.target.value) }, !upcoming.length && /* @__PURE__ */ React.createElement("option", { value: "" }, "No race after the start week"), upcoming.map((r) => /* @__PURE__ */ React.createElement("option", { key: r.id, value: r.id }, "\u{1F3C6} ", r.notes || `${r.activityType} race`, " \xB7 ", r.raceDate)))))), isCycle && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10, alignItems: "center" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11, color: dim, marginRight: 4 } }, "Base cycle:"), baseWeeks.map((wk, i) => /* @__PURE__ */ React.createElement(
+      "span",
+      {
+        key: wk,
+        title: `Week of ${fmtWeekKey(wk, true)}`,
+        style: { fontSize: 11.5, fontFamily: mono, padding: "3px 7px", border: `1px solid ${i === peakSrc ? cyan : line}`, borderRadius: 4 }
+      },
+      i + 1,
+      " \xB7 ",
+      fmtWeekKey(wk),
+      " \xB7 ",
+      fmtHours(baseWeekMin[i])
+    ))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, !isCycle && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Field, { label: "Build wks" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "1", max: "12", value: up, onChange: (e) => setUp(e.target.value), style: { ...smallInp, width: 62 } })), /* @__PURE__ */ React.createElement(Field, { label: "Recovery wks" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", max: "4", value: down, onChange: (e) => setDown(e.target.value), style: { ...smallInp, width: 62 } })), /* @__PURE__ */ React.createElement(Field, { label: "+% / build wk" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", step: "1", value: buildPct, onChange: (e) => setBuildPct(e.target.value), style: { ...smallInp, width: 70 } }))), /* @__PURE__ */ React.createElement(Field, { label: "+% / cycle" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", step: "1", value: growthPct, onChange: (e) => setGrowthPct(e.target.value), style: { ...smallInp, width: 70 } })), !isCycle && /* @__PURE__ */ React.createElement(Field, { label: "Recovery %" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: downPct, onChange: (e) => setDownPct(e.target.value), style: { ...smallInp, width: 70 } })), isCycle && /* @__PURE__ */ React.createElement(Field, { label: "Peak from" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: peakSrc, onChange: (e) => setPeakSrcSel(e.target.value), style: { ...smallInp, width: 150 } }, baseWeeks.map((wk, i) => /* @__PURE__ */ React.createElement("option", { key: wk, value: i }, "week ", i + 1, i === biggest ? " (biggest)" : "")))), /* @__PURE__ */ React.createElement(Field, { label: "Peak %" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: peakPct, onChange: (e) => setPeakPct(e.target.value), style: { ...smallInp, width: 70 } })), /* @__PURE__ */ React.createElement(Field, { label: "Taper wks" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "1", max: "8", value: taperN, onChange: (e) => setTaperN(e.target.value), style: { ...smallInp, width: 62 } })), /* @__PURE__ */ React.createElement(Field, { label: "Race wk %" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: raceWeekPct, onChange: (e) => setRaceWeekPct(e.target.value), style: { ...smallInp, width: 70 } }))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 } }, isCycle ? /* @__PURE__ */ React.createElement(React.Fragment, null, "The selected weeks are repeated as one cycle, in order, with every session growing ", /* @__PURE__ */ React.createElement("b", null, "+% / cycle"), " each time round. The peak week is base week ", /* @__PURE__ */ React.createElement("b", null, "Peak from"), " at ", /* @__PURE__ */ React.createElement("b", null, "Peak %"), " of the next cycle's level; the taper steps down from the peak to ", /* @__PURE__ */ React.createElement("b", null, "Race wk %"), " in race week (nothing is placed on or after race day). Weeks left over that don't make a whole cycle come first: the base cycle's last weeks, unscaled.") : /* @__PURE__ */ React.createElement(React.Fragment, null, "Every session grows ", /* @__PURE__ */ React.createElement("b", null, "+% / cycle"), "; the ticked sessions below also grow ", /* @__PURE__ */ React.createElement("b", null, "+% / build wk"), " within each cycle's build weeks. Recovery weeks run at ", /* @__PURE__ */ React.createElement("b", null, "Recovery %"), " of their cycle's base; the peak week is ", /* @__PURE__ */ React.createElement("b", null, "Peak %"), " of what the next build would be; the taper steps down from the peak to ", /* @__PURE__ */ React.createElement("b", null, "Race wk %"), " in race week (nothing is placed on or after race day). Weeks left over that don't make a whole cycle come first, at the base week's level.")), !isCycle && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Sessions that build within a cycle"), /* @__PURE__ */ React.createElement("div", { style: { border: `1px solid ${line}`, borderRadius: 5, marginBottom: 10 } }, base.map((o) => /* @__PURE__ */ React.createElement("label", { key: o.key, style: { display: "flex", alignItems: "center", gap: 8, padding: "5px 10px", fontSize: 12, borderBottom: `1px solid ${line}`, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: progressKeys.has(o.key), onChange: () => toggleProgress(o.key) }), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, color: dim, minWidth: 34 } }, WEEKDAY_LABELS[weekdayOfKey(o.date)]), /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[o.activityType] || dim, display: "inline-block", flexShrink: 0 } }), /* @__PURE__ */ React.createElement("span", { style: { fontWeight: 600 } }, o.activityType, " Z", o.zone, " \xB7 ", o.durationMin, "m"), /* @__PURE__ */ React.createElement("span", { style: { color: dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 } }, o.notes))))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: perSport, onChange: (e) => setPerSport(e.target.checked) }), "Per sport (scale the base ", isCycle ? "cycle" : "week", "; +% / cycle replaces the overall one when filled in)"), perSport && /* @__PURE__ */ React.createElement(
+      SportScaleFields,
+      {
+        scale: sportScale,
+        setScale: setSportScale,
+        progress: sportGrowth,
+        setProgress: setSportGrowth,
+        overallProgress: growthPct,
+        progressWord: "cycle",
+        srcBySport,
+        afterBySport,
+        lastBySport: peakBySport,
+        lastLabel: isCycle ? "peak wk" : "peak",
+        onReset: () => {
+          setSportScale(defaultSportScale());
+          setSportGrowth(defaultSportProgress());
+        }
+      }
+    ), /* @__PURE__ */ React.createElement(
+      PlanFinishFields,
+      {
+        quant,
+        setQuant,
+        quantMode,
+        setQuantMode,
+        cap,
+        setCap,
+        dayLimits,
+        replace,
+        setReplace,
+        smallInp,
+        replaceNote: `Replace planned sessions from the start week to the day before the race (${existing.length} there now; races are kept)`
+      }
+    ), !race ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "No race after ", fmtWeekKey(startWeek, true), " \u2014 pick an earlier start week.") : !layout ? /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, raceName, " is too close: the peak week and a ", N, "-week taper need the start to be on or before ", fmtWeekKey(shiftDateKey(weekStartKey(race.raceDate, ws), -7 * N), true), ".") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginBottom: 6, lineHeight: 1.6 } }, fmtWeekKey(startWeek, true), " \u2192 \u{1F3C6} ", raceName, " (", race.raceDate, "): ", layout.weeks.length, " weeks \xB7", " ", layout.lead ? `${layout.lead} lead-in \xB7 ` : "", layout.cycles, " \xD7 ", cycleDesc, " cycle", layout.cycles === 1 ? "" : "s", " \xB7 peak \xB7 ", N, "-week taper.", layout.cycles === 0 && /* @__PURE__ */ React.createElement("div", { style: { color: amber } }, "Not enough weeks for a whole cycle before the peak \u2014 start earlier", isCycle ? " or use a shorter base cycle" : "", "."), /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, color: paper } }, "base ", fmtHours(isCycle ? baseMin / cycleLen : baseMin), isCycle ? "/wk" : "", " \xB7 peak ", peakRow ? fmtHours(peakRow.total * 60) : "\u2014", " \xB7 race week ", fmtHours(rows[rows.length - 1].total * 60)), cappedCount > 0 && /* @__PURE__ */ React.createElement("div", null, cappedCount, " session", cappedCount === 1 ? "" : "s", " capped at day limits."), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10.5 } }, isCycle ? "1\u2013" + cycleLen + " base-cycle week" : "L lead-in \xB7 B build \xB7 R recovery", " \xB7 P peak \xB7 T taper")), /* @__PURE__ */ React.createElement(PlanPreviewChart, { rows }), overlaps && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, "The base ", isCycle ? "cycle is" : "week is", " inside the block being built \u2014 pick a start week after ", fmtWeekKey(lastBase, true), "."), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: overlaps || !plan.length, onClick: apply, style: { marginTop: 10 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.copy, size: 13, color: ink }), " Build ", plan.length, " session", plan.length === 1 ? "" : "s")));
+  }
+  const DESIGNER_TEMPLATES = [
+    {
+      id: "periodized",
+      label: "Base week \u2192 build cycles \u2192 peak \u2192 taper",
+      weeks: "one",
+      Component: RaceBuildTemplate,
+      props: { mode: "week" },
+      blurb: "Repeating build/recovery cycles made from one base week (the selected week), growing over time, then a peak week and a taper into a race."
+    },
+    {
+      id: "base-cycle",
+      label: "Base cycle \u2192 repeat & grow \u2192 peak \u2192 taper",
+      weeks: "many",
+      Component: RaceBuildTemplate,
+      props: { mode: "cycle" },
+      blurb: "Select a whole cycle you've already designed (e.g. 3 build weeks + 1 recovery week). It's repeated up to a race, growing each time round, then a peak week and a taper."
+    }
+  ];
+  function TemplatesPanel({ selected, selWeeks, needSel, ...rest }) {
+    const [tplId, setTplId] = useState(DESIGNER_TEMPLATES[0].id);
+    const tpl = DESIGNER_TEMPLATES.find((t) => t.id === tplId) || DESIGNER_TEMPLATES[0];
+    const Tpl = tpl.Component;
+    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginBottom: 8 } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 220px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Template" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: tpl.id, onChange: (e) => setTplId(e.target.value) }, DESIGNER_TEMPLATES.map((t) => /* @__PURE__ */ React.createElement("option", { key: t.id, value: t.id }, t.label)))))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, tpl.blurb), needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : tpl.weeks === "one" && selWeeks.length !== 1 ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Select a single week as the base week (it's ", selWeeks.length, " weeks now).") : /* @__PURE__ */ React.createElement(Tpl, { key: tpl.id, ...tpl.props, base: selected, baseWeeks: selWeeks, ...rest }));
+  }
   function TrainingDesignerTab({
     schedule,
     onReplaceSchedule,
@@ -4759,12 +5086,16 @@
     const [scalePct, setScalePct] = useState("100");
     const [quantStep, setQuantStep] = useState(0);
     const [quantMode, setQuantMode] = useState("nearest");
+    const [adjPerSport, setAdjPerSport] = useState(false);
+    const [adjSportScale, setAdjSportScale] = useState(defaultSportScale);
+    const [adjustCap, setAdjustCap] = useState(true);
     const [copyTarget, setCopyTarget] = useState("");
     const [copyReps, setCopyReps] = useState("1");
     const [copyScale, setCopyScale] = useState("100");
     const [copyPerSport, setCopyPerSport] = useState(false);
-    const [copySportScale, setCopySportScale] = useState(() => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])));
-    const [copySportProgress, setCopySportProgress] = useState(() => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, ""])));
+    const [copySportScale, setCopySportScale] = useState(defaultSportScale);
+    const [copySportProgress, setCopySportProgress] = useState(defaultSportProgress);
+    const [copyCap, setCopyCap] = useState(true);
     const [copyProgress, setCopyProgress] = useState("0");
     const [copyQuant, setCopyQuant] = useState(0);
     const [copyQuantMode, setCopyQuantMode] = useState("nearest");
@@ -4886,17 +5217,50 @@
       setNotice({ kind: "success", text: `Undid: ${undo.label}` });
       setUndo(null);
     }
+    const sportMinutes = (list, typeOf, minOf) => {
+      const out = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, 0]));
+      for (const x of list) out[normalizeActivityType(typeOf(x))] += minOf(x);
+      return out;
+    };
+    const srcBySport = sportMinutes(selected, (o) => o.activityType, (o) => o.durationMin);
+    const dayLimitsRaw = profile && profile.designerDayLimits || {};
+    const dayLimits = getDayLimitsMin(profile);
+    const setDayLimit = (d, v) => setProfile((p) => ({ ...p, designerDayLimits: { ...p && p.designerDayLimits || {}, [d]: v } }));
+    const capByKey = (list, durOf, step) => {
+      const capped = capDayDurations(list.map((o) => ({ date: o.date, durationMin: durOf(o) })), dayLimits, step);
+      return new Map(list.map((o, i) => [o.key, capped[i]]));
+    };
     const scaleNum = parseFloat(scalePct);
-    const adjustFn = (d) => quantizeMinutes(Math.round(d * ((isNaN(scaleNum) ? 100 : scaleNum) / 100)), quantStep, quantMode);
-    const adjustAfterMin = sumMinutes(selected, (o) => adjustFn(o.durationMin));
-    const adjustChanged = selected.filter((o) => adjustFn(o.durationMin) !== o.durationMin).length;
+    const adjTypePct = adjPerSport ? parseSportPct(adjSportScale, 100) : null;
+    const adjustBaseFn = (d, o) => quantizeMinutes(Math.round(d * ((isNaN(scaleNum) ? 100 : scaleNum) / 100) * (adjTypePct ? adjTypePct[normalizeActivityType(o.activityType)] / 100 : 1)), quantStep, quantMode);
+    const adjustCapping = adjustCap && !!dayLimits;
+    const adjustByKey = adjustCapping ? capByKey(selected, (o) => adjustBaseFn(o.durationMin, o), quantStep) : null;
+    const adjustFn = (d, o) => adjustByKey && adjustByKey.has(o.key) ? adjustByKey.get(o.key) : adjustBaseFn(d, o);
+    const adjustAfterMin = sumMinutes(selected, (o) => adjustFn(o.durationMin, o));
+    const adjustChanged = selected.filter((o) => adjustFn(o.durationMin, o) !== o.durationMin).length;
+    const adjustBySport = sportMinutes(selected, (o) => o.activityType, (o) => adjustFn(o.durationMin, o));
+    const adjustCappedCount = adjustByKey ? selected.filter((o) => adjustByKey.get(o.key) !== adjustBaseFn(o.durationMin, o)).length : 0;
     function applyAdjust() {
       const { schedule: next, changed } = designerAdjust(schedule, selected, adjustFn);
       if (!changed) return;
       const parts = [];
       if (!isNaN(scaleNum) && scaleNum !== 100) parts.push(`scaled to ${scaleNum}%`);
+      if (adjTypePct) {
+        const per = ACTIVITY_TYPES.filter((t) => srcBySport[t] > 0 && adjTypePct[t] !== 100).map((t) => `${t} ${adjTypePct[t]}%`);
+        if (per.length) parts.push(`per sport ${per.join(", ")}`);
+      }
       if (quantStep) parts.push(`quantized to ${quantStep} min (${quantMode})`);
+      if (adjustCappedCount) parts.push(`${adjustCappedCount} capped at day limits`);
       commit(next, `${changed} session${changed === 1 ? "" : "s"} ${parts.join(", ")}`);
+    }
+    const capOnlyByKey = dayLimits ? capByKey(selected, (o) => o.durationMin, 0) : null;
+    const capOnlyChanged = capOnlyByKey ? selected.filter((o) => capOnlyByKey.get(o.key) !== o.durationMin) : [];
+    const capOnlyAfterMin = capOnlyByKey ? sumMinutes(selected, (o) => capOnlyByKey.get(o.key)) : selectedMin;
+    const capOnlyDays = new Set(capOnlyChanged.map((o) => o.date)).size;
+    function applyCapOnly() {
+      if (!capOnlyChanged.length) return;
+      const { schedule: next, changed } = designerAdjust(schedule, capOnlyChanged, (d, o) => capOnlyByKey.get(o.key));
+      if (changed) commit(next, `${changed} session${changed === 1 ? "" : "s"} on ${capOnlyDays} day${capOnlyDays === 1 ? "" : "s"} capped at the day limits`);
     }
     const blockDays = selWeeks.length * 7;
     const lastSelWeek = selWeeks[selWeeks.length - 1];
@@ -4912,30 +5276,18 @@
       const wk = weekStartKey(o.date, ws);
       return weekIndex.get(wk) * 7 + daysBetweenKeys(wk, o.date);
     };
-    const copyPlan = sel ? designerCopyPlan(selected, {
+    const copyPlanRaw = sel ? designerCopyPlan(selected, {
       targetStart: effTarget,
       placeOf,
       blockDays,
       reps,
       scalePct: isNaN(parseFloat(copyScale)) ? 100 : parseFloat(copyScale),
       progressPct: isNaN(parseFloat(copyProgress)) ? 0 : parseFloat(copyProgress),
-      quantStep: copyQuant,
-      quantMode: copyQuantMode,
-      typeScalePct: copyPerSport ? Object.fromEntries(ACTIVITY_TYPES.map((t) => {
-        const v = parseFloat(copySportScale[t]);
-        return [t, isNaN(v) ? 100 : v];
-      })) : null,
-      typeProgressPct: copyPerSport ? Object.fromEntries(ACTIVITY_TYPES.map((t) => {
-        const v = parseFloat(copySportProgress[t]);
-        return [t, isNaN(v) ? null : v];
-      })) : null
+      typeScalePct: copyPerSport ? parseSportPct(copySportScale, 100) : null,
+      typeProgressPct: copyPerSport ? parseSportPct(copySportProgress, null) : null
     }) : [];
-    const sportMinutes = (list, typeOf, minOf) => {
-      const out = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, 0]));
-      for (const x of list) out[normalizeActivityType(typeOf(x))] += minOf(x);
-      return out;
-    };
-    const srcBySport = sportMinutes(selected, (o) => o.activityType, (o) => o.durationMin);
+    const copyPlan = finishPlan(copyPlanRaw, { quantStep: copyQuant, quantMode: copyQuantMode, dayLimits: copyCap ? dayLimits : null });
+    const copyCappedCount = copyPlan.filter((p) => p.capped).length;
     const copyBySport = sportMinutes(copyPlan.filter((p) => p.rep === 0), (p) => p.occ.activityType, (p) => p.durationMin);
     const lastCopyBySport = sportMinutes(copyPlan.filter((p) => p.rep === reps - 1), (p) => p.occ.activityType, (p) => p.durationMin);
     const copyPerRep = Array.from({ length: reps }, (_, r) => sumMinutes(copyPlan.filter((p) => p.rep === r)));
@@ -4944,7 +5296,7 @@
     function applyCopy() {
       if (!copyPlan.length || copyOverlaps) return;
       const next = designerCopy(schedule, copyPlan, effTarget, targetTo, copyReplace);
-      commit(next, `Copied ${selected.length} session${selected.length === 1 ? "" : "s"} \xD7 ${reps} \u2192 ${fmtWeekKey(effTarget, true)}\u2013${fmtWeekKey(targetTo, true)}${copyReplace && targetExisting.length ? ` (replaced ${targetExisting.length})` : ""}${isActual ? " \u2014 switch the chart to Planned to see them" : ""}`);
+      commit(next, `Copied ${selected.length} session${selected.length === 1 ? "" : "s"} \xD7 ${reps} \u2192 ${fmtWeekKey(effTarget, true)}\u2013${fmtWeekKey(targetTo, true)}${copyReplace && targetExisting.length ? ` (replaced ${targetExisting.length})` : ""}${copyCappedCount ? `, ${copyCappedCount} capped at day limits` : ""}${isActual ? " \u2014 switch the chart to Planned to see them" : ""}`);
       if (targetTo > chartTo) setChartFrom(shiftDateKey(targetTo, -(chartWeeks - 1) * 7));
     }
     const delFromPlan = selected.filter((o) => !o.actual && o.source && o.date >= todayKey);
@@ -4974,7 +5326,7 @@
       commit(schedule.concat(singles), `Added ${singles.length} ${entry.activityType} session${singles.length === 1 ? "" : "s"} (${entry.startDate} \u2192 ${entry.endDate})`);
     }
     const isActual = source === "actual";
-    const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["repeat", "Add repeating"], ["delete", "Delete"]];
+    const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["limits", "Day limits"], ["templates", "Templates"], ["repeat", "Add repeating"], ["delete", "Delete"]];
     const smallInp = { width: 90, padding: "6px 8px", fontSize: 13 };
     const needSel = !sel ? "Select a week on the chart (or set a date range) first." : selected.length === 0 ? "Nothing in the selection \u2014 widen the range or relax the filters." : null;
     return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 20, gridTemplateColumns: "repeat(auto-fit, minmax(min(440px, 100%), 1fr))", alignItems: "start" } }, /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22, gridColumn: "1 / -1" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7, marginRight: "auto" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.barChart, size: 16, color: cyan }), " Training designer \xB7 weekly volume"), /* @__PURE__ */ React.createElement("div", { role: "tablist", "aria-label": "Volume source", style: { display: "flex", gap: 4 } }, [["planned", "Planned"], ["actual", "Actual (synced)"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
@@ -4999,7 +5351,7 @@
       },
       /* @__PURE__ */ React.createElement(Icon, { path: ICONS.undo, size: 13, color: paper }),
       " Undo"
-    )), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, isActual ? `Hours from synced Strava / intervals.icu activities (last ${ACTIVITY_LIBRARY_DAYS} days of what's been pulled). Read-only \u2014 pick one or more weeks and use Copy forward to create (or replace) planned sessions in the future.` : "Hours of planned sessions per week (stored durations, before any race taper). Races are shown with \u{1F3C6} and are never changed here.", " ", "Click a week to select it; shift-click another to select the range between; ctrl/\u2318-click to add or drop single weeks."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(
+    )), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, isActual ? `Hours from synced Strava / intervals.icu activities (last ${ACTIVITY_LIBRARY_DAYS} days of what's been pulled). Read-only \u2014 pick one or more weeks and use Copy forward to create (or replace) planned sessions in the future.` : "Hours of planned sessions per week (stored durations). Races are shown with \u{1F3C6} and are never changed here.", " ", "Click a week to select it; shift-click another to select the range between; ctrl/\u2318-click to add or drop single weeks."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-ghost",
@@ -5098,51 +5450,79 @@
       const ok = passesFilter(o);
       const on = ok && !excluded.has(o.key);
       return /* @__PURE__ */ React.createElement("label", { key: o.key, style: { display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", fontSize: 12, borderBottom: `1px solid ${line}`, cursor: ok ? "pointer" : "default", opacity: ok ? 1 : 0.45 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: on, disabled: !ok, onChange: () => toggleIn(setExcluded, o.key) }), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, color: dim, minWidth: 92 } }, WEEKDAY_LABELS[weekdayOfKey(o.date)], " ", o.date.slice(5)), /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[o.activityType] || dim, display: "inline-block", flexShrink: 0 } }), /* @__PURE__ */ React.createElement("span", { style: { fontWeight: 600 } }, o.activityType, " Z", o.zone, " \xB7 ", o.durationMin, "m"), /* @__PURE__ */ React.createElement("span", { style: { color: dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 } }, o.notes, o.recurring ? " \xB7 recurring" : "", o.source ? ` \xB7 plan: ${o.source}` : "", !ok ? " \xB7 filtered out" : ""));
-    })))), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, marginBottom: 10, display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 15, color: cyan }), " Apply to selection"), /* @__PURE__ */ React.createElement("div", { role: "tablist", style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 14 } }, opTabs.map(([id, label]) => /* @__PURE__ */ React.createElement("button", { key: id, role: "tab", "aria-selected": op === id, className: `subtab ${op === id ? "active" : ""}`, onClick: () => setOp(id), style: { padding: "6px 11px", fontSize: 12 } }, label))), op === "adjust" && (isActual ? /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Synced activities are read-only. Switch the chart to ", /* @__PURE__ */ React.createElement("b", null, "Planned"), " to scale or quantize sessions, or use ", /* @__PURE__ */ React.createElement("b", null, "Copy forward"), " to turn these into planned sessions.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, /* @__PURE__ */ React.createElement(Field, { label: "Scale durations (%)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: scalePct, onChange: (e) => setScalePct(e.target.value), style: smallInp })), /* @__PURE__ */ React.createElement(Field, { label: "Quantize to" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: quantStep, onChange: (e) => setQuantStep(parseInt(e.target.value)), style: { ...smallInp, width: 110 } }, DESIGNER_QUANT_STEPS.map((q) => /* @__PURE__ */ React.createElement("option", { key: q, value: q }, q ? `${q} min` : "off")))), /* @__PURE__ */ React.createElement(Field, { label: "Rounding" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: quantMode, disabled: !quantStep, onChange: (e) => setQuantMode(e.target.value), style: { ...smallInp, width: 110, opacity: quantStep ? 1 : 0.5 } }, /* @__PURE__ */ React.createElement("option", { value: "nearest" }, "nearest"), /* @__PURE__ */ React.createElement("option", { value: "up" }, "up"), /* @__PURE__ */ React.createElement("option", { value: "down" }, "down")))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, "Scaling runs first, then quantizing. A changed day of a recurring series becomes its own single session; the rest of the series is left alone. Edited plan-imported sessions stop following their plan file, so a re-import won't undo the edit."), needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: !adjustChanged, onClick: applyAdjust }, "Apply to ", adjustChanged, " session", adjustChanged === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12.5, fontFamily: mono } }, fmtHours(selectedMin), " \u2192 ", /* @__PURE__ */ React.createElement("b", null, fmtHours(adjustAfterMin)))))), op === "copy" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Paste starting week of" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: effTarget, onChange: (e) => setCopyTarget(e.target.value) }))), /* @__PURE__ */ React.createElement(Field, { label: "Times" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "1", max: "52", value: copyReps, onChange: (e) => setCopyReps(e.target.value), style: { ...smallInp, width: 70 } })), /* @__PURE__ */ React.createElement(Field, { label: "Scale (%)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: copyScale, onChange: (e) => setCopyScale(e.target.value), style: { ...smallInp, width: 80 } })), /* @__PURE__ */ React.createElement(Field, { label: "+% per repeat" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", step: "1", value: copyProgress, onChange: (e) => setCopyProgress(e.target.value), style: { ...smallInp, width: 80 } })), /* @__PURE__ */ React.createElement(Field, { label: "Quantize" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: copyQuant, onChange: (e) => setCopyQuant(parseInt(e.target.value)), style: { ...smallInp, width: 95 } }, DESIGNER_QUANT_STEPS.map((q) => /* @__PURE__ */ React.createElement("option", { key: q, value: q }, q ? `${q} min` : "off")))), copyQuant > 0 && /* @__PURE__ */ React.createElement(Field, { label: "Rounding" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: copyQuantMode, onChange: (e) => setCopyQuantMode(e.target.value), style: { ...smallInp, width: 100 } }, /* @__PURE__ */ React.createElement("option", { value: "nearest" }, "nearest"), /* @__PURE__ */ React.createElement("option", { value: "up" }, "up"), /* @__PURE__ */ React.createElement("option", { value: "down" }, "down")))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: copyPerSport, onChange: (e) => setCopyPerSport(e.target.checked) }), "Scale per sport (scale % on top of the overall scale; +% per repeat replaces the overall one when filled in)"), copyPerSport && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12, paddingLeft: 22 } }, ACTIVITY_TYPES.map((t) => /* @__PURE__ */ React.createElement("div", { key: t, style: { opacity: srcBySport[t] > 0 ? 1 : 0.5 } }, /* @__PURE__ */ React.createElement("span", { className: "fieldlabel", style: { display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" } }), t), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 } }, /* @__PURE__ */ React.createElement(
-      "input",
+    })))), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, marginBottom: 10, display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 15, color: cyan }), " Apply to selection"), /* @__PURE__ */ React.createElement("div", { role: "tablist", style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 14 } }, opTabs.map(([id, label]) => /* @__PURE__ */ React.createElement("button", { key: id, role: "tab", "aria-selected": op === id, className: `subtab ${op === id ? "active" : ""}`, onClick: () => setOp(id), style: { padding: "6px 11px", fontSize: 12 } }, label))), op === "adjust" && (isActual ? /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Synced activities are read-only. Switch the chart to ", /* @__PURE__ */ React.createElement("b", null, "Planned"), " to scale or quantize sessions, or use ", /* @__PURE__ */ React.createElement("b", null, "Copy forward"), " to turn these into planned sessions.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, /* @__PURE__ */ React.createElement(Field, { label: "Scale durations (%)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: scalePct, onChange: (e) => setScalePct(e.target.value), style: smallInp })), /* @__PURE__ */ React.createElement(Field, { label: "Quantize to" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: quantStep, onChange: (e) => setQuantStep(parseInt(e.target.value)), style: { ...smallInp, width: 110 } }, DESIGNER_QUANT_STEPS.map((q) => /* @__PURE__ */ React.createElement("option", { key: q, value: q }, q ? `${q} min` : "off")))), /* @__PURE__ */ React.createElement(Field, { label: "Rounding" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: quantMode, disabled: !quantStep, onChange: (e) => setQuantMode(e.target.value), style: { ...smallInp, width: 110, opacity: quantStep ? 1 : 0.5 } }, /* @__PURE__ */ React.createElement("option", { value: "nearest" }, "nearest"), /* @__PURE__ */ React.createElement("option", { value: "up" }, "up"), /* @__PURE__ */ React.createElement("option", { value: "down" }, "down")))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: adjPerSport, onChange: (e) => setAdjPerSport(e.target.checked) }), "Scale per sport (on top of the overall scale)"), adjPerSport && /* @__PURE__ */ React.createElement(
+      SportScaleFields,
       {
-        className: "inp",
-        type: "number",
-        min: "0",
-        step: "5",
-        value: copySportScale[t],
-        "aria-label": `${t} scale %`,
-        title: "Scale %",
-        onChange: (e) => {
-          const v = e.target.value;
-          setCopySportScale((m) => ({ ...m, [t]: v }));
-        },
-        style: { ...smallInp, width: 70 }
+        scale: adjSportScale,
+        setScale: setAdjSportScale,
+        srcBySport,
+        afterBySport: adjustBySport,
+        onReset: () => setAdjSportScale(defaultSportScale())
       }
-    ), /* @__PURE__ */ React.createElement(
-      "input",
+    ), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 10, opacity: dayLimits ? 1 : 0.55 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: adjustCap && !!dayLimits, disabled: !dayLimits, onChange: (e) => setAdjustCap(e.target.checked) }), /* @__PURE__ */ React.createElement("span", null, "Then cap each day at its day limit ", dayLimits ? /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "(", weekdayOrder(ws).filter((d) => dayLimits[d]).map((d) => `${WEEKDAY_LABELS[d]} ${fmtHours(dayLimits[d])}`).join(" \xB7 "), ")") : /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "(none set \u2014 see ", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-ghost", onClick: () => setOp("limits"), style: { padding: "1px 6px", fontSize: 11.5 } }, "Day limits"), ")"))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, "Scaling runs first, then quantizing, then any day still over its limit is scaled down to fit. A changed day of a recurring series becomes its own single session; the rest of the series is left alone. Edited plan-imported sessions stop following their plan file, so a re-import won't undo the edit."), needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: !adjustChanged, onClick: applyAdjust }, "Apply to ", adjustChanged, " session", adjustChanged === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12.5, fontFamily: mono } }, fmtHours(selectedMin), " \u2192 ", /* @__PURE__ */ React.createElement("b", null, fmtHours(adjustAfterMin))), adjustCappedCount > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: dim } }, adjustCappedCount, " capped at day limits")))), op === "copy" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Paste starting week of" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: effTarget, onChange: (e) => setCopyTarget(e.target.value) }))), /* @__PURE__ */ React.createElement(Field, { label: "Times" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "1", max: "52", value: copyReps, onChange: (e) => setCopyReps(e.target.value), style: { ...smallInp, width: 70 } })), /* @__PURE__ */ React.createElement(Field, { label: "Scale (%)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: copyScale, onChange: (e) => setCopyScale(e.target.value), style: { ...smallInp, width: 80 } })), /* @__PURE__ */ React.createElement(Field, { label: "+% per repeat" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", step: "1", value: copyProgress, onChange: (e) => setCopyProgress(e.target.value), style: { ...smallInp, width: 80 } })), /* @__PURE__ */ React.createElement(Field, { label: "Quantize" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: copyQuant, onChange: (e) => setCopyQuant(parseInt(e.target.value)), style: { ...smallInp, width: 95 } }, DESIGNER_QUANT_STEPS.map((q) => /* @__PURE__ */ React.createElement("option", { key: q, value: q }, q ? `${q} min` : "off")))), copyQuant > 0 && /* @__PURE__ */ React.createElement(Field, { label: "Rounding" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: copyQuantMode, onChange: (e) => setCopyQuantMode(e.target.value), style: { ...smallInp, width: 100 } }, /* @__PURE__ */ React.createElement("option", { value: "nearest" }, "nearest"), /* @__PURE__ */ React.createElement("option", { value: "up" }, "up"), /* @__PURE__ */ React.createElement("option", { value: "down" }, "down")))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: copyPerSport, onChange: (e) => setCopyPerSport(e.target.checked) }), "Scale per sport (scale % on top of the overall scale; +% per repeat replaces the overall one when filled in)"), copyPerSport && /* @__PURE__ */ React.createElement(
+      SportScaleFields,
       {
-        className: "inp",
-        type: "number",
-        step: "1",
-        value: copySportProgress[t],
-        "aria-label": `${t} +% per repeat`,
-        title: `+% per repeat (blank = overall, ${copyProgress || 0}%)`,
-        placeholder: `+${copyProgress || 0}`,
-        onChange: (e) => {
-          const v = e.target.value;
-          setCopySportProgress((m) => ({ ...m, [t]: v }));
-        },
-        style: { ...smallInp, width: 62 }
+        scale: copySportScale,
+        setScale: setCopySportScale,
+        progress: copySportProgress,
+        setProgress: setCopySportProgress,
+        overallProgress: copyProgress,
+        srcBySport,
+        afterBySport: copyBySport,
+        lastBySport: lastCopyBySport,
+        reps,
+        onReset: () => {
+          setCopySportScale(defaultSportScale());
+          setCopySportProgress(defaultSportProgress());
+        }
       }
-    )), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 9.5, color: dim, marginTop: 2 } }, "scale % \xB7 +%/repeat"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10.5, color: dim, fontFamily: mono, marginTop: 2 } }, srcBySport[t] > 0 ? /* @__PURE__ */ React.createElement(React.Fragment, null, fmtHours(srcBySport[t]), " \u2192 ", fmtHours(copyBySport[t]), reps > 1 ? /* @__PURE__ */ React.createElement(React.Fragment, null, " \u2026 #", reps, " ", fmtHours(lastCopyBySport[t])) : null) : "none selected"))), /* @__PURE__ */ React.createElement(
+    ), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 10, opacity: dayLimits ? 1 : 0.55 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: copyCap && !!dayLimits, disabled: !dayLimits, onChange: (e) => setCopyCap(e.target.checked) }), /* @__PURE__ */ React.createElement("span", null, "Cap each pasted day at its day limit ", dayLimits ? /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "(", weekdayOrder(ws).filter((d) => dayLimits[d]).map((d) => `${WEEKDAY_LABELS[d]} ${fmtHours(dayLimits[d])}`).join(" \xB7 "), ")") : /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "(none set \u2014 see ", /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-ghost", onClick: () => setOp("limits"), style: { padding: "1px 6px", fontSize: 11.5 } }, "Day limits"), ")"))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: copyReplace, onChange: (e) => setCopyReplace(e.target.checked) }), "Replace planned sessions already in the target weeks (", targetExisting.length, " there now; races are kept)"), needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginBottom: 10, lineHeight: 1.6 } }, "Block: ", selWeeks.length, " week", selWeeks.length === 1 ? "" : "s", " (", selWeeks.map((wk) => fmtWeekKey(wk)).join(", "), ")", isMultiRange ? ", pasted back to back" : "", " \xB7 weekdays are kept.", " ", "Target: ", fmtWeekKey(effTarget, true), " \u2013 ", fmtWeekKey(targetTo, true), ".", /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, color: paper } }, copyPerRep.map((m, r) => `#${r + 1}: ${fmtHours(m)}`).join(" \xB7 "), " ", /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "(source ", fmtHours(selectedMin), ")")), copyCappedCount > 0 && /* @__PURE__ */ React.createElement("div", null, copyCappedCount, " pasted session", copyCappedCount === 1 ? "" : "s", " capped at day limits", !copyReplace ? " (sessions already in the target weeks aren't counted)" : "", "."), targetRaces.length > 0 && /* @__PURE__ */ React.createElement("div", null, "\u{1F3C6} ", targetRaces.map((r) => r.notes || r.activityType).join(", "), " falls in the target \u2014 it stays put.")), copyOverlaps && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, "The target weeks overlap the weeks being copied \u2014 pick a start week after ", fmtWeekKey(lastSelWeek, true), " (or far enough before them)."), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: copyOverlaps || !copyPlan.length, onClick: applyCopy }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.copy, size: 13, color: ink }), " Paste ", copyPlan.length, " session", copyPlan.length === 1 ? "" : "s"))), op === "limits" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, "The most training time you want on each weekday (hours; blank = no limit). Saved with your profile, and applied by Scale / quantize and Copy forward when their cap box is ticked, or to the selection with the button below. A day over its limit has all its sessions scaled down by the same share so the day fits."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, weekdayOrder(ws).map((d) => {
+      var _a;
+      return /* @__PURE__ */ React.createElement(Field, { key: d, label: WEEKDAY_LABELS[d] }, /* @__PURE__ */ React.createElement(
+        "input",
+        {
+          className: "inp",
+          type: "number",
+          min: "0",
+          step: "0.25",
+          value: (_a = dayLimitsRaw[d]) != null ? _a : "",
+          placeholder: "\u2014",
+          "aria-label": `${WEEKDAY_LABELS[d]} max hours`,
+          onChange: (e) => setDayLimit(d, e.target.value),
+          style: { ...smallInp, width: 62 }
+        }
+      ));
+    }), dayLimits && /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
         className: "btn-ghost",
-        onClick: () => {
-          setCopySportScale(Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])));
-          setCopySportProgress(Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, ""])));
-        },
-        style: { alignSelf: "center", padding: "6px 10px", fontSize: 12 }
+        onClick: () => setProfile((p) => ({ ...p, designerDayLimits: {} })),
+        style: { padding: "7px 10px", fontSize: 12 }
       },
-      "Reset"
-    )), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: copyReplace, onChange: (e) => setCopyReplace(e.target.checked) }), "Replace planned sessions already in the target weeks (", targetExisting.length, " there now; races are kept)"), needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginBottom: 10, lineHeight: 1.6 } }, "Block: ", selWeeks.length, " week", selWeeks.length === 1 ? "" : "s", " (", selWeeks.map((wk) => fmtWeekKey(wk)).join(", "), ")", isMultiRange ? ", pasted back to back" : "", " \xB7 weekdays are kept.", " ", "Target: ", fmtWeekKey(effTarget, true), " \u2013 ", fmtWeekKey(targetTo, true), ".", /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, color: paper } }, copyPerRep.map((m, r) => `#${r + 1}: ${fmtHours(m)}`).join(" \xB7 "), " ", /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "(source ", fmtHours(selectedMin), ")")), targetRaces.length > 0 && /* @__PURE__ */ React.createElement("div", null, "\u{1F3C6} ", targetRaces.map((r) => r.notes || r.activityType).join(", "), " falls in the target \u2014 it stays put, and its taper still scales the pasted sessions.")), copyOverlaps && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, "The target weeks overlap the weeks being copied \u2014 pick a start week after ", fmtWeekKey(lastSelWeek, true), " (or far enough before them)."), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: copyOverlaps || !copyPlan.length, onClick: applyCopy }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.copy, size: 13, color: ink }), " Paste ", copyPlan.length, " session", copyPlan.length === 1 ? "" : "s"))), op === "repeat" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, "Add the same session on chosen weekdays between two dates \u2014 e.g. a Tuesday/Thursday run block. Each day is added as its own single session, so it can be edited, scaled or removed independently later.", sel ? " The dates start out as the current selection." : ""), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: openRepeat }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 13, color: ink }), " Add repeating sessions\u2026")), op === "delete" && (isActual ? /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Synced activities can't be deleted here. Switch the chart to ", /* @__PURE__ */ React.createElement("b", null, "Planned"), " to remove planned sessions.") : needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginBottom: 12, lineHeight: 1.5 } }, "Removes the ", selected.length, " selected session", selected.length === 1 ? "" : "s", " (", fmtHours(selectedMin), "). Days of a recurring series are skipped, not the whole series. Races are never removed."), delFromPlan.length > 0 && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, delFromPlan.length, " upcoming session", delFromPlan.length === 1 ? " is" : "s are", " from an imported plan and may come back the next time that plan file changes and is re-imported."), /* @__PURE__ */ React.createElement(
+      "Clear"
+    )), isActual ? /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Synced activities are read-only. Switch the chart to ", /* @__PURE__ */ React.createElement("b", null, "Planned"), " to cap sessions, or tick the cap box in ", /* @__PURE__ */ React.createElement("b", null, "Copy forward"), ".") : !dayLimits ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Set a limit for at least one weekday.") : needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 } }, "Only selected sessions count toward a day's total. A changed day of a recurring series becomes its own single session."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: !capOnlyChanged.length, onClick: applyCapOnly }, "Cap ", capOnlyChanged.length, " session", capOnlyChanged.length === 1 ? "" : "s", capOnlyDays ? ` on ${capOnlyDays} day${capOnlyDays === 1 ? "" : "s"}` : ""), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12.5, fontFamily: mono } }, fmtHours(selectedMin), " \u2192 ", /* @__PURE__ */ React.createElement("b", null, fmtHours(capOnlyAfterMin))), !capOnlyChanged.length && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: dim } }, "Every selected day is within its limit.")))), op === "templates" && /* @__PURE__ */ React.createElement(
+      TemplatesPanel,
+      {
+        selected,
+        selWeeks,
+        needSel,
+        schedule,
+        races,
+        ws,
+        thisWeek,
+        dayLimits,
+        commit,
+        isActual,
+        smallInp,
+        onShowRange: (from, to) => {
+          const span = Math.round(daysBetweenKeys(from, to) / 7) + 1;
+          const n = DESIGNER_WEEK_COUNTS.find((c) => c >= span + 1) || DESIGNER_WEEK_COUNTS[DESIGNER_WEEK_COUNTS.length - 1];
+          setChartWeeks(n);
+          setChartFrom(shiftDateKey(from, -7));
+        }
+      }
+    ), op === "repeat" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, "Add the same session on chosen weekdays between two dates \u2014 e.g. a Tuesday/Thursday run block. Each day is added as its own single session, so it can be edited, scaled or removed independently later.", sel ? " The dates start out as the current selection." : ""), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: openRepeat }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 13, color: ink }), " Add repeating sessions\u2026")), op === "delete" && (isActual ? /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Synced activities can't be deleted here. Switch the chart to ", /* @__PURE__ */ React.createElement("b", null, "Planned"), " to remove planned sessions.") : needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginBottom: 12, lineHeight: 1.5 } }, "Removes the ", selected.length, " selected session", selected.length === 1 ? "" : "s", " (", fmtHours(selectedMin), "). Days of a recurring series are skipped, not the whole series. Races are never removed."), delFromPlan.length > 0 && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, delFromPlan.length, " upcoming session", delFromPlan.length === 1 ? " is" : "s are", " from an imported plan and may come back the next time that plan file changes and is re-imported."), /* @__PURE__ */ React.createElement(
       "button",
       {
         onClick: () => setConfirmDel(true),
@@ -5336,7 +5716,7 @@
             title: r.weightMissing ? "No weight logged for this day (using Setup default)" : "Weight logged",
             style: { width: 7, height: 7, borderRadius: "50%", background: r.weightMissing ? line : mint, display: "inline-block" }
           }
-        ), r.preloading && !r.raceLoading && /* @__PURE__ */ React.createElement("span", { title: `Pre-loading carbs for tomorrow's ${((_a2 = r.preloadSession) == null ? void 0 : _a2.activityType) || "session"}${r.borrowedKcal > 5 ? ` \u2014 borrowing ${fmt(r.borrowedKcal)} kcal from tomorrow's target` : ""}` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber })), r.repaidKcal > 5 && /* @__PURE__ */ React.createElement("span", { title: `Repaying ${fmt(r.repaidKcal)} kcal borrowed by yesterday's pre-load` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: dim })), r.taper && /* @__PURE__ */ React.createElement("span", { title: `Tapering for ${r.taper.race.notes || r.taper.race.activityType + " race"} in ${r.taper.daysToRace}d \u2014 training scaled to ~${Math.round(r.taper.volumeFactor * 100)}% volume` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender })), r.raceLoading && /* @__PURE__ */ React.createElement("span", { title: `Carb-loading ahead of ${((_b = r.race) == null ? void 0 : _b.notes) || ((_c = r.race) == null ? void 0 : _c.activityType) + " race"} in ${r.race ? daysBetween(r.date, r.race.raceDate) : "?"}d` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold })))), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, r.weight !== null ? `${fmt(kgToDisplay(r.weight, units), 1)}${wUnit}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.bmr)), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.baseline)), /* @__PURE__ */ React.createElement("td", null, r.exerciseKcal ? fmt(r.exerciseKcal) : r.trainingMissing ? /* @__PURE__ */ React.createElement("span", { style: { color: coral } }, "?") : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, r.epocKcal ? fmt(r.epocKcal) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, r.fatigueBuffer ? fmt(r.fatigueBuffer) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.demand)), /* @__PURE__ */ React.createElement("td", { style: { color: cyan, fontWeight: 600 } }, fmt(r.target)), /* @__PURE__ */ React.createElement("td", { style: { color: amber } }, r.intake !== null ? fmt(r.intake) : r.nutritionMissing ? /* @__PURE__ */ React.createElement("span", { style: { color: coral } }, "?") : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: r.gap === null ? dim : r.gap < -200 ? coral : r.gap > 200 ? amber : mint, fontWeight: 600 } }, r.gap !== null ? `${r.gap >= 0 ? "+" : ""}${fmt(r.gap)}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, r.tsb !== null ? fmt(r.tsb, 1) : "\u2014"), /* @__PURE__ */ React.createElement("td", null, /* @__PURE__ */ React.createElement(MacroCell, { actual: r.carbs, target: r.carbTargetG })), /* @__PURE__ */ React.createElement("td", null, /* @__PURE__ */ React.createElement(MacroCell, { actual: r.protein, target: r.proteinTargetG })), /* @__PURE__ */ React.createElement("td", null, /* @__PURE__ */ React.createElement(MacroCell, { actual: r.fat, target: r.fatTargetG })));
+        ), r.preloading && !r.raceLoading && /* @__PURE__ */ React.createElement("span", { title: `Pre-loading carbs for tomorrow's ${((_a2 = r.preloadSession) == null ? void 0 : _a2.activityType) || "session"}${r.borrowedKcal > 5 ? ` \u2014 borrowing ${fmt(r.borrowedKcal)} kcal from tomorrow's target` : ""}` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber })), r.repaidKcal > 5 && /* @__PURE__ */ React.createElement("span", { title: `Repaying ${fmt(r.repaidKcal)} kcal borrowed by yesterday's pre-load` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: dim })), r.raceLoading && /* @__PURE__ */ React.createElement("span", { title: `Carb-loading ahead of ${((_b = r.race) == null ? void 0 : _b.notes) || ((_c = r.race) == null ? void 0 : _c.activityType) + " race"} in ${r.race ? daysBetween(r.date, r.race.raceDate) : "?"}d` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold })))), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, r.weight !== null ? `${fmt(kgToDisplay(r.weight, units), 1)}${wUnit}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.bmr)), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.baseline)), /* @__PURE__ */ React.createElement("td", null, r.exerciseKcal ? fmt(r.exerciseKcal) : r.trainingMissing ? /* @__PURE__ */ React.createElement("span", { style: { color: coral } }, "?") : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, r.epocKcal ? fmt(r.epocKcal) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, r.fatigueBuffer ? fmt(r.fatigueBuffer) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.demand)), /* @__PURE__ */ React.createElement("td", { style: { color: cyan, fontWeight: 600 } }, fmt(r.target)), /* @__PURE__ */ React.createElement("td", { style: { color: amber } }, r.intake !== null ? fmt(r.intake) : r.nutritionMissing ? /* @__PURE__ */ React.createElement("span", { style: { color: coral } }, "?") : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: r.gap === null ? dim : r.gap < -200 ? coral : r.gap > 200 ? amber : mint, fontWeight: 600 } }, r.gap !== null ? `${r.gap >= 0 ? "+" : ""}${fmt(r.gap)}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, r.tsb !== null ? fmt(r.tsb, 1) : "\u2014"), /* @__PURE__ */ React.createElement("td", null, /* @__PURE__ */ React.createElement(MacroCell, { actual: r.carbs, target: r.carbTargetG })), /* @__PURE__ */ React.createElement("td", null, /* @__PURE__ */ React.createElement(MacroCell, { actual: r.protein, target: r.proteinTargetG })), /* @__PURE__ */ React.createElement("td", null, /* @__PURE__ */ React.createElement(MacroCell, { actual: r.fat, target: r.fatTargetG })));
       }))))))
     );
   }

@@ -57,7 +57,7 @@ class ZoneAndFuel(unittest.TestCase):
 class RaceReconcile(unittest.TestCase):
     def test_moves_renamed_date_instead_of_duplicating(self):
         stale = {"id": "keep-me", "kind": "race", "activityType": "Other", "zone": 3, "durationMin": 240,
-                 "raceDate": "2026-11-06", "taperDays": 0, "carbLoadDays": 3, "notes": "Marathon"}
+                 "raceDate": "2026-11-06", "carbLoadDays": 2, "notes": "Marathon"}
         store = {"training-schedule": [stale]}
         plan = _plan_with_week([], races=[{"id": "marathon2026", "date": "2026-11-08", "name": "marathon"}])
         sched, lines = ss.sync_plan_into_store(store, plan, "plan")
@@ -65,8 +65,7 @@ class RaceReconcile(unittest.TestCase):
         self.assertEqual(len(races), 1)
         self.assertEqual(races[0]["id"], "keep-me")
         self.assertEqual(races[0]["raceDate"], "2026-11-08")
-        self.assertEqual(races[0]["carbLoadDays"], 3)
-        self.assertEqual(races[0]["taperDays"], 0)
+        self.assertEqual(races[0]["carbLoadDays"], 2)  # hand-tuned value kept
         self.assertTrue(any("moved race entry 'keep-me'" in l and "2026-11-06 -> 2026-11-08" in l for l in lines))
         # second sync is a no-op for races
         sched2, lines2 = ss.sync_plan_into_store({"training-schedule": sched}, plan, "plan")

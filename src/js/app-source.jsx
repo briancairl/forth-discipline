@@ -359,7 +359,7 @@ const CHART_DAY_WIDTH = 70; // px per day — charts render at their full data w
 // A schedule entry can be modeled off a real past activity instead of the
 // generic MET table (`session.sourceActivity`, set by the "from an actual
 // session" picker in ScheduleTab). That activity's own kcal/min rate is
-// trusted directly and scaled to this session's (possibly taper-adjusted)
+// trusted directly and scaled to this session's
 // duration — more accurate than MET×weight since it reflects how this
 // specific athlete actually burns energy doing this specific workout.
 function estimatePlannedKcal(session, durationMin, weightKg, matchedRates) {
@@ -598,7 +598,7 @@ function designerDelete(schedule, occs) {
     .filter((s) => s.kind === "race" || !singles.has(s.id))
     .map((s) => (s.kind !== "race" && skips.has(s.id) ? addSkipDates(s, skips.get(s.id)) : s));
 }
-// Applies fn(durationMin) -> durationMin to each planned occurrence. A
+// Applies fn(durationMin, occ) -> durationMin to each planned occurrence. A
 // recurring occurrence whose duration changes is split out of its series
 // into a single entry, so only that date changes.
 function designerAdjust(schedule, occs, fn) {
@@ -607,7 +607,7 @@ function designerAdjust(schedule, occs, fn) {
   const added = [];
   for (const o of occs) {
     if (o.actual) continue;
-    const next = Math.max(0, Math.round(fn(o.durationMin)));
+    const next = Math.max(0, Math.round(fn(o.durationMin, o)));
     if (next === o.durationMin) continue;
     if (o.recurring) {
       (skips.get(o.id) || skips.set(o.id, []).get(o.id)).push(o.date);
@@ -625,14 +625,14 @@ function designerAdjust(schedule, occs, fn) {
 // Pastes occs `reps` times. placeOf(occ) gives a session's day offset from
 // targetStart in the first copy (the selected weeks laid back to back, each
 // session on its own weekday); each later copy lands blockDays after the
-// previous. Durations are multiplied by scale × (1 + progress)^rep, then
-// quantized. With replace, planned sessions already in the target dates are
-// removed first (races never are).
+// previous. Durations are multiplied by scale × (1 + progress)^rep (then
+// quantized / capped by finishPlan). With replace, planned sessions already
+// in the target dates are removed first (races never are).
 // typeScalePct (optional) is a per-sport % ({ Run: 110, Swim: 90, ... })
 // applied on top of scalePct; a sport missing from it stays at 100%.
 // typeProgressPct (optional) is a per-sport +% per repeat that replaces
 // progressPct for that sport; a sport missing from it uses progressPct.
-function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePct, progressPct, quantStep, quantMode,
+function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePct, progressPct,
   typeScalePct = null, typeProgressPct = null }) {
   const out = [];
   for (let r = 0; r < reps; r++) {
@@ -641,11 +641,161 @@ function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePc
       const typePct = typeScalePct ? (typeScalePct[type] ?? 100) : 100;
       const prog = typeProgressPct && typeProgressPct[type] != null ? typeProgressPct[type] : progressPct;
       const factor = (scalePct / 100) * (typePct / 100) * Math.pow(1 + prog / 100, r);
-      const dur = quantizeMinutes(Math.round(o.durationMin * factor), quantStep, quantMode);
+      const dur = Math.round(o.durationMin * factor);
       if (dur <= 0) continue;
       out.push({ occ: o, date: shiftDateKey(targetStart, placeOf(o) + r * blockDays), durationMin: dur, rep: r });
     }
   }
+  return out;
+}
+// Day limits: a max total duration per weekday, in minutes, keyed by weekday
+// (0 = Sun); a day missing from it has no limit. On a day whose items add up
+// to more than its limit, every item is scaled down by the same factor so
+// the day fits, rounded down (to quantStep when that leaves something, else
+// to the minute, never below 1) so the limit is never overshot by rounding.
+// Only the items passed in count toward a day. items: [{ date, durationMin }];
+// returns the new durations, in order.
+function capDayDurations(items, dayMaxMin, quantStep = 0) {
+  const out = items.map((it) => it.durationMin);
+  if (!dayMaxMin) return out;
+  const byDate = new Map();
+  items.forEach((it, i) => (byDate.get(it.date) || byDate.set(it.date, []).get(it.date)).push(i));
+  for (const [date, idxs] of byDate) {
+    const max = dayMaxMin[weekdayOfKey(date)];
+    if (!(max > 0)) continue;
+    const total = idxs.reduce((s, i) => s + out[i], 0);
+    if (total <= max) continue;
+    const f = max / total;
+    for (const i of idxs) {
+      const d = out[i] * f;
+      const q = quantStep ? Math.floor(d / quantStep) * quantStep : 0;
+      out[i] = q > 0 ? q : Math.max(1, Math.floor(d));
+    }
+  }
+  return out;
+}
+// profile.designerDayLimits ({ [weekday]: "1.5" } — hours, as typed) ->
+// { [weekday]: minutes } for capDayDurations; null when no day has a limit.
+function getDayLimitsMin(profile) {
+  const raw = (profile && profile.designerDayLimits) || {};
+  const out = {};
+  for (let d = 0; d < 7; d++) {
+    const h = parseFloat(raw[d]);
+    if (h > 0) out[d] = Math.round(h * 60);
+  }
+  return Object.keys(out).length ? out : null;
+}
+// The finishing every generated plan goes through (Copy forward and the
+// templates): quantize, then cap each day at its day limit. Items the cap
+// shortened are flagged `capped`.
+function finishPlan(plan, { quantStep = 0, quantMode = "nearest", dayLimits = null } = {}) {
+  let out = quantStep ? plan.map((p) => ({ ...p, durationMin: quantizeMinutes(p.durationMin, quantStep, quantMode) })) : plan;
+  if (dayLimits) {
+    const capped = capDayDurations(out, dayLimits, quantStep);
+    out = out.map((p, i) => (capped[i] === p.durationMin ? p : { ...p, durationMin: capped[i], capped: true }));
+  }
+  return out;
+}
+
+// ---------- designer templates ----------
+// A template turns base weeks (the designer selection) into a dated plan of
+// single sessions — [{ occ, date, durationMin, rep, phase }], the same shape
+// Copy forward builds — which goes through finishPlan and designerCopy.
+// The UI for each lives in DESIGNER_TEMPLATES (next to TrainingDesignerTab).
+//
+// Both race-build templates lay weeks out from startWeek to the race:
+// lead-in weeks first (whatever is left over that doesn't fill a whole
+// cycle), full cycles, one peak week, then `taperWeeks` taper weeks, the
+// last of which is race week. Each laid-out week names the base week it's
+// built from (`src`, an index into the base weeks; 0 when there's one).
+// Both return null when the race is too close for the peak + taper.
+function raceBuildFrame(startWeek, raceDate, weekStart, cycleLen, taperWeeks) {
+  const raceWeek = weekStartKey(raceDate, weekStart);
+  const avail = Math.round(daysBetweenKeys(startWeek, shiftDateKey(raceWeek, -7 * taperWeeks)) / 7);
+  if (avail < 0) return null;
+  const cycles = Math.floor(avail / cycleLen);
+  return { raceWeek, cycles, lead: avail - cycles * cycleLen };
+}
+function raceBuildPush(weeks, startWeek) {
+  return (w) => weeks.push({ wk: shiftDateKey(startWeek, 7 * weeks.length), src: 0, ...w });
+}
+function pushTaper(push, taperWeeks, src) {
+  for (let i = 1; i <= taperWeeks; i++) push({ phase: "taper", taper: i, src, label: i === taperWeeks ? "Race week" : `Taper ${i}` });
+}
+// From one base week: cycles of `up` build weeks + `down` recovery weeks;
+// lead-in weeks sit at the base week's level.
+function periodizedWeeks({ startWeek, raceDate, weekStart = 0, up = 3, down = 1, taperWeeks = 3 }) {
+  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, up + down), taperWeeks);
+  if (!frame) return null;
+  const weeks = [];
+  const push = raceBuildPush(weeks, startWeek);
+  for (let i = 0; i < frame.lead; i++) push({ phase: "lead", label: `Lead-in ${i + 1}` });
+  for (let c = 0; c < frame.cycles; c++) {
+    for (let k = 0; k < up; k++) push({ phase: "build", cycle: c, step: k, label: `Cycle ${c + 1} · build ${k + 1}` });
+    for (let k = 0; k < down; k++) push({ phase: "recovery", cycle: c, label: `Cycle ${c + 1} · recovery${down > 1 ? ` ${k + 1}` : ""}` });
+  }
+  // The peak builds on the last cycle: the next cycle's level, top build step.
+  push({ phase: "peak", cycle: frame.cycles, step: Math.max(0, up - 1), label: "Peak week" });
+  pushTaper(push, taperWeeks, 0);
+  return { weeks, ...frame };
+}
+// From a base cycle of `cycleLen` weeks, repeated as is (its own build and
+// recovery weeks). Lead-in weeks are the base cycle's last weeks, unscaled,
+// so the first full cycle follows on naturally. The peak and taper weeks are
+// built from base week `peakSrc` (default: the biggest one).
+function baseCycleWeeks({ startWeek, raceDate, weekStart = 0, cycleLen, peakSrc = 0, taperWeeks = 3 }) {
+  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, cycleLen), taperWeeks);
+  if (!frame) return null;
+  const weeks = [];
+  const push = raceBuildPush(weeks, startWeek);
+  for (let i = 0; i < frame.lead; i++) {
+    const src = cycleLen - frame.lead + i;
+    push({ phase: "lead", src, tick: String(src + 1), label: `Lead-in (base week ${src + 1})` });
+  }
+  for (let c = 0; c < frame.cycles; c++) {
+    for (let k = 0; k < cycleLen; k++) push({ phase: "cycle", cycle: c, src: k, tick: String(k + 1), label: `Cycle ${c + 1} · week ${k + 1}` });
+  }
+  push({ phase: "peak", cycle: frame.cycles, step: 0, src: peakSrc, label: `Peak week (base week ${peakSrc + 1})` });
+  pushTaper(push, taperWeeks, peakSrc);
+  return { weeks, ...frame };
+}
+// Durations for each laid-out week from the base sessions: week w pastes the
+// sessions of base week w.src (weekOf(occ) = a session's base-week index,
+// dayOf(occ) = its day offset in that week). A session's level in cycle c is
+// (1 + growth)^c — growth per sport from typeGrowthPct, else growthPct —
+// times (1 + buildPct)^step during build weeks if it's one of the
+// progressing sessions (progressKeys). Recovery weeks are downPct of the
+// cycle's level; base-cycle weeks are just the cycle's level; the peak is
+// peakPct of its level; taper weeks step linearly from the peak down to
+// raceWeekPct in race week, and nothing is placed on or after race day.
+// typeScalePct scales the base sessions per sport first.
+function raceBuildPlan(occs, { weeks, weekOf = () => 0, dayOf, raceDate, progressKeys = new Set(), buildPct = 10, growthPct = 5,
+  typeGrowthPct = null, typeScalePct = null, downPct = 65, peakPct = 100, raceWeekPct = 50 }) {
+  const taperWeeks = weeks.filter((w) => w.phase === "taper").length;
+  const peakWeek = weeks.find((w) => w.phase === "peak");
+  const out = [];
+  weeks.forEach((w, i) => {
+    for (const o of occs) {
+      if (weekOf(o) !== w.src) continue;
+      const date = shiftDateKey(w.wk, dayOf(o));
+      if (date >= raceDate) continue;
+      const t = normalizeActivityType(o.activityType);
+      const g = 1 + (typeGrowthPct && typeGrowthPct[t] != null ? typeGrowthPct[t] : growthPct) / 100;
+      const build = (step) => (progressKeys.has(o.key) ? Math.pow(1 + buildPct / 100, step) : 1);
+      const base = typeScalePct ? (typeScalePct[t] ?? 100) / 100 : 1;
+      let f;
+      if (w.phase === "lead") f = 1;
+      else if (w.phase === "build") f = Math.pow(g, w.cycle) * build(w.step);
+      else if (w.phase === "cycle") f = Math.pow(g, w.cycle);
+      else if (w.phase === "recovery") f = Math.pow(g, w.cycle) * downPct / 100;
+      else {
+        const peak = Math.pow(g, peakWeek.cycle) * build(peakWeek.step) * peakPct / 100;
+        f = w.phase === "peak" ? peak : peak * (100 - (100 - raceWeekPct) * w.taper / taperWeeks) / 100;
+      }
+      const dur = Math.round(o.durationMin * base * f);
+      if (dur > 0) out.push({ occ: o, date, durationMin: dur, rep: i, phase: w.phase });
+    }
+  });
   return out;
 }
 // Sorted week-start keys -> [{ from, to }] ranges, merging adjacent weeks.
@@ -659,6 +809,8 @@ function weeksToRanges(weekKeys) {
   }
   return out;
 }
+// Pastes a finished plan. With replace, planned sessions in targetFrom..targetTo
+// go first (races never do).
 function designerCopy(schedule, plan, targetFrom, targetTo, replace) {
   const base = replace ? designerDelete(schedule, expandPlannedOccurrences(schedule, targetFrom, targetTo)) : schedule;
   return base.concat(plan.map((p) => singleFromOccurrence(p.occ, p.date, p.durationMin)));
@@ -680,7 +832,7 @@ function expandRepeatingToSingles(entry) {
   }
   return out;
 }
-// The nearest race on or after dateStr — taper/carb-load math always looks
+// The nearest race on or after dateStr — carb-load math always looks
 // forward to whichever race is next, never a race that's already passed.
 function getUpcomingRace(schedule, dateStr) {
   const races = getRaces(schedule).filter((s) => s.raceDate >= dateStr);
@@ -691,49 +843,16 @@ function daysBetween(fromStr, toStr) {
   return Math.round((new Date(toStr + "T00:00:00") - new Date(fromStr + "T00:00:00")) / 86400000);
 }
 
-// ---------- auto-taper: general tapering wisdom (Mujika & Padilla, 2003,
-// "Scientific bases for precompetition tapering strategies") ----------
-// The consensus taper cuts training VOLUME substantially (their review puts
-// the effective range at ~40-60% reduction) while keeping frequency and, most
-// importantly, INTENSITY close to normal — intensity is what preserves
-// race-day fitness, volume is what sheds accumulated fatigue. So this ramps
-// session duration down toward a floor as the race nears, while only mildly
-// easing intensity right at the end (never gutting it).
-const TAPER_VOLUME_FLOOR = 0.4; // duration shrinks to as little as 40% of normal on race-eve
-const TAPER_INTENSITY_FLOOR = 0.9; // intensity is preserved, at most trimmed 10%
-function getTaperState(schedule, dateStr) {
-  const race = getUpcomingRace(schedule, dateStr);
-  if (!race || !race.taperDays) return null;
-  const daysToRace = daysBetween(dateStr, race.raceDate);
-  if (daysToRace <= 0 || daysToRace > race.taperDays) return null;
-  // progress: 1.0 at the start of the taper window, 0.0 on the day before the race
-  const progress = race.taperDays > 1 ? (daysToRace - 1) / (race.taperDays - 1) : 0;
-  const volumeFactor = TAPER_VOLUME_FLOOR + (1 - TAPER_VOLUME_FLOOR) * progress;
-  const intensityFactor = TAPER_INTENSITY_FLOOR + (1 - TAPER_INTENSITY_FLOOR) * progress;
-  return { race, daysToRace, volumeFactor, intensityFactor };
-}
-// Recurring sessions that fall inside an active taper window get their
-// duration (and, mildly, intensity) scaled down for demand/fueling purposes —
-// the underlying schedule entry itself is untouched, this only affects the
-// day's projection.
-function getEffectiveSessionsForDate(schedule, dateStr) {
-  const sessions = getScheduledSessionsForDate(schedule, dateStr);
-  const taper = getTaperState(schedule, dateStr);
-  if (!taper) return { sessions, taper: null };
-  const tapered = sessions.map((s) => ({
-    ...s,
-    durationMin: Math.max(0, Math.round(s.durationMin * taper.volumeFactor)),
-    taperIntensityFactor: taper.intensityFactor,
-  }));
-  return { sessions: tapered, taper };
-}
+// There is no automatic taper: a taper is written into the plan as shorter
+// sessions (the Designer's periodized template generates one), so what the
+// calendar shows is exactly what's stored.
 
 // ---------- pre-race carbohydrate loading ----------
 // Final days before a long race get deliberate glycogen supercompensation
 // (Bussau et al. / the classic Sherman-Costill loading protocol, now folded
 // into the IOC consensus statement): carb intake pushed to the top of the
-// high-volume tier for a short window, independent of that day's own (now
-// tapered-down) training load. Only worth doing ahead of races long enough to
+// high-volume tier for a short window, independent of that day's own
+// (usually tapered-down) training load. Only worth doing ahead of races long enough to
 // meaningfully deplete glycogen in the first place.
 //
 // The window length is per race (`carbLoadDays`, 0 = off); races saved before
@@ -894,7 +1013,7 @@ function buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrid
 
   for (const dateKey of Object.keys(byDate)) {
     if (dateKey < cutoff || dateKey >= todayKey) continue; // only fully-happened past days
-    const { sessions } = getEffectiveSessionsForDate(schedule, dateKey);
+    const sessions = getScheduledSessionsForDate(schedule, dateKey);
     const raceToday = races.find((r) => r.raceDate === dateKey);
     const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...sessions] : sessions;
     if (!plannedItems.length) continue;
@@ -1535,7 +1654,8 @@ function App() {
   const [matchOverrides, setMatchOverrides] = useState({});
   // Recurring: { id, kind: "recurring", activityType, zone, durationMin, daysOfWeek, startDate, endDate, notes }
   // Single:    { id, kind: "single", activityType, zone, durationMin, date, notes } — one-off, non-repeating
-  // Race:      { id, kind: "race", activityType, zone, durationMin, raceDate, taperDays, carbLoadDays, notes }
+  // Race:      { id, kind: "race", activityType, zone, durationMin, raceDate, carbLoadDays, notes }
+  //            (older races may still carry `taperDays` from the removed auto-taper; it's ignored)
   // Any kind may carry startTime: "HH:MM" (local wall clock). Absent/null = not specified (the default):
   // calendar export then makes it an all-day event.
   const [csvPreview, setCsvPreview] = useState(null);
@@ -2151,7 +2271,7 @@ function App() {
       const stravaActs = stravaByDate[key] || [];
       const intervalsActs = actByDate[key] || [];
       const stravaSynced = stravaSyncedSet.has(key);
-      const { sessions: scheduledSessions, taper } = getEffectiveSessionsForDate(schedule, key);
+      const scheduledSessions = getScheduledSessionsForDate(schedule, key);
       const carbLoad = getCarbLoadState(schedule, key);
       const upcomingRace = getUpcomingRace(schedule, key);
       const raceToday = upcomingRace && upcomingRace.raceDate === key ? upcomingRace : null;
@@ -2197,16 +2317,15 @@ function App() {
         source = "planned";
         for (const s of scheduledSessions) {
           const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
-          const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF; // tapered sessions carry a reduced effective intensity
           // Personal kcal/h for this type + HR zone once that cell is accurate;
           // the standard estimate (matched rates / MET table) until then.
-          const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt); // s.durationMin is already taper-adjusted
+          const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt);
           const kcal = cost.kcal;
           plannedKcalById.set(s.id, cost);
           exerciseKcal += kcal;
-          epocKcal += kcal * epocFactorFor(effIF) * profile.epocSensitivity;
+          epocKcal += kcal * epocFactorFor(baseIF) * profile.epocSensitivity;
           durationSec += s.durationMin * 60;
-          ifWeightedSum += effIF * (s.durationMin * 60);
+          ifWeightedSum += baseIF * (s.durationMin * 60);
         }
       } else if (raceToday) {
         // The race itself, estimated the same way a recurring session would
@@ -2237,13 +2356,12 @@ function App() {
         for (const { planned: s, actual } of pairs) {
           if (actual || s.isRace || !s.stackOnActuals) continue;
           const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
-          const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF;
           const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt);
           plannedKcalById.set(s.id, cost);
           exerciseKcal += cost.kcal;
-          epocKcal += cost.kcal * epocFactorFor(effIF) * profile.epocSensitivity;
+          epocKcal += cost.kcal * epocFactorFor(baseIF) * profile.epocSensitivity;
           durationSec += s.durationMin * 60;
-          ifWeightedSum += effIF * (s.durationMin * 60);
+          ifWeightedSum += baseIF * (s.durationMin * 60);
           stackedKcal += cost.kcal;
           stackedSessions.push(s);
         }
@@ -2325,7 +2443,7 @@ function App() {
       const preloading = !!(preloadTier && FUEL_TIERS.indexOf(preloadTier) > FUEL_TIERS.indexOf(fuelTier));
       // Pre-race carb loading overrides the ordinary day-before pre-load: it
       // pins carbs to the top tier at the top of its range regardless of that
-      // day's own (now tapered-down) training, for the last few days before a
+      // day's own (usually tapered-down) training, for the last few days before a
       // qualifying race.
       const raceLoading = !!carbLoad;
       const effectiveTier = raceLoading ? FUEL_TIERS[FUEL_TIERS.length - 1] : (preloading ? preloadTier : fuelTier);
@@ -2556,7 +2674,7 @@ function App() {
           target: targetDisplay,
           rt: rtActive,
         },
-        taper, raceLoading, race: taper?.race || carbLoad?.race || raceToday || null,
+        raceLoading, race: carbLoad?.race || raceToday || null,
         // Weight-change rate over this day's fixed target window (same
         // regression the trend correction uses), and the goal's rate.
         actualRateKgWk: dayTrend.insufficient ? null : dayTrend.actualWeeklyRateKg,
@@ -4787,8 +4905,6 @@ const ACTIVITY_COLORS = { Run: coral, Ride: cyan, Swim: mint, Strength: gold, Ot
 // under a media query rather than letting the text force the cell wider.
 const ACTIVITY_EMOJI = { Run: "🏃", Ride: "🚴", Swim: "🏊", Strength: "🏋️", Other: "⚡" };
 
-const DEFAULT_TAPER_DAYS = 10; // middle of the commonly-cited 1-2 week taper window
-
 function emptyScheduleForm() {
   return {
     kind: "recurring",
@@ -4805,8 +4921,6 @@ function emptyScheduleForm() {
     followsId: "", // "" = own start time; else the link id of the session this one starts right after
     stackOnActuals: false, // count its estimate on top of the day's synced workouts until it's matched (see dailyRows)
     raceDate: toLocalISODate(new Date()),
-    taperEnabled: true,
-    taperDays: String(DEFAULT_TAPER_DAYS),
     carbLoadEnabled: true,
     carbLoadDays: String(CARB_LOAD_DAYS),
     sourceActivity: null,
@@ -4841,7 +4955,6 @@ function scheduleEntryFromForm(form) {
   if (form.kind !== "race" && form.stackOnActuals) base.stackOnActuals = true;
   if (form.kind === "race") {
     return { kind: "race", ...base, raceDate: form.raceDate,
-      taperDays: form.taperEnabled ? Math.max(1, parseInt(form.taperDays) || DEFAULT_TAPER_DAYS) : 0,
       carbLoadDays: form.carbLoadEnabled ? Math.max(1, parseInt(form.carbLoadDays) || CARB_LOAD_DAYS) : 0 };
   }
   if (form.kind === "single") return { kind: "single", ...base, date: form.date };
@@ -4856,7 +4969,6 @@ function scheduleFormFromEntry(s) {
     stackOnActuals: s.kind !== "race" && s.stackOnActuals === true };
   if (s.kind === "race") {
     return { ...common, kind: "race", raceDate: s.raceDate,
-      taperEnabled: (s.taperDays ?? DEFAULT_TAPER_DAYS) > 0, taperDays: String(s.taperDays || DEFAULT_TAPER_DAYS),
       carbLoadEnabled: raceCarbLoadDays(s) > 0, carbLoadDays: String(raceCarbLoadDays(s) || CARB_LOAD_DAYS) };
   }
   if (s.kind === "single") return { ...common, kind: "single", date: s.date };
@@ -5016,7 +5128,7 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
     <div onKeyDown={(e) => { if (e.key === "Enter" && e.target.tagName === "INPUT" && e.target.type !== "checkbox") handleSubmit(); }}>
       <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
         {form.kind === "race"
-          ? "A one-off event on a specific date. Training in the taper window before it is automatically scaled down, and carbs load up in the final days."
+          ? "A one-off event on a specific date. Carbs load up in the final days before it; plan the taper itself as shorter sessions (the Designer's periodized template builds one)."
           : form.kind === "single"
           ? "A single session on one specific date — doesn't repeat, and won't affect any other day."
           : requireEndDate
@@ -5121,16 +5233,6 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
                 <input className="inp" type="date" value={form.raceDate} onChange={(e) => setForm((f) => ({ ...f, raceDate: e.target.value }))} />
               </Field>
             </div>
-            <div style={{ flex: "1 1 150px" }}>
-              <Field label="Taper starts (days before race)">
-                <input className="inp" type="number" min="1" value={form.taperDays} disabled={!form.taperEnabled}
-                  onChange={(e) => setForm((f) => ({ ...f, taperDays: e.target.value }))} style={{ opacity: form.taperEnabled ? 1 : 0.5 }} />
-              </Field>
-            </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" }}>
-              <input type="checkbox" checked={form.taperEnabled} onChange={(e) => setForm((f) => ({ ...f, taperEnabled: e.target.checked }))} />
-              Enable tapering
-            </label>
             <div style={{ flex: "1 1 150px" }}>
               <Field label="Carb-load starts (days before race)">
                 <input className="inp" type="number" min="1" value={form.carbLoadDays} disabled={!form.carbLoadEnabled}
@@ -5292,8 +5394,7 @@ const COMPLETION_TYPE_ORDER = ["Run", "Ride", "Strength", "Swim", "Other"];
 
 // One calendar week's planned time vs what was actually done, per activity
 // type. `days` are ScheduleTab calendar days (pairs, dayActuals, key).
-// Planned = that week's scheduled sessions (taper-adjusted, as the calendar
-// shows them); races are left out, since a race is one effort often logged as
+// Planned = that week's scheduled sessions; races are left out, since a race is one effort often logged as
 // several activities of other types. Done = every synced activity of that
 // type in the week except those matched to a race, so an extra unplanned run
 // still counts toward the run goal. The overall figure caps each type at its
@@ -5479,7 +5580,6 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     const weekday = new Date(key + "T00:00:00").getDay();
     setEditor({ id: null, form: { ...emptyScheduleForm(), kind: "single", date: key, raceDate: key, startDate: key, daysOfWeek: [weekday] } });
   }
-  // Calendar chips are tapered copies, so always edit the stored entry.
   function openEdit(id, dateKey = null) {
     const entry = schedule.find((s) => s.id === id);
     if (entry) setEditor({ id, dateKey, form: scheduleFormFromEntry(entry) });
@@ -5494,7 +5594,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   }
 
   // Full weeks starting from the start of this week (Sunday or Monday, profile.weekStart) (3 by default, 4 in month
-  // view), so the schedule's actual effect (including any taper/carb-loading a
+  // view), so the schedule's actual effect (including any carb-loading a
   // race triggers) is visible as a calendar before it shows up on the
   // dashboard. Week view shows one Sun–Sat (or Mon–Sun) week, weekOffset weeks
   // from this one.
@@ -5508,7 +5608,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     const d = new Date(calendarStart);
     d.setDate(d.getDate() + i);
     const key = toLocalISODate(d);
-    const { sessions, taper } = getEffectiveSessionsForDate(schedule, key);
+    const sessions = getScheduledSessionsForDate(schedule, key);
     const raceToday = races.find((r) => r.raceDate === key);
     const carbLoad = getCarbLoadState(schedule, key);
     const ordered = orderDaySessions(sessions);
@@ -5535,7 +5635,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     const costByPlanned = new Map(plannedItems.map((p, i) => [p, costs[i]]));
 
     calendarDays.push({
-      key, date: d, sessions, taper, race: raceToday, carbLoad, pairs, extras, dayActuals,
+      key, date: d, sessions, race: raceToday, carbLoad, pairs, extras, dayActuals,
       expectedKcal, actualKcal, expectedPersonal, expectedCount: costs.length, costByPlanned,
     });
   }
@@ -5596,7 +5696,6 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
         <div style={{ fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <span>{embedded ? "Outlined = in the designer selection" : rangeLabel} · hover a day for <b style={{ color: paper }}>+</b> to add, a session for <Icon path={ICONS.trash} size={10} color={coral} /> to remove, click a session to edit</span>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.flame} size={10} color={amber} /> pre-loads the day before</span>
-          <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.gauge} size={10} color={lavender} /> tapering</span>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.flame} size={10} color={gold} /> carb-loading</span>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.trophy} size={10} color={gold} /> race day</span>
           {showActual && (
@@ -5719,7 +5818,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                 );
               }
               return (
-                <div onClick={onClick} title={`${planned.after ? `Brick: right after ${shortSessionLabel(planned.after)} · ` : ""}${planned.startTime ? `${fmtStartTime(planned.startTime)} · ` : ""}${planned.activityType} · ${ZONES[planned.zone - 1].label.split(" · ")[1]} · ${planned.durationMin}min${planned.notes ? ` · ${planned.notes}` : ""}${day.taper ? " · tapered" : ""}${isGroup ? " · matched to multiple activities" : ""} — click to edit`}
+                <div onClick={onClick} title={`${planned.after ? `Brick: right after ${shortSessionLabel(planned.after)} · ` : ""}${planned.startTime ? `${fmtStartTime(planned.startTime)} · ` : ""}${planned.activityType} · ${ZONES[planned.zone - 1].label.split(" · ")[1]} · ${planned.durationMin}min${planned.notes ? ` · ${planned.notes}` : ""}${isGroup ? " · matched to multiple activities" : ""} — click to edit`}
                   style={{
                     cursor: "pointer",
                     background: ACTIVITY_COLORS[planned.activityType] || dim,
@@ -5732,7 +5831,6 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                     display: "flex",
                     alignItems: "center",
                     gap: 3,
-                    opacity: day.taper ? 0.65 : 1,
                     overflow: "hidden",
                   }}>
                   <span className="cal-chip-text">{planned.after && <span className="cal-chip-time">↳ </span>}{planned.startTime && <span className="cal-chip-time">{planned.startTime} </span>}{planned.activityType} Z{planned.zone} · {planned.durationMin}m</span>
@@ -5829,7 +5927,6 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                   {isWeekView
                     ? <>{day.date.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })}{isToday && <span style={{ fontSize: 10.5, color: cyan, marginLeft: 4 }}>today</span>}</>
                     : isFirstOfMonth ? day.date.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : day.date.getDate()}
-                  {day.taper && <span title={`Tapering for ${day.taper.race.notes || day.taper.race.activityType} in ${day.taper.daysToRace}d — ~${Math.round(day.taper.volumeFactor * 100)}% volume`}><Icon path={ICONS.gauge} size={9} color={lavender} /></span>}
                   {day.carbLoad && <span title={`Carb-loading ahead of ${day.carbLoad.race.notes || day.carbLoad.race.activityType} in ${day.carbLoad.daysToRace}d`}><Icon path={ICONS.flame} size={9} color={gold} /></span>}
                   <span style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4 }}>
                     {showActual && (day.pairs.length > 0 || day.dayActuals.length > 0) && (
@@ -5859,7 +5956,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                 )}
                 <div className="cal-chips" style={{ display: "flex", flexDirection: "column", gap: isWeekView ? 4 : 3, maxWidth: isWeekView ? 640 : undefined }}>
                 {isWeekView && day.pairs.length === 0 && day.extras.length === 0 && (
-                  <div style={{ fontSize: 11.5, color: dim }}>{day.taper ? "Rest · tapering" : "Rest day"}</div>
+                  <div style={{ fontSize: 11.5, color: dim }}>Rest day</div>
                 )}
                 {showActual ? (
                   <>
@@ -6088,7 +6185,7 @@ function ScheduleEntryList({ entries, empty, onEdit, onDelete, allEntries = null
               {s.followsId && <>right after {(() => { const p = s.kind !== "race" && entries.concat(allEntries || []).find((x) => sessionLinkId(x) === s.followsId); return p ? shortSessionLabel(p) : "a session no longer scheduled"; })()} · </>}
               {!s.followsId && s.startTime && <>{fmtStartTime(s.startTime)} · </>}
               {s.kind === "race"
-                ? <>{s.raceDate} · {s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper"} · {raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load"}</>
+                ? <>{s.raceDate} · {raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load"}</>
                 : s.kind === "single"
                 ? <>{s.date}{s.notes ? ` · ${s.notes}` : ""}</>
                 : <>{s.daysOfWeek.map((n) => WEEKDAY_LABELS[n]).join(", ")} · from {s.startDate}{s.endDate ? ` to ${s.endDate}` : " (ongoing)"}{s.notes ? ` · ${s.notes}` : ""}{s.skipDates && s.skipDates.length ? ` · ${s.skipDates.length} day${s.skipDates.length === 1 ? "" : "s"} skipped` : ""}</>}
@@ -6187,6 +6284,378 @@ function WeekStartToggle({ weekStart, setProfile }) {
   );
 }
 
+const defaultSportScale = () => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"]));
+const defaultSportProgress = () => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, ""]));
+// Typed per-sport % map -> numbers ({ Run: 110, ... }); blank/invalid -> fallback.
+function parseSportPct(map, fallback) {
+  return Object.fromEntries(ACTIVITY_TYPES.map((t) => {
+    const v = parseFloat(map[t]);
+    return [t, isNaN(v) ? fallback : v];
+  }));
+}
+// Per-sport scale % inputs (applied on top of an overall scale), each with
+// the selection's hours for that sport → after. Given setProgress, each sport
+// also gets a +% per repeat (Copy forward), blank = the overall one.
+function SportScaleFields({ scale, setScale, progress = null, setProgress = null, overallProgress = "0", progressWord = "repeat",
+  srcBySport, afterBySport, lastBySport = null, reps = 1, lastLabel = null, onReset }) {
+  const inp = { padding: "6px 8px", fontSize: 13 };
+  return (
+    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12, paddingLeft: 22 }}>
+      {ACTIVITY_TYPES.map((t) => (
+        <div key={t} style={{ opacity: srcBySport[t] > 0 ? 1 : 0.5 }}>
+          <span className="fieldlabel" style={{ display: "flex", alignItems: "center", gap: 5 }}>
+            <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" }} />{t}
+          </span>
+          <div style={{ display: "flex", gap: 4 }}>
+            <input className="inp" type="number" min="0" step="5" value={scale[t]} aria-label={`${t} scale %`} title="Scale %"
+              onChange={(e) => { const v = e.target.value; setScale((m) => ({ ...m, [t]: v })); }} style={{ ...inp, width: 70 }} />
+            {setProgress && (
+              <input className="inp" type="number" step="1" value={progress[t]} aria-label={`${t} +% per ${progressWord}`}
+                title={`+% per ${progressWord} (blank = overall, ${overallProgress || 0}%)`} placeholder={`+${overallProgress || 0}`}
+                onChange={(e) => { const v = e.target.value; setProgress((m) => ({ ...m, [t]: v })); }} style={{ ...inp, width: 62 }} />
+            )}
+          </div>
+          <div style={{ fontSize: 9.5, color: dim, marginTop: 2 }}>{setProgress ? `scale % · +%/${progressWord}` : "scale %"}</div>
+          <div style={{ fontSize: 10.5, color: dim, fontFamily: mono, marginTop: 2 }}>
+            {srcBySport[t] > 0
+              ? <>{fmtHours(srcBySport[t])} → {fmtHours(afterBySport[t])}{lastBySport && (lastLabel || reps > 1) ? <> … {lastLabel || `#${reps}`} {fmtHours(lastBySport[t])}</> : null}</>
+              : "none selected"}
+          </div>
+        </div>
+      ))}
+      <button type="button" className="btn-ghost" onClick={onReset} style={{ alignSelf: "center", padding: "6px 10px", fontSize: 12 }}>Reset</button>
+    </div>
+  );
+}
+
+// ---------- designer templates (UI) ----------
+// Each template takes the designer selection as its base week and builds a
+// dated plan that finishPlan + designerCopy paste. Add more templates to
+// DESIGNER_TEMPLATES; each gets the same props (see TemplatesPanel).
+const PHASE_TICK = { lead: "L", build: "B", recovery: "R", peak: "P", taper: "T" };
+function PlanPreviewTooltip({ active, payload }) {
+  if (!active || !payload || !payload.length) return null;
+  const row = payload[0].payload;
+  return (
+    <div style={{ background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper }}>
+      <div style={{ color: dim, marginBottom: 6 }}>{row.label} · week of {fmtWeekKey(row.wk, true)}</div>
+      {ACTIVITY_TYPES.filter((t) => row[t] > 0).map((t) => (
+        <div key={t} style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
+          <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" }} />{t}
+          </span>
+          <span>{fmtHours(row[t] * 60)}</span>
+        </div>
+      ))}
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 16, marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}` }}>
+        <span>Total</span><span>{fmtHours(row.total * 60)}</span>
+      </div>
+    </div>
+  );
+}
+function PlanPreviewTick({ x, y, payload, rows }) {
+  const row = rows.find((r) => r.wk === payload.value);
+  if (!row) return null;
+  const race = row.phase === "taper" && row.last;
+  return (
+    <g transform={`translate(${x},${y})`}>
+      <text dy={12} textAnchor="middle" fill={row.phase === "peak" ? paper : dim} fontSize={10.5} fontFamily={mono} fontWeight={row.phase === "peak" ? 700 : 400}>
+        {race ? "🏆" : (row.tick || PHASE_TICK[row.phase])}
+      </text>
+    </g>
+  );
+}
+// Week-by-week hours of a generated plan, stacked by sport.
+function PlanPreviewChart({ rows }) {
+  return (
+    <div style={{ width: "100%", height: 170 }}>
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={rows} margin={{ top: 6, right: 4, left: -22, bottom: 0 }} barCategoryGap="14%">
+          <CartesianGrid stroke={line} vertical={false} />
+          <XAxis dataKey="wk" interval={0} axisLine={{ stroke: line }} tickLine={false} tick={<PlanPreviewTick rows={rows} />} />
+          <YAxis tick={{ fill: dim, fontSize: 10.5, fontFamily: mono }} axisLine={false} tickLine={false} unit="h" allowDecimals={false} />
+          <Tooltip content={floatingTooltip(<PlanPreviewTooltip />)} cursor={{ fill: "rgba(127,127,127,0.12)" }} />
+          {ACTIVITY_TYPES.map((t) => (
+            <Bar key={t} dataKey={t} stackId="vol" fill={ACTIVITY_COLORS[t]} stroke={panel} strokeWidth={1} isAnimationActive={false} />
+          ))}
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+// Quantize / rounding / day-limit / replace options every template shares.
+function PlanFinishFields({ quant, setQuant, quantMode, setQuantMode, cap, setCap, dayLimits, replace, setReplace, replaceNote, smallInp }) {
+  return (
+    <>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 10 }}>
+        <Field label="Quantize">
+          <select className="inp" value={quant} onChange={(e) => setQuant(parseInt(e.target.value))} style={{ ...smallInp, width: 95 }}>
+            {DESIGNER_QUANT_STEPS.map((q) => <option key={q} value={q}>{q ? `${q} min` : "off"}</option>)}
+          </select>
+        </Field>
+        {quant > 0 && (
+          <Field label="Rounding">
+            <select className="inp" value={quantMode} onChange={(e) => setQuantMode(e.target.value)} style={{ ...smallInp, width: 100 }}>
+              <option value="nearest">nearest</option><option value="up">up</option><option value="down">down</option>
+            </select>
+          </Field>
+        )}
+      </div>
+      <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 8, opacity: dayLimits ? 1 : 0.55 }}>
+        <input type="checkbox" checked={cap && !!dayLimits} disabled={!dayLimits} onChange={(e) => setCap(e.target.checked)} />
+        Cap each day at its day limit{!dayLimits ? " (none set — see Day limits)" : ""}
+      </label>
+      <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
+        <input type="checkbox" checked={replace} onChange={(e) => setReplace(e.target.checked)} />
+        {replaceNote}
+      </label>
+    </>
+  );
+}
+
+// The longest Run, Ride and Swim of the base week: the sessions a build
+// cycle grows by default (long run, long ride, long swim).
+function defaultProgressKeys(occs) {
+  const best = {};
+  for (const o of occs) {
+    const t = normalizeActivityType(o.activityType);
+    if (!["Run", "Ride", "Swim"].includes(t)) continue;
+    if (!best[t] || o.durationMin > best[t].durationMin) best[t] = o;
+  }
+  return new Set(Object.values(best).map((o) => o.key));
+}
+
+// A build to a race, from the selection. mode "week": one base week, built
+// into X:Y cycles here (periodizedWeeks). mode "cycle": the selected weeks
+// are a whole base cycle, repeated as is and grown each time
+// (baseCycleWeeks). Both end with a peak week and an N-week taper.
+function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWeek, dayLimits, commit, onShowRange, isActual, smallInp }) {
+  const isCycle = mode === "cycle";
+  const [start, setStart] = useState("");
+  const [raceId, setRaceId] = useState("");
+  const [up, setUp] = useState("3");
+  const [down, setDown] = useState("1");
+  const [peakSrcSel, setPeakSrcSel] = useState(""); // "" = the biggest base week
+  const [taperN, setTaperN] = useState("3");
+  const [buildPct, setBuildPct] = useState("10");
+  const [growthPct, setGrowthPct] = useState("5");
+  const [downPct, setDownPct] = useState("65");
+  const [peakPct, setPeakPct] = useState("100");
+  const [raceWeekPct, setRaceWeekPct] = useState("50");
+  const [perSport, setPerSport] = useState(false);
+  const [sportScale, setSportScale] = useState(defaultSportScale);
+  const [sportGrowth, setSportGrowth] = useState(defaultSportProgress);
+  const [progressSel, setProgressSel] = useState(null); // null = defaultProgressKeys
+  const [quant, setQuant] = useState(5);
+  const [quantMode, setQuantMode] = useState("nearest");
+  const [cap, setCap] = useState(true);
+  const [replace, setReplace] = useState(true);
+  const baseSig = base.map((o) => o.key).join("|");
+  useEffect(() => { setProgressSel(null); setPeakSrcSel(""); }, [baseSig]);
+  const progressKeys = isCycle ? new Set() : (progressSel || defaultProgressKeys(base));
+  const toggleProgress = (key) => setProgressSel(() => { const n = new Set(progressKeys); if (n.has(key)) n.delete(key); else n.add(key); return n; });
+
+  // Base sessions by base week (the selected weeks, back to back).
+  const baseIndex = new Map(baseWeeks.map((wk, i) => [wk, i]));
+  const weekOf = (o) => baseIndex.get(weekStartKey(o.date, ws));
+  const dayOf = (o) => daysBetweenKeys(weekStartKey(o.date, ws), o.date);
+  const baseWeekMin = baseWeeks.map((_, i) => sumMinutes(base.filter((o) => weekOf(o) === i)));
+  const biggest = baseWeekMin.indexOf(Math.max(...baseWeekMin));
+  const peakSrc = peakSrcSel !== "" && parseInt(peakSrcSel) < baseWeeks.length ? parseInt(peakSrcSel) : Math.max(0, biggest);
+
+  const num = (v, d, min = -Infinity, max = Infinity) => { const n = parseFloat(v); return isNaN(n) ? d : Math.min(max, Math.max(min, n)); };
+  const X = Math.round(num(up, 3, 1, 12)), Y = Math.round(num(down, 1, 0, 4)), N = Math.round(num(taperN, 3, 1, 8));
+  const cycleLen = isCycle ? baseWeeks.length : X + Y;
+  const nextWeek = shiftDateKey(thisWeek, 7);
+  const lastBase = baseWeeks[baseWeeks.length - 1];
+  const afterBase = lastBase ? shiftDateKey(lastBase, 7) : nextWeek;
+  const startWeek = start ? weekStartKey(start, ws) : (afterBase > nextWeek ? afterBase : nextWeek);
+  const layoutFor = (raceDate) => (isCycle
+    ? baseCycleWeeks({ startWeek, raceDate, weekStart: ws, cycleLen, peakSrc, taperWeeks: N })
+    : periodizedWeeks({ startWeek, raceDate, weekStart: ws, up: X, down: Y, taperWeeks: N }));
+  const upcoming = races.filter((r) => r.raceDate > startWeek).sort((a, b) => (a.raceDate < b.raceDate ? -1 : 1));
+  const race = upcoming.find((r) => r.id === raceId) || upcoming.find((r) => !!layoutFor(r.raceDate)) || upcoming[0] || null;
+  const layout = race ? layoutFor(race.raceDate) : null;
+  const dayBeforeRace = race ? shiftDateKey(race.raceDate, -1) : null;
+  const overlaps = !!(race && baseWeeks.some((wk) => wk >= startWeek && wk <= race.raceDate));
+  const raw = layout && baseWeeks.length ? raceBuildPlan(base, {
+    weeks: layout.weeks, weekOf, dayOf, raceDate: race.raceDate, progressKeys,
+    buildPct: num(buildPct, 10), growthPct: num(growthPct, 0), downPct: num(downPct, 65, 0), peakPct: num(peakPct, 100, 0),
+    raceWeekPct: num(raceWeekPct, 50, 0),
+    typeScalePct: perSport ? parseSportPct(sportScale, 100) : null,
+    typeGrowthPct: perSport ? parseSportPct(sportGrowth, null) : null,
+  }) : [];
+  const plan = finishPlan(raw, { quantStep: quant, quantMode, dayLimits: cap ? dayLimits : null });
+  const cappedCount = plan.filter((p) => p.capped).length;
+  const rows = layout ? layout.weeks.map((w, i) => {
+    const row = { wk: w.wk, label: w.label, phase: w.phase, tick: w.tick, last: i === layout.weeks.length - 1, total: 0 };
+    for (const t of ACTIVITY_TYPES) row[t] = 0;
+    for (const p of plan) {
+      if (p.rep !== i) continue;
+      const t = normalizeActivityType(p.occ.activityType);
+      row[t] += p.durationMin / 60; row.total += p.durationMin / 60;
+    }
+    for (const t of ACTIVITY_TYPES) row[t] = Math.round(row[t] * 100) / 100;
+    return row;
+  }) : [];
+  const existing = race ? expandPlannedOccurrences(schedule, startWeek, dayBeforeRace) : [];
+  const baseMin = sumMinutes(base);
+  const peakRow = rows.find((r) => r.phase === "peak");
+  const srcBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, sumMinutes(base.filter((o) => normalizeActivityType(o.activityType) === t))]));
+  // Per-sport "after": the first full cycle (or week), then the peak.
+  const firstCycle = rows.filter((r) => r.phase !== "lead").slice(0, isCycle ? cycleLen : 1);
+  const afterBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, firstCycle.reduce((s, r) => s + r[t], 0) * 60]));
+  const peakBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, (peakRow ? peakRow[t] : 0) * 60]));
+  const raceName = race ? (race.notes || `${race.activityType} race`) : "";
+  const cycleDesc = isCycle ? `${cycleLen}-week` : `${X}:${Y}`;
+
+  function apply() {
+    if (!plan.length || overlaps) return;
+    const next = designerCopy(schedule, plan, startWeek, dayBeforeRace, replace);
+    commit(next, `${isCycle ? "Base-cycle" : "Periodized"} build → ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}× ${cycleDesc}${isCycle ? " cycle" : ""}, peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
+    onShowRange(startWeek, layout.raceWeek);
+  }
+
+  if (!races.length) return <Banner kind="info">Add a race first (Schedule → + on the race day): this template builds toward it.</Banner>;
+  return (
+    <>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 12 }}>
+        <div style={{ flex: "1 1 150px" }}>
+          <Field label="Start week of"><input className="inp" type="date" value={startWeek} onChange={(e) => setStart(e.target.value)} /></Field>
+        </div>
+        <div style={{ flex: "2 1 200px" }}>
+          <Field label="Build toward">
+            <select className="inp" value={race ? race.id : ""} onChange={(e) => setRaceId(e.target.value)}>
+              {!upcoming.length && <option value="">No race after the start week</option>}
+              {upcoming.map((r) => <option key={r.id} value={r.id}>🏆 {r.notes || `${r.activityType} race`} · {r.raceDate}</option>)}
+            </select>
+          </Field>
+        </div>
+      </div>
+      {isCycle && (
+        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10, alignItems: "center" }}>
+          <span style={{ fontSize: 11, color: dim, marginRight: 4 }}>Base cycle:</span>
+          {baseWeeks.map((wk, i) => (
+            <span key={wk} title={`Week of ${fmtWeekKey(wk, true)}`}
+              style={{ fontSize: 11.5, fontFamily: mono, padding: "3px 7px", border: `1px solid ${i === peakSrc ? cyan : line}`, borderRadius: 4 }}>
+              {i + 1} · {fmtWeekKey(wk)} · {fmtHours(baseWeekMin[i])}
+            </span>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end", marginBottom: 12 }}>
+        {!isCycle && <>
+          <Field label="Build wks"><input className="inp" type="number" min="1" max="12" value={up} onChange={(e) => setUp(e.target.value)} style={{ ...smallInp, width: 62 }} /></Field>
+          <Field label="Recovery wks"><input className="inp" type="number" min="0" max="4" value={down} onChange={(e) => setDown(e.target.value)} style={{ ...smallInp, width: 62 }} /></Field>
+          <Field label="+% / build wk"><input className="inp" type="number" step="1" value={buildPct} onChange={(e) => setBuildPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
+        </>}
+        <Field label="+% / cycle"><input className="inp" type="number" step="1" value={growthPct} onChange={(e) => setGrowthPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
+        {!isCycle && <Field label="Recovery %"><input className="inp" type="number" min="0" step="5" value={downPct} onChange={(e) => setDownPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>}
+        {isCycle && (
+          <Field label="Peak from">
+            <select className="inp" value={peakSrc} onChange={(e) => setPeakSrcSel(e.target.value)} style={{ ...smallInp, width: 150 }}>
+              {baseWeeks.map((wk, i) => <option key={wk} value={i}>week {i + 1}{i === biggest ? " (biggest)" : ""}</option>)}
+            </select>
+          </Field>
+        )}
+        <Field label="Peak %"><input className="inp" type="number" min="0" step="5" value={peakPct} onChange={(e) => setPeakPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
+        <Field label="Taper wks"><input className="inp" type="number" min="1" max="8" value={taperN} onChange={(e) => setTaperN(e.target.value)} style={{ ...smallInp, width: 62 }} /></Field>
+        <Field label="Race wk %"><input className="inp" type="number" min="0" step="5" value={raceWeekPct} onChange={(e) => setRaceWeekPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
+      </div>
+      <div style={{ fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 }}>
+        {isCycle ? <>
+          The selected weeks are repeated as one cycle, in order, with every session growing <b>+% / cycle</b> each time round.
+          The peak week is base week <b>Peak from</b> at <b>Peak %</b> of the next cycle's level; the taper steps down from the peak to <b>Race wk %</b> in race week
+          (nothing is placed on or after race day). Weeks left over that don't make a whole cycle come first: the base cycle's last weeks, unscaled.
+        </> : <>
+          Every session grows <b>+% / cycle</b>; the ticked sessions below also grow <b>+% / build wk</b> within each cycle's build weeks.
+          Recovery weeks run at <b>Recovery %</b> of their cycle's base; the peak week is <b>Peak %</b> of what the next build would be;
+          the taper steps down from the peak to <b>Race wk %</b> in race week (nothing is placed on or after race day).
+          Weeks left over that don't make a whole cycle come first, at the base week's level.
+        </>}
+      </div>
+      {!isCycle && <>
+        <span className="fieldlabel">Sessions that build within a cycle</span>
+        <div style={{ border: `1px solid ${line}`, borderRadius: 5, marginBottom: 10 }}>
+          {base.map((o) => (
+            <label key={o.key} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 10px", fontSize: 12, borderBottom: `1px solid ${line}`, cursor: "pointer" }}>
+              <input type="checkbox" checked={progressKeys.has(o.key)} onChange={() => toggleProgress(o.key)} />
+              <span style={{ fontFamily: mono, color: dim, minWidth: 34 }}>{WEEKDAY_LABELS[weekdayOfKey(o.date)]}</span>
+              <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[o.activityType] || dim, display: "inline-block", flexShrink: 0 }} />
+              <span style={{ fontWeight: 600 }}>{o.activityType} Z{o.zone} · {o.durationMin}m</span>
+              <span style={{ color: dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>{o.notes}</span>
+            </label>
+          ))}
+        </div>
+      </>}
+      <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
+        <input type="checkbox" checked={perSport} onChange={(e) => setPerSport(e.target.checked)} />
+        Per sport (scale the base {isCycle ? "cycle" : "week"}; +% / cycle replaces the overall one when filled in)
+      </label>
+      {perSport && (
+        <SportScaleFields scale={sportScale} setScale={setSportScale} progress={sportGrowth} setProgress={setSportGrowth}
+          overallProgress={growthPct} progressWord="cycle" srcBySport={srcBySport} afterBySport={afterBySport} lastBySport={peakBySport}
+          lastLabel={isCycle ? "peak wk" : "peak"}
+          onReset={() => { setSportScale(defaultSportScale()); setSportGrowth(defaultSportProgress()); }} />
+      )}
+      <PlanFinishFields quant={quant} setQuant={setQuant} quantMode={quantMode} setQuantMode={setQuantMode} cap={cap} setCap={setCap}
+        dayLimits={dayLimits} replace={replace} setReplace={setReplace} smallInp={smallInp}
+        replaceNote={`Replace planned sessions from the start week to the day before the race (${existing.length} there now; races are kept)`} />
+      {!race ? <div style={{ fontSize: 12.5, color: dim }}>No race after {fmtWeekKey(startWeek, true)} — pick an earlier start week.</div>
+        : !layout ? <Banner kind="warning">{raceName} is too close: the peak week and a {N}-week taper need the start to be on or before {fmtWeekKey(shiftDateKey(weekStartKey(race.raceDate, ws), -7 * N), true)}.</Banner>
+        : (
+          <>
+            <div style={{ fontSize: 12, color: dim, marginBottom: 6, lineHeight: 1.6 }}>
+              {fmtWeekKey(startWeek, true)} → 🏆 {raceName} ({race.raceDate}): {layout.weeks.length} weeks ·{" "}
+              {layout.lead ? `${layout.lead} lead-in · ` : ""}{layout.cycles} × {cycleDesc} cycle{layout.cycles === 1 ? "" : "s"} · peak · {N}-week taper.
+              {layout.cycles === 0 && <div style={{ color: amber }}>Not enough weeks for a whole cycle before the peak — start earlier{isCycle ? " or use a shorter base cycle" : ""}.</div>}
+              <div style={{ fontFamily: mono, color: paper }}>base {fmtHours(isCycle ? baseMin / cycleLen : baseMin)}{isCycle ? "/wk" : ""} · peak {peakRow ? fmtHours(peakRow.total * 60) : "—"} · race week {fmtHours(rows[rows.length - 1].total * 60)}</div>
+              {cappedCount > 0 && <div>{cappedCount} session{cappedCount === 1 ? "" : "s"} capped at day limits.</div>}
+              <div style={{ fontSize: 10.5 }}>{isCycle ? "1–" + cycleLen + " base-cycle week" : "L lead-in · B build · R recovery"} · P peak · T taper</div>
+            </div>
+            <PlanPreviewChart rows={rows} />
+            {overlaps && <Banner kind="warning">The base {isCycle ? "cycle is" : "week is"} inside the block being built — pick a start week after {fmtWeekKey(lastBase, true)}.</Banner>}
+            <button className="btn-primary" disabled={overlaps || !plan.length} onClick={apply} style={{ marginTop: 10 }}>
+              <Icon path={ICONS.copy} size={13} color={ink} /> Build {plan.length} session{plan.length === 1 ? "" : "s"}
+            </button>
+          </>
+        )}
+    </>
+  );
+}
+
+// weeks: "one" = the selection must be a single week; "many" = any number
+// of weeks (taken in order, back to back).
+const DESIGNER_TEMPLATES = [
+  { id: "periodized", label: "Base week → build cycles → peak → taper", weeks: "one", Component: RaceBuildTemplate, props: { mode: "week" },
+    blurb: "Repeating build/recovery cycles made from one base week (the selected week), growing over time, then a peak week and a taper into a race." },
+  { id: "base-cycle", label: "Base cycle → repeat & grow → peak → taper", weeks: "many", Component: RaceBuildTemplate, props: { mode: "cycle" },
+    blurb: "Select a whole cycle you've already designed (e.g. 3 build weeks + 1 recovery week). It's repeated up to a race, growing each time round, then a peak week and a taper." },
+];
+// The Templates tab: pick a template, which then works off the selection.
+function TemplatesPanel({ selected, selWeeks, needSel, ...rest }) {
+  const [tplId, setTplId] = useState(DESIGNER_TEMPLATES[0].id);
+  const tpl = DESIGNER_TEMPLATES.find((t) => t.id === tplId) || DESIGNER_TEMPLATES[0];
+  const Tpl = tpl.Component;
+  return (
+    <>
+      <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginBottom: 8 }}>
+        <div style={{ flex: "1 1 220px" }}>
+          <Field label="Template">
+            <select className="inp" value={tpl.id} onChange={(e) => setTplId(e.target.value)}>
+              {DESIGNER_TEMPLATES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+            </select>
+          </Field>
+        </div>
+      </div>
+      <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>{tpl.blurb}</div>
+      {needSel ? <div style={{ fontSize: 12.5, color: dim }}>{needSel}</div>
+        : tpl.weeks === "one" && selWeeks.length !== 1 ? <div style={{ fontSize: 12.5, color: dim }}>Select a single week as the base week (it's {selWeeks.length} weeks now).</div>
+        : <Tpl key={tpl.id} {...tpl.props} base={selected} baseWeeks={selWeeks} {...rest} />}
+    </>
+  );
+}
+
 function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onDelete, stravaData, intervalsData,
   matchOverrides, onSetMatchOverride, profile, setProfile, weightLog, matchedKcalRates, rtCal = null }) {
   const todayKey = toLocalISODate(new Date());
@@ -6212,13 +6681,17 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   const [scalePct, setScalePct] = useState("100");
   const [quantStep, setQuantStep] = useState(0);
   const [quantMode, setQuantMode] = useState("nearest");
+  const [adjPerSport, setAdjPerSport] = useState(false);
+  const [adjSportScale, setAdjSportScale] = useState(defaultSportScale);
+  const [adjustCap, setAdjustCap] = useState(true);
   const [copyTarget, setCopyTarget] = useState(""); // "" = the week right after the block
   const [copyReps, setCopyReps] = useState("1");
   const [copyScale, setCopyScale] = useState("100");
   const [copyPerSport, setCopyPerSport] = useState(false);
-  const [copySportScale, setCopySportScale] = useState(() => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])));
+  const [copySportScale, setCopySportScale] = useState(defaultSportScale);
   // "" = use the overall +% per repeat for that sport.
-  const [copySportProgress, setCopySportProgress] = useState(() => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, ""])));
+  const [copySportProgress, setCopySportProgress] = useState(defaultSportProgress);
+  const [copyCap, setCopyCap] = useState(true);
   const [copyProgress, setCopyProgress] = useState("0");
   const [copyQuant, setCopyQuant] = useState(0);
   const [copyQuantMode, setCopyQuantMode] = useState("nearest");
@@ -6339,18 +6812,59 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
     setUndo(null);
   }
 
-  // ----- adjust (scale + quantize) -----
+  // Per-sport hours of a list (selection, a copy, an adjusted selection).
+  const sportMinutes = (list, typeOf, minOf) => {
+    const out = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, 0]));
+    for (const x of list) out[normalizeActivityType(typeOf(x))] += minOf(x);
+    return out;
+  };
+  const srcBySport = sportMinutes(selected, (o) => o.activityType, (o) => o.durationMin);
+
+  // ----- day limits (max hours per weekday, on the profile) -----
+  const dayLimitsRaw = (profile && profile.designerDayLimits) || {};
+  const dayLimits = getDayLimitsMin(profile);
+  const setDayLimit = (d, v) => setProfile((p) => ({ ...p, designerDayLimits: { ...((p && p.designerDayLimits) || {}), [d]: v } }));
+  // Selected durations capped at the day limits, by occurrence key.
+  const capByKey = (list, durOf, step) => {
+    const capped = capDayDurations(list.map((o) => ({ date: o.date, durationMin: durOf(o) })), dayLimits, step);
+    return new Map(list.map((o, i) => [o.key, capped[i]]));
+  };
+
+  // ----- adjust (scale + quantize, then optionally cap at the day limits) -----
   const scaleNum = parseFloat(scalePct);
-  const adjustFn = (d) => quantizeMinutes(Math.round(d * ((isNaN(scaleNum) ? 100 : scaleNum) / 100)), quantStep, quantMode);
-  const adjustAfterMin = sumMinutes(selected, (o) => adjustFn(o.durationMin));
-  const adjustChanged = selected.filter((o) => adjustFn(o.durationMin) !== o.durationMin).length;
+  const adjTypePct = adjPerSport ? parseSportPct(adjSportScale, 100) : null;
+  const adjustBaseFn = (d, o) => quantizeMinutes(Math.round(d * ((isNaN(scaleNum) ? 100 : scaleNum) / 100)
+    * (adjTypePct ? adjTypePct[normalizeActivityType(o.activityType)] / 100 : 1)), quantStep, quantMode);
+  const adjustCapping = adjustCap && !!dayLimits;
+  const adjustByKey = adjustCapping ? capByKey(selected, (o) => adjustBaseFn(o.durationMin, o), quantStep) : null;
+  const adjustFn = (d, o) => (adjustByKey && adjustByKey.has(o.key) ? adjustByKey.get(o.key) : adjustBaseFn(d, o));
+  const adjustAfterMin = sumMinutes(selected, (o) => adjustFn(o.durationMin, o));
+  const adjustChanged = selected.filter((o) => adjustFn(o.durationMin, o) !== o.durationMin).length;
+  const adjustBySport = sportMinutes(selected, (o) => o.activityType, (o) => adjustFn(o.durationMin, o));
+  const adjustCappedCount = adjustByKey ? selected.filter((o) => adjustByKey.get(o.key) !== adjustBaseFn(o.durationMin, o)).length : 0;
   function applyAdjust() {
     const { schedule: next, changed } = designerAdjust(schedule, selected, adjustFn);
     if (!changed) return;
     const parts = [];
     if (!isNaN(scaleNum) && scaleNum !== 100) parts.push(`scaled to ${scaleNum}%`);
+    if (adjTypePct) {
+      const per = ACTIVITY_TYPES.filter((t) => srcBySport[t] > 0 && adjTypePct[t] !== 100).map((t) => `${t} ${adjTypePct[t]}%`);
+      if (per.length) parts.push(`per sport ${per.join(", ")}`);
+    }
     if (quantStep) parts.push(`quantized to ${quantStep} min (${quantMode})`);
+    if (adjustCappedCount) parts.push(`${adjustCappedCount} capped at day limits`);
     commit(next, `${changed} session${changed === 1 ? "" : "s"} ${parts.join(", ")}`);
+  }
+
+  // ----- cap only (the Day limits tab) -----
+  const capOnlyByKey = dayLimits ? capByKey(selected, (o) => o.durationMin, 0) : null;
+  const capOnlyChanged = capOnlyByKey ? selected.filter((o) => capOnlyByKey.get(o.key) !== o.durationMin) : [];
+  const capOnlyAfterMin = capOnlyByKey ? sumMinutes(selected, (o) => capOnlyByKey.get(o.key)) : selectedMin;
+  const capOnlyDays = new Set(capOnlyChanged.map((o) => o.date)).size;
+  function applyCapOnly() {
+    if (!capOnlyChanged.length) return;
+    const { schedule: next, changed } = designerAdjust(schedule, capOnlyChanged, (d, o) => capOnlyByKey.get(o.key));
+    if (changed) commit(next, `${changed} session${changed === 1 ? "" : "s"} on ${capOnlyDays} day${capOnlyDays === 1 ? "" : "s"} capped at the day limits`);
   }
 
   // ----- copy -----
@@ -6371,27 +6885,17 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
     const wk = weekStartKey(o.date, ws);
     return weekIndex.get(wk) * 7 + daysBetweenKeys(wk, o.date);
   };
-  const copyPlan = sel ? designerCopyPlan(selected, {
+  const copyPlanRaw = sel ? designerCopyPlan(selected, {
     targetStart: effTarget, placeOf, blockDays, reps,
     scalePct: isNaN(parseFloat(copyScale)) ? 100 : parseFloat(copyScale),
     progressPct: isNaN(parseFloat(copyProgress)) ? 0 : parseFloat(copyProgress),
-    quantStep: copyQuant, quantMode: copyQuantMode,
-    typeScalePct: copyPerSport ? Object.fromEntries(ACTIVITY_TYPES.map((t) => {
-      const v = parseFloat(copySportScale[t]);
-      return [t, isNaN(v) ? 100 : v];
-    })) : null,
-    typeProgressPct: copyPerSport ? Object.fromEntries(ACTIVITY_TYPES.map((t) => {
-      const v = parseFloat(copySportProgress[t]);
-      return [t, isNaN(v) ? null : v];
-    })) : null,
+    typeScalePct: copyPerSport ? parseSportPct(copySportScale, 100) : null,
+    typeProgressPct: copyPerSport ? parseSportPct(copySportProgress, null) : null,
   }) : [];
+  // Quantized, then each pasted day capped at its day limit (counting only what's pasted).
+  const copyPlan = finishPlan(copyPlanRaw, { quantStep: copyQuant, quantMode: copyQuantMode, dayLimits: copyCap ? dayLimits : null });
+  const copyCappedCount = copyPlan.filter((p) => p.capped).length;
   // Per-sport hours: selection vs the first pasted copy (shown by each input).
-  const sportMinutes = (list, typeOf, minOf) => {
-    const out = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, 0]));
-    for (const x of list) out[normalizeActivityType(typeOf(x))] += minOf(x);
-    return out;
-  };
-  const srcBySport = sportMinutes(selected, (o) => o.activityType, (o) => o.durationMin);
   const copyBySport = sportMinutes(copyPlan.filter((p) => p.rep === 0), (p) => p.occ.activityType, (p) => p.durationMin);
   const lastCopyBySport = sportMinutes(copyPlan.filter((p) => p.rep === reps - 1), (p) => p.occ.activityType, (p) => p.durationMin);
   const copyPerRep = Array.from({ length: reps }, (_, r) => sumMinutes(copyPlan.filter((p) => p.rep === r)));
@@ -6400,7 +6904,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   function applyCopy() {
     if (!copyPlan.length || copyOverlaps) return;
     const next = designerCopy(schedule, copyPlan, effTarget, targetTo, copyReplace);
-    commit(next, `Copied ${selected.length} session${selected.length === 1 ? "" : "s"} × ${reps} → ${fmtWeekKey(effTarget, true)}–${fmtWeekKey(targetTo, true)}${copyReplace && targetExisting.length ? ` (replaced ${targetExisting.length})` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
+    commit(next, `Copied ${selected.length} session${selected.length === 1 ? "" : "s"} × ${reps} → ${fmtWeekKey(effTarget, true)}–${fmtWeekKey(targetTo, true)}${copyReplace && targetExisting.length ? ` (replaced ${targetExisting.length})` : ""}${copyCappedCount ? `, ${copyCappedCount} capped at day limits` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
     // Bring the pasted weeks into view.
     if (targetTo > chartTo) setChartFrom(shiftDateKey(targetTo, -(chartWeeks - 1) * 7));
   }
@@ -6427,7 +6931,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   }
 
   const isActual = source === "actual";
-  const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["repeat", "Add repeating"], ["delete", "Delete"]];
+  const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["limits", "Day limits"], ["templates", "Templates"], ["repeat", "Add repeating"], ["delete", "Delete"]];
   const smallInp = { width: 90, padding: "6px 8px", fontSize: 13 };
   const needSel = !sel ? "Select a week on the chart (or set a date range) first." : selected.length === 0 ? "Nothing in the selection — widen the range or relax the filters." : null;
 
@@ -6454,7 +6958,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
         <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
           {isActual
             ? `Hours from synced Strava / intervals.icu activities (last ${ACTIVITY_LIBRARY_DAYS} days of what's been pulled). Read-only — pick one or more weeks and use Copy forward to create (or replace) planned sessions in the future.`
-            : "Hours of planned sessions per week (stored durations, before any race taper). Races are shown with 🏆 and are never changed here."}
+            : "Hours of planned sessions per week (stored durations). Races are shown with 🏆 and are never changed here."}
           {" "}Click a week to select it; shift-click another to select the range between; ctrl/⌘-click to add or drop single weeks.
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
@@ -6608,14 +7112,29 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
                 </select>
               </Field>
             </div>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
+              <input type="checkbox" checked={adjPerSport} onChange={(e) => setAdjPerSport(e.target.checked)} />
+              Scale per sport (on top of the overall scale)
+            </label>
+            {adjPerSport && (
+              <SportScaleFields scale={adjSportScale} setScale={setAdjSportScale} srcBySport={srcBySport} afterBySport={adjustBySport}
+                onReset={() => setAdjSportScale(defaultSportScale())} />
+            )}
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 10, opacity: dayLimits ? 1 : 0.55 }}>
+              <input type="checkbox" checked={adjustCap && !!dayLimits} disabled={!dayLimits} onChange={(e) => setAdjustCap(e.target.checked)} />
+              <span>Then cap each day at its day limit {dayLimits
+                ? <span style={{ color: dim }}>({weekdayOrder(ws).filter((d) => dayLimits[d]).map((d) => `${WEEKDAY_LABELS[d]} ${fmtHours(dayLimits[d])}`).join(" · ")})</span>
+                : <span style={{ color: dim }}>(none set — see <button type="button" className="btn-ghost" onClick={() => setOp("limits")} style={{ padding: "1px 6px", fontSize: 11.5 }}>Day limits</button>)</span>}</span>
+            </label>
             <div style={{ fontSize: 11.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
-              Scaling runs first, then quantizing. A changed day of a recurring series becomes its own single session; the rest of the series is left alone.
+              Scaling runs first, then quantizing, then any day still over its limit is scaled down to fit. A changed day of a recurring series becomes its own single session; the rest of the series is left alone.
               Edited plan-imported sessions stop following their plan file, so a re-import won't undo the edit.
             </div>
             {needSel ? <div style={{ fontSize: 12.5, color: dim }}>{needSel}</div> : (
               <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
                 <button className="btn-primary" disabled={!adjustChanged} onClick={applyAdjust}>Apply to {adjustChanged} session{adjustChanged === 1 ? "" : "s"}</button>
                 <span style={{ fontSize: 12.5, fontFamily: mono }}>{fmtHours(selectedMin)} → <b>{fmtHours(adjustAfterMin)}</b></span>
+                {adjustCappedCount > 0 && <span style={{ fontSize: 12, color: dim }}>{adjustCappedCount} capped at day limits</span>}
               </div>
             )}
           </>
@@ -6650,34 +7169,16 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
               Scale per sport (scale % on top of the overall scale; +% per repeat replaces the overall one when filled in)
             </label>
             {copyPerSport && (
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12, paddingLeft: 22 }}>
-                {ACTIVITY_TYPES.map((t) => (
-                  <div key={t} style={{ opacity: srcBySport[t] > 0 ? 1 : 0.5 }}>
-                    <span className="fieldlabel" style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                      <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" }} />{t}
-                    </span>
-                    <div style={{ display: "flex", gap: 4 }}>
-                      <input className="inp" type="number" min="0" step="5" value={copySportScale[t]} aria-label={`${t} scale %`} title="Scale %"
-                        onChange={(e) => { const v = e.target.value; setCopySportScale((m) => ({ ...m, [t]: v })); }} style={{ ...smallInp, width: 70 }} />
-                      <input className="inp" type="number" step="1" value={copySportProgress[t]} aria-label={`${t} +% per repeat`}
-                        title={`+% per repeat (blank = overall, ${copyProgress || 0}%)`} placeholder={`+${copyProgress || 0}`}
-                        onChange={(e) => { const v = e.target.value; setCopySportProgress((m) => ({ ...m, [t]: v })); }} style={{ ...smallInp, width: 62 }} />
-                    </div>
-                    <div style={{ fontSize: 9.5, color: dim, marginTop: 2 }}>scale % · +%/repeat</div>
-                    <div style={{ fontSize: 10.5, color: dim, fontFamily: mono, marginTop: 2 }}>
-                      {srcBySport[t] > 0
-                        ? <>{fmtHours(srcBySport[t])} → {fmtHours(copyBySport[t])}{reps > 1 ? <> … #{reps} {fmtHours(lastCopyBySport[t])}</> : null}</>
-                        : "none selected"}
-                    </div>
-                  </div>
-                ))}
-                <button type="button" className="btn-ghost" onClick={() => {
-                  setCopySportScale(Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])));
-                  setCopySportProgress(Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, ""])));
-                }}
-                  style={{ alignSelf: "center", padding: "6px 10px", fontSize: 12 }}>Reset</button>
-              </div>
+              <SportScaleFields scale={copySportScale} setScale={setCopySportScale} progress={copySportProgress} setProgress={setCopySportProgress}
+                overallProgress={copyProgress} srcBySport={srcBySport} afterBySport={copyBySport} lastBySport={lastCopyBySport} reps={reps}
+                onReset={() => { setCopySportScale(defaultSportScale()); setCopySportProgress(defaultSportProgress()); }} />
             )}
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 10, opacity: dayLimits ? 1 : 0.55 }}>
+              <input type="checkbox" checked={copyCap && !!dayLimits} disabled={!dayLimits} onChange={(e) => setCopyCap(e.target.checked)} />
+              <span>Cap each pasted day at its day limit {dayLimits
+                ? <span style={{ color: dim }}>({weekdayOrder(ws).filter((d) => dayLimits[d]).map((d) => `${WEEKDAY_LABELS[d]} ${fmtHours(dayLimits[d])}`).join(" · ")})</span>
+                : <span style={{ color: dim }}>(none set — see <button type="button" className="btn-ghost" onClick={() => setOp("limits")} style={{ padding: "1px 6px", fontSize: 11.5 }}>Day limits</button>)</span>}</span>
+            </label>
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
               <input type="checkbox" checked={copyReplace} onChange={(e) => setCopyReplace(e.target.checked)} />
               Replace planned sessions already in the target weeks ({targetExisting.length} there now; races are kept)
@@ -6690,7 +7191,8 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
                   <div style={{ fontFamily: mono, color: paper }}>
                     {copyPerRep.map((m, r) => `#${r + 1}: ${fmtHours(m)}`).join(" · ")} <span style={{ color: dim }}>(source {fmtHours(selectedMin)})</span>
                   </div>
-                  {targetRaces.length > 0 && <div>🏆 {targetRaces.map((r) => r.notes || r.activityType).join(", ")} falls in the target — it stays put, and its taper still scales the pasted sessions.</div>}
+                  {copyCappedCount > 0 && <div>{copyCappedCount} pasted session{copyCappedCount === 1 ? "" : "s"} capped at day limits{!copyReplace ? " (sessions already in the target weeks aren't counted)" : ""}.</div>}
+                  {targetRaces.length > 0 && <div>🏆 {targetRaces.map((r) => r.notes || r.activityType).join(", ")} falls in the target — it stays put.</div>}
                 </div>
                 {copyOverlaps && <Banner kind="warning">The target weeks overlap the weeks being copied — pick a start week after {fmtWeekKey(lastSelWeek, true)} (or far enough before them).</Banner>}
                 <button className="btn-primary" disabled={copyOverlaps || !copyPlan.length} onClick={applyCopy}>
@@ -6699,6 +7201,52 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
               </>
             )}
           </>
+        )}
+
+        {op === "limits" && (
+          <>
+            <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
+              The most training time you want on each weekday (hours; blank = no limit). Saved with your profile, and
+              applied by Scale / quantize and Copy forward when their cap box is ticked, or to the selection with the button below.
+              A day over its limit has all its sessions scaled down by the same share so the day fits.
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginBottom: 12 }}>
+              {weekdayOrder(ws).map((d) => (
+                <Field key={d} label={WEEKDAY_LABELS[d]}>
+                  <input className="inp" type="number" min="0" step="0.25" value={dayLimitsRaw[d] ?? ""} placeholder="—"
+                    aria-label={`${WEEKDAY_LABELS[d]} max hours`} onChange={(e) => setDayLimit(d, e.target.value)} style={{ ...smallInp, width: 62 }} />
+                </Field>
+              ))}
+              {dayLimits && <button type="button" className="btn-ghost" onClick={() => setProfile((p) => ({ ...p, designerDayLimits: {} }))}
+                style={{ padding: "7px 10px", fontSize: 12 }}>Clear</button>}
+            </div>
+            {isActual ? <Banner kind="info">Synced activities are read-only. Switch the chart to <b>Planned</b> to cap sessions, or tick the cap box in <b>Copy forward</b>.</Banner>
+              : !dayLimits ? <div style={{ fontSize: 12.5, color: dim }}>Set a limit for at least one weekday.</div>
+              : needSel ? <div style={{ fontSize: 12.5, color: dim }}>{needSel}</div> : (
+                <>
+                  <div style={{ fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 }}>
+                    Only selected sessions count toward a day's total. A changed day of a recurring series becomes its own single session.
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                    <button className="btn-primary" disabled={!capOnlyChanged.length} onClick={applyCapOnly}>
+                      Cap {capOnlyChanged.length} session{capOnlyChanged.length === 1 ? "" : "s"}{capOnlyDays ? ` on ${capOnlyDays} day${capOnlyDays === 1 ? "" : "s"}` : ""}
+                    </button>
+                    <span style={{ fontSize: 12.5, fontFamily: mono }}>{fmtHours(selectedMin)} → <b>{fmtHours(capOnlyAfterMin)}</b></span>
+                    {!capOnlyChanged.length && <span style={{ fontSize: 12, color: dim }}>Every selected day is within its limit.</span>}
+                  </div>
+                </>
+              )}
+          </>
+        )}
+
+        {op === "templates" && (
+          <TemplatesPanel selected={selected} selWeeks={selWeeks} needSel={needSel} schedule={schedule} races={races} ws={ws}
+            thisWeek={thisWeek} dayLimits={dayLimits} commit={commit} isActual={isActual} smallInp={smallInp}
+            onShowRange={(from, to) => {
+              const span = Math.round(daysBetweenKeys(from, to) / 7) + 1;
+              const n = DESIGNER_WEEK_COUNTS.find((c) => c >= span + 1) || DESIGNER_WEEK_COUNTS[DESIGNER_WEEK_COUNTS.length - 1];
+              setChartWeeks(n); setChartFrom(shiftDateKey(from, -7));
+            }} />
         )}
 
         {op === "repeat" && (
@@ -7083,7 +7631,6 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
                       style={{ width: 7, height: 7, borderRadius: "50%", background: r.weightMissing ? line : mint, display: "inline-block" }} />
                     {r.preloading && !r.raceLoading && <span title={`Pre-loading carbs for tomorrow's ${r.preloadSession?.activityType || "session"}${r.borrowedKcal > 5 ? ` — borrowing ${fmt(r.borrowedKcal)} kcal from tomorrow's target` : ""}`}><Icon path={ICONS.flame} size={10} color={amber} /></span>}
                     {r.repaidKcal > 5 && <span title={`Repaying ${fmt(r.repaidKcal)} kcal borrowed by yesterday's pre-load`}><Icon path={ICONS.gauge} size={10} color={dim} /></span>}
-                    {r.taper && <span title={`Tapering for ${r.taper.race.notes || r.taper.race.activityType + " race"} in ${r.taper.daysToRace}d — training scaled to ~${Math.round(r.taper.volumeFactor * 100)}% volume`}><Icon path={ICONS.gauge} size={10} color={lavender} /></span>}
                     {r.raceLoading && <span title={`Carb-loading ahead of ${r.race?.notes || r.race?.activityType + " race"} in ${r.race ? daysBetween(r.date, r.race.raceDate) : "?"}d`}><Icon path={ICONS.flame} size={10} color={gold} /></span>}
                   </span>
                 </td>

@@ -78,8 +78,6 @@ PLAN_DISC_TO_DISC = {"swim": "Swim", "bike": "Ride", "run": "Run", "strength": "
 # Live training-schedule activityType -> plan discipline.
 SCHEDULE_TYPE_TO_PLAN_DISC = {"Swim": "swim", "Ride": "bike", "Run": "run", "Strength": "strength", "Other": "other"}
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-# Mirrors app-source.jsx TAPER_VOLUME_FLOOR (getTaperState).
-TAPER_VOLUME_FLOOR = 0.4
 # How far ahead to look for live sessions when nothing else bounds the
 # projection (no `end`, no races, no plan files).
 LIVE_HORIZON_WEEKS = 52
@@ -1142,25 +1140,12 @@ def scheduled_sessions_for_date(schedule, date_s):
     return out
 
 
-def taper_volume_factor(races, date_s):
-    """Mirror of app-source.jsx getTaperState's volume factor (1.0 outside a
-    taper window). races: race entries sorted by raceDate."""
-    race = next((r for r in races if r["raceDate"] >= date_s), None)
-    if not race or not race.get("taperDays"):
-        return 1.0
-    taper = int(race["taperDays"])
-    to_race = (s2d(race["raceDate"]) - s2d(date_s)).days
-    if to_race <= 0 or to_race > taper:
-        return 1.0
-    progress = (to_race - 1) / (taper - 1) if taper > 1 else 0.0
-    return TAPER_VOLUME_FLOOR + (1 - TAPER_VOLUME_FLOOR) * progress
-
-
 def schedule_week(schedule, races, ws):
     """One Monday-start week of the live training-schedule in plan-week shape
     ({weekStart, sessions: [{day, disc, mins, zone, title}]}). Race entries
     become "RACE — ..." sessions so project_plan drops their day; durations
-    get the app's taper scaling. Returns (week, n_training_sessions)."""
+    are used as stored (a taper is planned as shorter sessions, there's no
+    automatic one). Returns (week, n_training_sessions)."""
     sessions, n = [], 0
     race_by_date = {r["raceDate"]: r for r in races}
     for i in range(7):
@@ -1169,7 +1154,6 @@ def schedule_week(schedule, races, ws):
         if race:
             sessions.append({"day": DAY_NAMES[i], "disc": None, "mins": fnum(race.get("durationMin"), 0) or 1,
                              "title": f"RACE — {race.get('notes') or 'race'}"})
-        factor = taper_volume_factor(races, ds)
         for e in scheduled_sessions_for_date(schedule, ds):
             mins = fnum(e.get("durationMin"), 0) or 0
             disc = SCHEDULE_TYPE_TO_PLAN_DISC.get(e.get("activityType"))
@@ -1181,7 +1165,7 @@ def schedule_week(schedule, races, ws):
                 z = min(5, max(1, int(z)))
             except (TypeError, ValueError):
                 z = 2
-            sessions.append({"day": DAY_NAMES[i], "disc": disc, "mins": round(mins * factor),
+            sessions.append({"day": DAY_NAMES[i], "disc": disc, "mins": round(mins),
                              "zone": z, "title": e.get("notes") or e.get("activityType") or ""})
     return {"weekStart": ws, "sessions": sessions}, n
 
