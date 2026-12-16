@@ -598,6 +598,33 @@ function designerDelete(schedule, occs) {
     .filter((s) => s.kind === "race" || !singles.has(s.id))
     .map((s) => (s.kind !== "race" && skips.has(s.id) ? addSkipDates(s, skips.get(s.id)) : s));
 }
+// Moves planned occurrences `days` later (negative: earlier), deleting the
+// planned occurrences in `victims` first (whatever is in the way). A moved
+// single keeps its id with a new date; a recurring occurrence is split out of
+// its series as a single on the new date (the series skips the old one).
+// Moved plan-imported singles are detached from their plan like any edit.
+// Races are never moved or deleted.
+function designerShift(schedule, occs, days, victims = []) {
+  const base = victims.length ? designerDelete(schedule, victims) : schedule;
+  const moved = new Map();
+  const skips = new Map();
+  const added = [];
+  for (const o of occs) {
+    if (o.actual) continue;
+    const to = shiftDateKey(o.date, days);
+    if (o.recurring) {
+      (skips.get(o.id) || skips.set(o.id, []).get(o.id)).push(o.date);
+      added.push(singleFromOccurrence(o, to, o.durationMin));
+    } else moved.set(o.id, to);
+  }
+  const out = base.map((s) => {
+    if (s.kind === "race") return s;
+    if (moved.has(s.id)) return { ...detachFromSource(s), date: moved.get(s.id) };
+    if (skips.has(s.id)) return addSkipDates(s, skips.get(s.id));
+    return s;
+  });
+  return out.concat(added);
+}
 // Applies fn(durationMin, occ) -> durationMin to each planned occurrence. A
 // recurring occurrence whose duration changes is split out of its series
 // into a single entry, so only that date changes.
@@ -739,21 +766,41 @@ function periodizedWeeks({ startWeek, raceDate, weekStart = 0, up = 3, down = 1,
   pushTaper(push, taperWeeks, 0);
   return { weeks, ...frame };
 }
+// The order a base cycle runs in, as base-week indices: the selected order,
+// rotated so it ends on a recovery week that's followed by a build week
+// (with several, the latest in the selection). So a cycle selected as
+// R B B B runs B B B R and every full cycle — the last one before the peak
+// included — ends with its recovery. No recovery weeks (or only recovery
+// weeks): the selected order.
+function baseCycleOrder(cycleLen, downSet) {
+  const ids = Array.from({ length: cycleLen }, (_, i) => i);
+  if (!downSet || !downSet.size || downSet.size >= cycleLen) return ids;
+  let end = -1;
+  for (let e = 0; e < cycleLen; e++) if (downSet.has(e) && !downSet.has((e + 1) % cycleLen)) end = e;
+  return ids.map((i) => (end + 1 + i) % cycleLen);
+}
 // From a base cycle of `cycleLen` weeks, repeated as is (its own build and
-// recovery weeks). Lead-in weeks are the base cycle's last weeks, unscaled,
+// recovery weeks) in `order` (base-week indices, see baseCycleOrder).
+// downSet marks the recovery weeks (labels only: they keep their designed
+// volume). Lead-in weeks are the cycle's last weeks in that order, unscaled,
 // so the first full cycle follows on naturally. The peak and taper weeks are
-// built from base week `peakSrc` (default: the biggest one).
-function baseCycleWeeks({ startWeek, raceDate, weekStart = 0, cycleLen, peakSrc = 0, taperWeeks = 3 }) {
+// built from base week `peakSrc` (default: the biggest build week).
+function baseCycleWeeks({ startWeek, raceDate, weekStart = 0, cycleLen, order = null, downSet = null, peakSrc = 0, taperWeeks = 3 }) {
   const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, cycleLen), taperWeeks);
   if (!frame) return null;
+  const seq = order || Array.from({ length: cycleLen }, (_, i) => i);
+  const isDown = (src) => !!(downSet && downSet.has(src));
+  const tick = (src) => (isDown(src) ? "R" : String(src + 1));
+  const name = (src) => `base week ${src + 1}${isDown(src) ? ", recovery" : ""}`;
   const weeks = [];
   const push = raceBuildPush(weeks, startWeek);
   for (let i = 0; i < frame.lead; i++) {
-    const src = cycleLen - frame.lead + i;
-    push({ phase: "lead", src, tick: String(src + 1), label: `Lead-in (base week ${src + 1})` });
+    const src = seq[cycleLen - frame.lead + i];
+    push({ phase: "lead", src, down: isDown(src), tick: tick(src), label: `Lead-in (${name(src)})` });
   }
   for (let c = 0; c < frame.cycles; c++) {
-    for (let k = 0; k < cycleLen; k++) push({ phase: "cycle", cycle: c, src: k, tick: String(k + 1), label: `Cycle ${c + 1} · week ${k + 1}` });
+    seq.forEach((src, k) => push({ phase: "cycle", cycle: c, src, down: isDown(src), tick: tick(src),
+      label: `Cycle ${c + 1} · week ${k + 1} (${name(src)})` }));
   }
   push({ phase: "peak", cycle: frame.cycles, step: 0, src: peakSrc, label: `Peak week (base week ${peakSrc + 1})` });
   pushTaper(push, taperWeeks, peakSrc);
@@ -6435,7 +6482,8 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
   const [raceId, setRaceId] = useState("");
   const [up, setUp] = useState("3");
   const [down, setDown] = useState("1");
-  const [peakSrcSel, setPeakSrcSel] = useState(""); // "" = the biggest base week
+  const [peakSrcSel, setPeakSrcSel] = useState(""); // "" = the biggest build week
+  const [downSel, setDownSel] = useState(null); // base-cycle recovery weeks (Set of indices); null = auto
   const [taperN, setTaperN] = useState("3");
   const [buildPct, setBuildPct] = useState("10");
   const [growthPct, setGrowthPct] = useState("5");
@@ -6451,7 +6499,7 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
   const [cap, setCap] = useState(true);
   const [replace, setReplace] = useState(true);
   const baseSig = base.map((o) => o.key).join("|");
-  useEffect(() => { setProgressSel(null); setPeakSrcSel(""); }, [baseSig]);
+  useEffect(() => { setProgressSel(null); setPeakSrcSel(""); setDownSel(null); }, [baseSig]);
   const progressKeys = isCycle ? new Set() : (progressSel || defaultProgressKeys(base));
   const toggleProgress = (key) => setProgressSel(() => { const n = new Set(progressKeys); if (n.has(key)) n.delete(key); else n.add(key); return n; });
 
@@ -6460,7 +6508,15 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
   const weekOf = (o) => baseIndex.get(weekStartKey(o.date, ws));
   const dayOf = (o) => daysBetweenKeys(weekStartKey(o.date, ws), o.date);
   const baseWeekMin = baseWeeks.map((_, i) => sumMinutes(base.filter((o) => weekOf(o) === i)));
-  const biggest = baseWeekMin.indexOf(Math.max(...baseWeekMin));
+  // Recovery weeks of a base cycle: picked by hand, else any week under 80%
+  // of the cycle's biggest week.
+  const maxWeekMin = Math.max(0, ...baseWeekMin);
+  const autoDown = new Set(isCycle && baseWeeks.length > 1 ? baseWeekMin.map((m, i) => (m < 0.8 * maxWeekMin ? i : -1)).filter((i) => i >= 0) : []);
+  const downSet = isCycle ? (downSel || autoDown) : new Set();
+  const toggleDown = (i) => setDownSel(() => { const n = new Set(downSet); if (n.has(i)) n.delete(i); else n.add(i); return n; });
+  const cycleOrder = baseCycleOrder(baseWeeks.length, downSet);
+  const buildIdx = baseWeekMin.map((_, i) => i).filter((i) => !downSet.has(i));
+  const biggest = (buildIdx.length ? buildIdx : baseWeekMin.map((_, i) => i)).reduce((b, i) => (baseWeekMin[i] > baseWeekMin[b] ? i : b), buildIdx[0] ?? 0);
   const peakSrc = peakSrcSel !== "" && parseInt(peakSrcSel) < baseWeeks.length ? parseInt(peakSrcSel) : Math.max(0, biggest);
 
   const num = (v, d, min = -Infinity, max = Infinity) => { const n = parseFloat(v); return isNaN(n) ? d : Math.min(max, Math.max(min, n)); };
@@ -6471,7 +6527,7 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
   const afterBase = lastBase ? shiftDateKey(lastBase, 7) : nextWeek;
   const startWeek = start ? weekStartKey(start, ws) : (afterBase > nextWeek ? afterBase : nextWeek);
   const layoutFor = (raceDate) => (isCycle
-    ? baseCycleWeeks({ startWeek, raceDate, weekStart: ws, cycleLen, peakSrc, taperWeeks: N })
+    ? baseCycleWeeks({ startWeek, raceDate, weekStart: ws, cycleLen, order: cycleOrder, downSet, peakSrc, taperWeeks: N })
     : periodizedWeeks({ startWeek, raceDate, weekStart: ws, up: X, down: Y, taperWeeks: N }));
   const upcoming = races.filter((r) => r.raceDate > startWeek).sort((a, b) => (a.raceDate < b.raceDate ? -1 : 1));
   const race = upcoming.find((r) => r.id === raceId) || upcoming.find((r) => !!layoutFor(r.raceDate)) || upcoming[0] || null;
@@ -6534,13 +6590,21 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
       </div>
       {isCycle && (
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10, alignItems: "center" }}>
-          <span style={{ fontSize: 11, color: dim, marginRight: 4 }}>Base cycle:</span>
+          <span style={{ fontSize: 11, color: dim, marginRight: 4 }}>Base cycle (click to mark recovery weeks):</span>
           {baseWeeks.map((wk, i) => (
-            <span key={wk} title={`Week of ${fmtWeekKey(wk, true)}`}
-              style={{ fontSize: 11.5, fontFamily: mono, padding: "3px 7px", border: `1px solid ${i === peakSrc ? cyan : line}`, borderRadius: 4 }}>
-              {i + 1} · {fmtWeekKey(wk)} · {fmtHours(baseWeekMin[i])}
-            </span>
+            <ChipToggle key={wk} on={downSet.has(i)} color={lavender} onClick={() => toggleDown(i)}
+              title={`Week of ${fmtWeekKey(wk, true)} — ${downSet.has(i) ? "recovery week (click: build week)" : "build week (click: recovery week)"}${i === peakSrc ? " · peak is built from this week" : ""}`}>
+              <span style={{ fontFamily: mono }}>{i + 1} · {fmtWeekKey(wk)} · {fmtHours(baseWeekMin[i])}</span>
+              <span style={{ color: downSet.has(i) ? lavender : dim }}>{downSet.has(i) ? "recovery" : "build"}</span>
+              {i === peakSrc && <span style={{ color: cyan }}>· peak</span>}
+            </ChipToggle>
           ))}
+          {downSel && <button type="button" className="btn-ghost" onClick={() => setDownSel(null)} style={{ padding: "4px 8px", fontSize: 11.5 }}>Auto</button>}
+          <div style={{ flexBasis: "100%", fontSize: 11.5, color: dim, marginTop: 2 }}>
+            Runs as {cycleOrder.map((i) => (downSet.has(i) ? "R" : `${i + 1}`)).join(" → ")}
+            {cycleOrder[0] !== 0 ? " — rotated so each cycle ends with its recovery" : ""}
+            {!downSel ? " · recovery weeks auto-picked (under 80% of the biggest week)" : ""}.
+          </div>
         </div>
       )}
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end", marginBottom: 12 }}>
@@ -6553,8 +6617,8 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
         {!isCycle && <Field label="Recovery %"><input className="inp" type="number" min="0" step="5" value={downPct} onChange={(e) => setDownPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>}
         {isCycle && (
           <Field label="Peak from">
-            <select className="inp" value={peakSrc} onChange={(e) => setPeakSrcSel(e.target.value)} style={{ ...smallInp, width: 150 }}>
-              {baseWeeks.map((wk, i) => <option key={wk} value={i}>week {i + 1}{i === biggest ? " (biggest)" : ""}</option>)}
+            <select className="inp" value={peakSrc} onChange={(e) => setPeakSrcSel(e.target.value)} style={{ ...smallInp, width: 180 }}>
+              {baseWeeks.map((wk, i) => <option key={wk} value={i}>week {i + 1}{i === biggest ? " (biggest)" : downSet.has(i) ? " (recovery)" : ""}</option>)}
             </select>
           </Field>
         )}
@@ -6564,9 +6628,9 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
       </div>
       <div style={{ fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 }}>
         {isCycle ? <>
-          The selected weeks are repeated as one cycle, in order, with every session growing <b>+% / cycle</b> each time round.
+          The selected weeks are repeated as one cycle, in order (rotated so the recovery weeks come last), with every session growing <b>+% / cycle</b> each time round; recovery weeks keep their designed share.
           The peak week is base week <b>Peak from</b> at <b>Peak %</b> of the next cycle's level; the taper steps down from the peak to <b>Race wk %</b> in race week
-          (nothing is placed on or after race day). Weeks left over that don't make a whole cycle come first: the base cycle's last weeks, unscaled.
+          (nothing is placed on or after race day). Weeks left over that don't make a whole cycle come first: the cycle's last weeks, unscaled.
         </> : <>
           Every session grows <b>+% / cycle</b>; the ticked sessions below also grow <b>+% / build wk</b> within each cycle's build weeks.
           Recovery weeks run at <b>Recovery %</b> of their cycle's base; the peak week is <b>Peak %</b> of what the next build would be;
@@ -6611,7 +6675,7 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
               {layout.cycles === 0 && <div style={{ color: amber }}>Not enough weeks for a whole cycle before the peak — start earlier{isCycle ? " or use a shorter base cycle" : ""}.</div>}
               <div style={{ fontFamily: mono, color: paper }}>base {fmtHours(isCycle ? baseMin / cycleLen : baseMin)}{isCycle ? "/wk" : ""} · peak {peakRow ? fmtHours(peakRow.total * 60) : "—"} · race week {fmtHours(rows[rows.length - 1].total * 60)}</div>
               {cappedCount > 0 && <div>{cappedCount} session{cappedCount === 1 ? "" : "s"} capped at day limits.</div>}
-              <div style={{ fontSize: 10.5 }}>{isCycle ? "1–" + cycleLen + " base-cycle week" : "L lead-in · B build · R recovery"} · P peak · T taper</div>
+              <div style={{ fontSize: 10.5 }}>{isCycle ? `1–${cycleLen} base-cycle build week · R recovery` : "L lead-in · B build · R recovery"} · P peak · T taper</div>
             </div>
             <PlanPreviewChart rows={rows} />
             {overlaps && <Banner kind="warning">The base {isCycle ? "cycle is" : "week is"} inside the block being built — pick a start week after {fmtWeekKey(lastBase, true)}.</Banner>}
@@ -6909,6 +6973,26 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
     if (targetTo > chartTo) setChartFrom(shiftDateKey(targetTo, -(chartWeeks - 1) * 7));
   }
 
+  // ----- shift (move the selection a week earlier/later) -----
+  // What a shift would overwrite: planned sessions in the destination dates
+  // outside the selection that pass the current filters (an unticked or
+  // filtered-out session is left alone, as everywhere else).
+  const shiftVictims = (days) => {
+    if (!sel || source === "actual") return [];
+    const inSel = (d) => ranges.some((r) => d >= r.from && d <= r.to);
+    return ranges.flatMap((r) => expandPlannedOccurrences(schedule, shiftDateKey(r.from, days), shiftDateKey(r.to, days)))
+      .filter((o) => !inSel(o.date) && passesFilter(o));
+  };
+  const shiftBackVictims = shiftVictims(-7);
+  const shiftFwdVictims = shiftVictims(7);
+  function applyShift(days) {
+    const victims = days < 0 ? shiftBackVictims : shiftFwdVictims;
+    const next = designerShift(schedule, selected, days, victims);
+    commit(next, `Shifted ${selected.length} session${selected.length === 1 ? "" : "s"} a week ${days < 0 ? "earlier" : "later"}${victims.length ? ` (overwrote ${victims.length})` : ""}`);
+    // The selection moves with the sessions, so another click shifts them again.
+    setSel({ ranges: ranges.map((r) => ({ from: shiftDateKey(r.from, days), to: shiftDateKey(r.to, days) })) });
+  }
+
   // ----- delete -----
   const delFromPlan = selected.filter((o) => !o.actual && o.source && o.date >= todayKey);
   function applyDelete() {
@@ -6931,7 +7015,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   }
 
   const isActual = source === "actual";
-  const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["limits", "Day limits"], ["templates", "Templates"], ["repeat", "Add repeating"], ["delete", "Delete"]];
+  const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["limits", "Day limits"], ["templates", "Templates"], ["shift", "Shift"], ["repeat", "Add repeating"], ["delete", "Delete"]];
   const smallInp = { width: 90, padding: "6px 8px", fontSize: 13 };
   const needSel = !sel ? "Select a week on the chart (or set a date range) first." : selected.length === 0 ? "Nothing in the selection — widen the range or relax the filters." : null;
 
@@ -7248,6 +7332,33 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
               setChartWeeks(n); setChartFrom(shiftDateKey(from, -7));
             }} />
         )}
+
+        {op === "shift" && (
+          isActual ? <Banner kind="info">Synced activities can't be moved. Switch the chart to <b>Planned</b> to shift planned sessions.</Banner> : (
+          needSel ? <div style={{ fontSize: 12.5, color: dim }}>{needSel}</div> : (
+            <>
+              <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
+                Moves the {selected.length} selected session{selected.length === 1 ? "" : "s"} ({fmtHours(selectedMin)}) a week earlier or later as a group, each keeping its weekday.
+                Planned sessions already in the way are overwritten (only those that pass the filters above; races are never moved or removed).
+                The selection moves with them, so click again to keep shifting.
+              </div>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+                {[[-7, shiftBackVictims, "A week earlier", ICONS.chevronLeft], [7, shiftFwdVictims, "A week later", ICONS.chevronRight]].map(([days, victims, label, icon]) => (
+                  <div key={days} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <button className="btn-primary" onClick={() => applyShift(days)} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {days < 0 && <Icon path={icon} size={13} color={ink} />}{label}{days > 0 && <Icon path={icon} size={13} color={ink} />}
+                    </button>
+                    <span style={{ fontSize: 11.5, color: victims.length ? coral : dim }}>
+                      {victims.length ? `overwrites ${victims.length} session${victims.length === 1 ? "" : "s"} (${fmtHours(sumMinutes(victims))})` : "nothing in the way"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {selected.some((o) => o.source && o.date >= todayKey) && (
+                <Banner kind="warning">Some of these come from an imported plan: moved sessions stop following it, but a re-import of that plan may put its own sessions back on the dates they left.</Banner>
+              )}
+            </>
+          )))}
 
         {op === "repeat" && (
           <>

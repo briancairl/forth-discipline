@@ -251,12 +251,15 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   all its sessions scaled down by the same factor, rounded down — to the quantize step when that leaves something —
   by `capDayDurations`; only the sessions being changed or pasted count toward a day. Applied by Scale / quantize
   and Copy forward when their "cap" box is ticked (on by default, after scaling and quantizing), or alone from the
-  Day limits tab), templates (below), add repeating sessions between two dates (expanded into single
+  Day limits tab), templates (below), shift (the selected sessions a week earlier/later as a group, `designerShift`: planned
+  sessions in the destination dates outside the selection that pass the filters are overwritten; recurring
+  occurrences split out as singles; moved singles are detached from their plan; the selection moves with them),
+  add repeating sessions between two dates (expanded into single
   sessions — `expandRepeatingToSingles`), delete. One-level Undo, only while the schedule is still exactly the
   result of that operation. A single-week selection renders `ScheduleTab` embedded (`embedWeekStart`,
   `highlightKeys`) below. Pure helpers (`expandPlannedOccurrences`, `designerAdjust` — its fn gets `(durationMin, occ)`, `designerDelete`,
-  `designerCopyPlan`, `designerCopy`, `capDayDurations`, `finishPlan`, `periodizedWeeks`, `baseCycleWeeks`,
-  `raceBuildPlan`) sit next to
+  `designerCopyPlan`, `designerCopy`, `designerShift`, `capDayDurations`, `finishPlan`, `periodizedWeeks`,
+  `baseCycleOrder`, `baseCycleWeeks`, `raceBuildPlan`) sit next to
   `getRaces`. Copy forward and templates share one pipeline: a generator builds a dated plan
   (`[{ occ, date, durationMin, rep, phase }]`), `finishPlan` quantizes it and caps it at the day limits (flagging
   `capped`), and `designerCopy` pastes it (optionally replacing planned sessions in the range).
@@ -274,9 +277,12 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
     +%/build week; recovery weeks are a % of their cycle's level; the peak is a % of what the next build would
     be; lead-in weeks are the base week unscaled.
   - `mode: "cycle"` ("Base cycle → repeat & grow → peak → taper", any number of weeks): the selected weeks are a
-    hand-designed cycle, repeated in order and grown each time round (its own build/recovery shape is kept);
-    lead-in weeks are the cycle's last weeks, unscaled; the peak and taper are built from one base week ("Peak
-    from", default the biggest) at Peak % of the next cycle's level.
+    hand-designed cycle, repeated and grown each time round (its own build/recovery shape is kept). Its recovery
+    weeks are marked by clicking the base-week chips (auto: any week under 80% of the biggest); `baseCycleOrder`
+    rotates the selected order so the cycle ends on a recovery week (R B B B runs B B B R), so the last full cycle
+    before the peak ends with its recovery. Lead-in weeks are the cycle's last weeks in that order, unscaled; the
+    peak and taper are built from one base week ("Peak from", default the biggest build week) at Peak % of the
+    next cycle's level.
   Rules: races are never selected, edited, copied
   or deleted; a changed day of a recurring series is split out as a single (series gets a `skipDates` entry);
   an edited plan-imported single loses `source` (kept as `editedFrom`) so a re-import doesn't undo it — the
