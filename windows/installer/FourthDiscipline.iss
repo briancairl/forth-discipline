@@ -256,8 +256,8 @@ begin
     Text := Text + #13#10#13#10 + 'Your sign-in (write it down, or let your browser remember it):' + #13#10 +
             '    Username:  ' + LoginUser + #13#10 +
             '    Password:  ' + LoginPassword + #13#10#13#10 +
-            'Change it any time in Setup > Account. Forgot it? Start menu > Reset Fourth Discipline password.' +
-            #13#10#13#10 + 'Next, connect your apps in Setup > Connected Apps.'
+            'Change it any time in Setup > Account. Forgot it? Start menu > Reset Fourth Discipline password.' + #13#10#13#10 +
+            'Next, connect your apps in Setup > Connected Apps.'
   else if LoginUser <> '' then
     Text := Text + #13#10#13#10 + 'Your data, sign-in (' + LoginUser + ') and connections were kept.';
   WizardForm.FinishedLabel.Caption := Text;
