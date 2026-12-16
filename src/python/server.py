@@ -64,21 +64,31 @@ Expenditure audit (Setup -> Model tuning -> "Estimate from my data"):
   CLI: python3 src/python/expenditure_audit.py --store secrets/app_store.json [--days 56] [--json]
 
 Setup:
-  1. Register an app at https://www.strava.com/settings/api
-     - Authorization Callback Domain: localhost
-  2. Copy configs/config.example.json to configs/config.json and fill in your
-     client_id / client_secret. Leave access_username/access_password blank to
-     have credentials generated for you, or set your own.
-  3. Run (from the project root):  python3 src/python/server.py
+  1. Run (from the project root):  python3 src/python/server.py
      It prints your login credentials (first run only) and two URLs: one for
-     this machine, one for other devices on your network.
-  4. On THIS machine, open the localhost URL and click "Connect to Strava" —
-     Strava's OAuth callback only works from localhost (it's tied to the
-     Authorization Callback Domain you registered), so do this step here once.
-  5. On other devices (phone, tablet, another computer), open the LAN URL
-     printed on startup, and log in with the same credentials. They read/write
-     the same server-side data and reuse the Strava connection made in step 4
-     automatically — no separate Strava login needed.
+     this machine, one for other devices on your network. (config.json is
+     created for you; configs/config.example.json lists every field.)
+  2. Open the app, then Setup -> Connected Apps:
+     - Strava: a one-time app setup (create an API application at
+       strava.com/settings/api; the card shows the two values to enter and
+       takes the Client ID/Secret), then "Sign in with Strava". Works from
+       http://localhost on this machine with any callback domain, or from
+       another address once the app's Authorization Callback Domain is that
+       address's host.
+     - intervals.icu: paste the API key from Settings -> Developer Settings;
+       it's checked and the athlete is filled in. Or "Sign in with
+       intervals.icu" if config.json has an intervals_client_id/secret.
+     - MacrosFirst: paste a personal access token (mf_live_...); it's
+       checked before it's saved.
+     Credentials live in secrets/connections.json (connectors/ package).
+  3. On other devices (phone, tablet, another computer), open the LAN URL
+     printed on startup, and log in with the same credentials. They share
+     the same server-side data and connections.
+    GET  /api/connectors                    every connected app + its status
+    GET  /connect/<id>/start, /connect/<id>/callback   OAuth sign-in
+    POST /api/connectors/<id>/connect  {method, fields}  paste a key/token
+    POST /api/connectors/<id>/disconnect
+    POST /api/connectors/<id>/app      {fields}  app-level OAuth client setup
 
 HTTPS via Tailscale (optional):
   1. In the Tailscale admin console, DNS page: enable MagicDNS, then under
@@ -94,25 +104,20 @@ HTTPS via Tailscale (optional):
      existing plain-HTTP server — nothing about the HTTP setup above changes.
      The certificate renews itself automatically in the background.
   5. Use https://<your-tailscale-hostname>:<tls_port>/ from any device on
-     your tailnet — including the local Strava-connect step in step 4 above,
-     which can still use the plain http://localhost URL as before.
+     your tailnet. Signing in to Strava from there needs the Strava app's
+     Authorization Callback Domain set to that host name.
 
 MacrosFirst (optional):
-  MacrosFirst now has its own personal API, so nutrition data is pulled
-  directly from https://my.macrosfirst.com/v1/days — no more Google Sheets
-  Importer add-on or column-mapping step.
-  1. Create a personal access token at https://app.macrosfirst.com/personal-access-tokens.
-  2. In config.json, set macrosfirst_api_token to that token (looks like
-     "mf_live_...").
-  3. Restart the server, open Setup → Nutrition logging connection, and click "Sync now" — or just
-     wait for the nightly automatic sync (macrosfirst_sync_time in
-     config.json, default 04:00).
-  4. Optional: tick "Push my daily targets to MacrosFirst on every sync"
-     in that same panel (or set macrosfirst_push_targets: true in
+  Nutrition is pulled directly from https://my.macrosfirst.com/v1/days.
+  1. Setup -> Connected Apps -> MacrosFirst: create a personal access token
+     (the card links to the page) and paste it.
+  2. Click "Sync now" there, or wait for the nightly automatic sync
+     (macrosfirst_sync_time in config.json, default 04:00).
+  3. Optional: tick "Push my daily targets to MacrosFirst on every sync"
+     in that same card (or set macrosfirst_push_targets: true in
      config.json) to write this app's targets into your MacrosFirst
      Nutritional Plan on every Sync and nightly auto-sync. This switches an
      Autopilot/Copilot plan to Manual.
-
 Calendar export (optional, Setup -> Calendar export):
   Planned sessions and races go to Google Calendar through its API (a
   dedicated "Training (Fourth Discipline)" calendar by default), or to any
@@ -154,6 +159,7 @@ import expenditure_audit
 import macrosfirst_targets
 import calendar_export
 import google_calendar
+import connectors
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -194,8 +200,6 @@ TLS_KEY_PATH = os.path.join(DATA_CONFIGS_DIR, "tailscale.key")
 UPDATE_REQUEST_PATH = os.path.join(CACHES_DIR, "update_request.json")
 UPDATE_STATUS_PATH = os.path.join(CACHES_DIR, "update_status.json")
 
-STRAVA_AUTHORIZE_URL = "https://www.strava.com/oauth/authorize"
-STRAVA_TOKEN_URL = "https://www.strava.com/oauth/token"
 STRAVA_API = "https://www.strava.com/api/v3"
 INTERVALS_API = "https://intervals.icu/api/v1"
 
@@ -461,21 +465,32 @@ def save_intervals_cache(cache):
     save_json(INTERVALS_CACHE_PATH, cache)
 
 
+# Connected apps (connectors/): every provider credential lives in
+# secrets/connections.json; app-level settings (a provider's OAuth client)
+# stay in config.json. One context for now: a multi-user server would build
+# one per user.
+CONNECTIONS_PATH = os.path.join(SECRETS_DIR, "connections.json")
+CONNECTOR_CTX = connectors.ConnectorContext(
+    credentials=connectors.CredentialStore(CONNECTIONS_PATH),
+    app_config=connectors.AppConfig(CONFIG_PATH, _json_lock),
+    http=connectors.Http(OUTBOUND_HEADERS),
+    legacy={"strava_tokens": TOKENS_PATH},
+)
+CONNECTORS = connectors.Registry(connectors.default_connectors())
+STRAVA = CONNECTORS["strava"]
+INTERVALS = CONNECTORS["intervals"]
+MACROSFIRST = CONNECTORS["macrosfirst"]
+_oauth_states = connectors.OAuthStates()
+
+
 def get_intervals_config():
-    """intervals.icu credentials come from config.json now — a server-side
-    default — rather than requiring each browser to have entered/cached an
-    API key itself."""
-    cfg = load_json(CONFIG_PATH, {})
-    key = cfg.get("intervals_api_key")
-    if not key:
-        return None
-    athlete_id = cfg.get("intervals_athlete_id") or "0"
-    return {"api_key": key, "athlete_id": athlete_id}
+    """{"athlete_id", "headers"} for the intervals.icu API (API key or OAuth
+    token, whichever the connection uses), or None when not connected."""
+    return INTERVALS.api_access(CONNECTOR_CTX)
 
 
-def http_get_json_basic_auth(url, username, password):
-    auth = base64.b64encode(f"{username}:{password}".encode()).decode()
-    req = urllib.request.Request(url, headers={**OUTBOUND_HEADERS, "Authorization": f"Basic {auth}"})
+def http_get_json_headers(url, headers):
+    req = urllib.request.Request(url, headers={**OUTBOUND_HEADERS, **headers})
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode())
 
@@ -491,19 +506,11 @@ def date_range(start_date, end_date):
     return dates
 
 
-def get_config():
-    cfg = load_json(CONFIG_PATH)
-    if not cfg or not cfg.get("client_id") or not cfg.get("client_secret"):
-        return None
-    cfg.setdefault("port", 8081)
-    return cfg
-
-
 def get_macrosfirst_config():
-    cfg = load_json(CONFIG_PATH, {})
-    token = cfg.get("macrosfirst_api_token")
+    token = MACROSFIRST.token(CONNECTOR_CTX)
     if not token:
         return None
+    cfg = load_json(CONFIG_PATH, {})
     return {"token": token, "sync_time": cfg.get("macrosfirst_sync_time") or "04:00",
             "push_targets": cfg.get("macrosfirst_push_targets") is True}
 
@@ -708,6 +715,7 @@ def macrosfirst_auto_sync_loop():
         wait = seconds_until_next(hh, mm)
         print(f"[macrosfirst-sync] next automatic sync at {hh:02d}:{mm:02d} (in {wait / 3600:.1f}h)")
         time.sleep(wait)
+        mcfg = get_macrosfirst_config()  # connected or disconnected while asleep
         if not mcfg:
             continue
         try:
@@ -852,8 +860,7 @@ def backfill_strava_heart_rate(max_pages=30):
     calls), and the fields are merged into the disk cache; an activity
     Strava reports without HR gets None, so it isn't asked about again.
     Returns {"updated": n, "pending": n} or {"error": ...}."""
-    cfg = get_config()
-    tokens = ensure_fresh_token(cfg) if cfg else None
+    tokens = strava_tokens()
     if not tokens:
         return {"error": "Strava not connected"}
     cache = load_cache()
@@ -1168,41 +1175,20 @@ def ensure_auth_config():
     return cfg["access_username"], cfg["access_password"], generated
 
 
-def http_post_form(url, fields):
-    data = urllib.parse.urlencode(fields).encode()
-    req = urllib.request.Request(url, data=data, method="POST", headers=OUTBOUND_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode())
-
-
 def http_get_json(url, token):
     req = urllib.request.Request(url, headers={**OUTBOUND_HEADERS, "Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode())
 
 
-def ensure_fresh_token(cfg):
-    tokens = load_json(TOKENS_PATH)
-    if not tokens:
-        return None
-    if tokens.get("expires_at", 0) > time.time() + 60:
-        return tokens
-    # refresh
+def strava_tokens():
+    """{"access_token", "athlete"} with a fresh Strava token, or None when
+    Strava isn't connected, refused the saved sign-in, or can't be reached."""
     try:
-        result = http_post_form(STRAVA_TOKEN_URL, {
-            "client_id": cfg["client_id"],
-            "client_secret": cfg["client_secret"],
-            "grant_type": "refresh_token",
-            "refresh_token": tokens["refresh_token"],
-        })
-    except urllib.error.HTTPError as e:
-        print("Token refresh failed:", e.read())
+        return STRAVA.access(CONNECTOR_CTX)
+    except connectors.ConnectorError as e:
+        print(f"[strava] {e}")
         return None
-    tokens["access_token"] = result["access_token"]
-    tokens["refresh_token"] = result["refresh_token"]
-    tokens["expires_at"] = result["expires_at"]
-    save_json(TOKENS_PATH, tokens)
-    return tokens
 
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -1275,6 +1261,88 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"null"
         return json.loads(raw.decode())
 
+    def _redirect(self, location):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.end_headers()
+
+    def _origin(self):
+        """Where the browser reached this server (http://localhost:8081,
+        https://box.tailnet.ts.net:8082, …). OAuth redirect URIs are built
+        from it, so signing in works from whatever address the app is open
+        at, as far as the provider allows. config.json's public_base_url
+        overrides it, e.g. behind a reverse proxy."""
+        base = (load_json(CONFIG_PATH, {}) or {}).get("public_base_url")
+        if base:
+            return str(base).rstrip("/")
+        scheme = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
+        host = self.headers.get("Host") or ""
+        if not re.match(r"^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:\d+)?$", host):
+            host = f"localhost:{self.server.server_address[1]}"
+        return f"{scheme}://{host}"
+
+    def _connect_oauth(self, cid, step, qs):
+        """/connect/<id>/start sends the browser to the provider's sign-in
+        page; /connect/<id>/callback is where it comes back. Either way the
+        browser ends up at /?connector=<id>&result=connected|error[&message=],
+        which the Setup tab shows."""
+        c = CONNECTORS.get(cid)
+        if not c:
+            return self._send_html("<h2>Unknown app</h2><p><a href='/'>Back to the app</a></p>", 404)
+        if step == "start":
+            redirect_uri = f"{self._origin()}/connect/{cid}/callback"
+            try:
+                url = c.authorize_url(CONNECTOR_CTX, redirect_uri, _oauth_states.create(cid, redirect_uri))
+            except connectors.ConnectorError as e:
+                return self._connect_done(cid, str(e))
+            return self._redirect(url)
+        params = {k: v[0] for k, v in qs.items()}
+        pending = _oauth_states.consume(cid, params.get("state"))
+        if params.get("error"):
+            return self._connect_done(cid, "Sign-in was cancelled." if params["error"] == "access_denied"
+                                      else f"{c.name} sign-in failed: {params['error']}")
+        if not pending:
+            return self._connect_done(cid, "That sign-in expired or was already used. Start it again.")
+        if not params.get("code"):
+            return self._connect_done(cid, f"{c.name} didn't send an authorization code.")
+        try:
+            c.complete_oauth(CONNECTOR_CTX, params["code"], pending["redirect_uri"], params)
+        except connectors.ConnectorError as e:
+            return self._connect_done(cid, str(e))
+        print(f"[connectors] {c.name} connected")
+        return self._connect_done(cid, None)
+
+    def _connect_done(self, cid, error):
+        q = {"connector": cid, "result": "error" if error else "connected"}
+        if error:
+            q["message"] = error
+        return self._redirect("/?" + urllib.parse.urlencode(q))
+
+    def _connector_post(self, cid, action):
+        c = CONNECTORS.get(cid)
+        if not c:
+            return self._send_json({"error": "unknown app"}, 404)
+        try:
+            body = self._read_json_body() or {}
+        except json.JSONDecodeError:
+            return self._send_json({"error": "invalid JSON body"}, 400)
+        fields = body.get("fields") if isinstance(body, dict) else None
+        if not isinstance(body, dict) or not isinstance(fields or {}, dict):
+            return self._send_json({"error": "expected {\"method\", \"fields\": {...}}"}, 400)
+        try:
+            if action == "connect":
+                extra = {"account": c.connect_fields(CONNECTOR_CTX, body.get("method"), fields or {})}
+                print(f"[connectors] {c.name} connected")
+            elif action == "disconnect":
+                c.disconnect(CONNECTOR_CTX)
+                extra = {}
+                print(f"[connectors] {c.name} disconnected")
+            else:
+                extra = c.save_app_setup(CONNECTOR_CTX, fields or {}) or {}
+        except connectors.ConnectorError as e:
+            return self._send_json({"error": str(e)}, e.status)
+        return self._send_json({"ok": True, **extra, "connector": c.describe(CONNECTOR_CTX, self._origin())})
+
     def _send_ics(self, text, filename=None):
         body = text.encode("utf-8")
         self.send_response(200)
@@ -1320,60 +1388,23 @@ class Handler(BaseHTTPRequestHandler):
             fdir, fname, ctype = STATIC_ASSETS[path]
             return self._send_file(os.path.join(fdir, fname), ctype)
 
+        # Pre-connector Strava routes, kept so old bookmarks still work.
         if path == "/login":
-            cfg = get_config()
-            if not cfg:
-                return self._send_html(MISSING_CONFIG_HTML, 500)
-            host = (self.headers.get("Host") or "").split(":")[0]
-            if host not in ("localhost", "127.0.0.1"):
-                return self._send_html(WRONG_HOST_LOGIN_HTML.format(port=cfg["port"]), 400)
-            redirect_uri = f"http://localhost:{cfg['port']}/callback"
-            params = {
-                "client_id": cfg["client_id"],
-                "redirect_uri": redirect_uri,
-                "response_type": "code",
-                "approval_prompt": "auto",
-                "scope": "activity:read_all,profile:read_all",
-            }
-            url = STRAVA_AUTHORIZE_URL + "?" + urllib.parse.urlencode(params)
-            self.send_response(302)
-            self.send_header("Location", url)
-            self.end_headers()
-            return
-
+            return self._redirect("/connect/strava/start")
         if path == "/callback":
-            cfg = get_config()
-            if not cfg:
-                return self._send_html(MISSING_CONFIG_HTML, 500)
-            error = qs.get("error", [None])[0]
-            if error:
-                return self._send_html(f"<h2>Strava authorization failed</h2><p>{error}</p>", 400)
-            code = qs.get("code", [None])[0]
-            if not code:
-                return self._send_html("<h2>Missing authorization code</h2>", 400)
-            try:
-                result = http_post_form(STRAVA_TOKEN_URL, {
-                    "client_id": cfg["client_id"],
-                    "client_secret": cfg["client_secret"],
-                    "code": code,
-                    "grant_type": "authorization_code",
-                })
-            except urllib.error.HTTPError as e:
-                return self._send_html(f"<h2>Token exchange failed</h2><pre>{e.read().decode()}</pre>", 500)
-            tokens = {
-                "access_token": result["access_token"],
-                "refresh_token": result["refresh_token"],
-                "expires_at": result["expires_at"],
-                "athlete": result.get("athlete"),
-            }
-            save_json(TOKENS_PATH, tokens)
-            self.send_response(302)
-            self.send_header("Location", "/")
-            self.end_headers()
-            return
+            return self._redirect("/connect/strava/callback?" + parsed.query)
 
-        # Google Calendar OAuth. Same localhost-only constraint as Strava:
-        # Google accepts plain-http redirect URIs only for localhost.
+        if path == "/api/connectors":
+            origin = self._origin()
+            return self._send_json({"origin": origin,
+                                    "connectors": [c.describe(CONNECTOR_CTX, origin) for c in CONNECTORS.all()]})
+
+        m = re.match(r"^/connect/([a-z0-9_-]+)/(start|callback)$", path)
+        if m:
+            return self._connect_oauth(m.group(1), m.group(2), qs)
+
+        # Google Calendar OAuth. Localhost only: Google accepts plain-http
+        # redirect URIs only for localhost.
         if path == "/gcal/login":
             gcfg = get_google_config()
             if not gcfg:
@@ -1471,26 +1502,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"connected": True, "pushTargets": mcfg["push_targets"],
                                     "lastTargetPush": store.get("macrosfirst-target-push")})
 
+        # From the saved connection alone: no token refresh or network call.
         if path == "/api/strava/status":
-            cfg = get_config()
-            if not cfg:
-                return self._send_json({"connected": False, "configError": True})
-            tokens = ensure_fresh_token(cfg)
-            if not tokens:
-                return self._send_json({"connected": False})
-            athlete = tokens.get("athlete") or {}
-            return self._send_json({
-                "connected": True,
-                "athlete": {
-                    "firstname": athlete.get("firstname"),
-                    "lastname": athlete.get("lastname"),
-                },
-            })
-
-        if path == "/api/strava/disconnect":
-            if os.path.exists(TOKENS_PATH):
-                os.remove(TOKENS_PATH)
-            return self._send_json({"ok": True})
+            st = STRAVA.status(CONNECTOR_CTX)
+            acct = st.get("account") or {}
+            out = {"connected": bool(st["connected"]), "configError": not st["appConfigured"],
+                   "athlete": {"firstname": acct.get("firstname"), "lastname": acct.get("lastname")}}
+            if st.get("problem"):
+                out["problem"] = st["problem"]
+            return self._send_json(out)
 
         if path == "/api/update/status":
             request = load_json(UPDATE_REQUEST_PATH) if os.path.exists(UPDATE_REQUEST_PATH) else None
@@ -1597,12 +1617,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/intervals/status":
             cfg = get_intervals_config()
-            return self._send_json({"configured": cfg is not None, "athleteId": cfg["athlete_id"] if cfg else None})
+            acct = INTERVALS.status(CONNECTOR_CTX).get("account") or {}
+            return self._send_json({"configured": cfg is not None, "athleteId": cfg["athlete_id"] if cfg else None,
+                                    "athleteName": acct.get("name") if cfg else None})
 
         if path == "/api/intervals/activities":
             cfg = get_intervals_config()
             if not cfg:
-                return self._send_json({"error": "intervals.icu not configured. Add intervals_api_key to config.json."}, 500)
+                return self._send_json({"error": "intervals.icu isn't connected. Connect it in Setup → Connected Apps."}, 409)
 
             dates_param = qs.get("dates", [None])[0]
             force_refresh = qs.get("refresh", ["false"])[0].lower() == "true"
@@ -1630,11 +1652,11 @@ class Handler(BaseHTTPRequestHandler):
                 oldest_f, newest_f = min(dates_to_fetch), max(dates_to_fetch)
                 try:
                     act_url = f"{INTERVALS_API}/athlete/{cfg['athlete_id']}/activities?oldest={oldest_f}&newest={newest_f}"
-                    act_data = http_get_json_basic_auth(act_url, "API_KEY", cfg["api_key"])
+                    act_data = http_get_json_headers(act_url, cfg["headers"])
 
                     well_url = f"{INTERVALS_API}/athlete/{cfg['athlete_id']}/wellness.json?oldest={oldest_f}&newest={newest_f}"
                     try:
-                        well_data = http_get_json_basic_auth(well_url, "API_KEY", cfg["api_key"])
+                        well_data = http_get_json_headers(well_url, cfg["headers"])
                     except urllib.error.HTTPError:
                         well_data = []
 
@@ -1677,12 +1699,11 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path == "/api/strava/activities":
-            cfg = get_config()
-            if not cfg:
-                return self._send_json({"error": "Server not configured. See config.example.json."}, 500)
-            tokens = ensure_fresh_token(cfg)
+            tokens = strava_tokens()
             if not tokens:
-                return self._send_json({"error": "Not connected to Strava. Visit /login first."}, 401)
+                st = STRAVA.status(CONNECTOR_CTX)
+                msg = st.get("problem") or "Strava isn't connected. Connect it in Setup → Connected Apps."
+                return self._send_json({"error": msg}, 401)
 
             dates_param = qs.get("dates", [None])[0]
             force_refresh = qs.get("refresh", ["false"])[0].lower() == "true"
@@ -1778,6 +1799,10 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+
+        m = re.match(r"^/api/connectors/([a-z0-9_-]+)/(connect|disconnect|app)$", path)
+        if m:
+            return self._connector_post(m.group(1), m.group(2))
 
         if path == "/api/store":
             key = qs.get("key", [None])[0]
@@ -1943,7 +1968,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/macrosfirst/sync":
             mcfg = get_macrosfirst_config()
             if not mcfg:
-                return self._send_json({"error": "MacrosFirst not configured. Add macrosfirst_api_token to config.json."}, 500)
+                return self._send_json({"error": "MacrosFirst isn't connected. Connect it in Setup → Connected Apps."}, 500)
             try:
                 body = self._read_json_body()
             except json.JSONDecodeError:
@@ -1966,7 +1991,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/macrosfirst/settings":
             if not get_macrosfirst_config():
-                return self._send_json({"error": "MacrosFirst not configured. Add macrosfirst_api_token to config.json."}, 500)
+                return self._send_json({"error": "MacrosFirst isn't connected. Connect it in Setup → Connected Apps."}, 500)
             try:
                 body = self._read_json_body()
             except json.JSONDecodeError:
@@ -1983,7 +2008,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/macrosfirst/push-targets":
             mcfg = get_macrosfirst_config()
             if not mcfg:
-                return self._send_json({"error": "MacrosFirst not configured. Add macrosfirst_api_token to config.json."}, 500)
+                return self._send_json({"error": "MacrosFirst isn't connected. Connect it in Setup → Connected Apps."}, 500)
             if not mcfg["push_targets"]:
                 return self._send_json({"error": "Pushing targets to MacrosFirst is turned off (macrosfirst_push_targets)."}, 409)
             try:
@@ -2225,15 +2250,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-MISSING_CONFIG_HTML = """
-<h2>config.json not found or incomplete</h2>
-<p>Copy <code>configs/config.example.json</code> to <code>configs/config.json</code>,
-and fill in your Strava <code>client_id</code> and
-<code>client_secret</code> from <a href="https://www.strava.com/settings/api">
-strava.com/settings/api</a> (set Authorization Callback Domain to <code>localhost</code>),
-then restart the server.</p>
-"""
-
 MISSING_GOOGLE_CONFIG_HTML = """
 <h2>Google Calendar isn't configured</h2>
 <p>Create an OAuth client ID (type <b>Web application</b>) in the
@@ -2261,14 +2277,15 @@ automatically shares that same connection — they never need to do this step th
 
 
 def main():
-    cfg = get_config()
-    port = cfg["port"] if cfg else 8081
-    if not cfg:
-        print(f"⚠️  No valid config.json found in {DATA_CONFIGS_DIR}.")
-        print("   Copy configs/config.example.json -> configs/config.json and fill in your Strava client_id/client_secret.")
-        print(f"   The server will still start on port {port} so you can see setup instructions at /login.")
-
+    port = int((load_json(CONFIG_PATH, {}) or {}).get("port") or 8081)
     user, pw, generated = ensure_auth_config()
+
+    # One-time move of pre-connector credentials (secrets/tokens.json, the
+    # intervals/MacrosFirst keys in config.json) into connections.json.
+    # The originals are left where they were.
+    for cid in connectors.import_legacy_credentials(CONNECTOR_CTX, CONNECTORS):
+        print(f"  Moved your existing {CONNECTORS[cid].name} connection into {CONNECTIONS_PATH} "
+              f"(the old copy is left in place, no longer read).")
     lan_ip = get_lan_ip()
 
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
@@ -2287,9 +2304,11 @@ def main():
         # slow, first-ever) cert request runs, and failures are retried.
         threading.Thread(target=https_setup_loop, args=(tls_cfg,), daemon=True).start()
 
-    if get_macrosfirst_config():
-        threading.Thread(target=macrosfirst_auto_sync_loop, daemon=True).start()
-        print("  MacrosFirst auto-sync scheduled (set macrosfirst_sync_time in config.json, default 04:00).")
+    # Always running: MacrosFirst can be connected from Setup at any time.
+    threading.Thread(target=macrosfirst_auto_sync_loop, daemon=True).start()
+    states = [f"{c.name} {'connected' if c.status(CONNECTOR_CTX)['connected'] else 'not connected'}"
+              for c in CONNECTORS.all()]
+    print(f"  Connected apps: {', '.join(states)} (Setup → Connected Apps).")
 
     threading.Thread(target=schedule_sources_sync_loop, daemon=True).start()
     threading.Thread(target=gcal_daily_sync_loop, daemon=True).start()
