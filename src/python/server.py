@@ -21,13 +21,14 @@ sees and edits the same data, instead of each browser having its own copy.
 
 A sign-in is always required since this server is reachable from your whole
 network, not just localhost. It's the app's own sign-in page (auth.py), not a
-browser pop-up. On first run there's no account yet: the terminal prints a
-one-time setup code, and you create the account in the app with it. Forgot
+browser pop-up. On first run there's no account yet: you create it in the
+app. At http://localhost on this computer that needs nothing more; from
+another device it needs the one-time setup code the terminal prints. Forgot
 the password: python3 src/python/server.py --reset-login, then create it
-again with the new setup code (your data is kept).
+again (your data is kept).
     GET  /signin                               sign-in / create-account page
-    GET  /api/auth/state                       {mode: "setup"|"signin", signedIn}
-    POST /api/auth/setup   {code, username, password}
+    GET  /api/auth/state                       {mode: "setup"|"signin", signedIn[, codeRequired]}
+    POST /api/auth/setup   {code, username, password}   (no code needed on this computer)
     POST /api/auth/signin  {username, password}
     GET  /api/auth/account                     username + signed-in devices
     POST /api/auth/signout, /api/auth/signout-others
@@ -76,8 +77,9 @@ Expenditure audit (Setup -> Model tuning -> "Estimate from my data"):
 Setup:
   1. Run (from the project root):  python3 src/python/server.py
      It prints a setup code (first run only) and two URLs: one for this
-     machine, one for other devices on your network. Open either, and create
-     your account with the setup code. (config.json is
+     machine, one for other devices on your network. Open the first and
+     create your account (no code needed there), or the second and use the
+     setup code. (config.json is
      created for you; configs/config.example.json lists every field.)
   2. Open the app, then Setup -> Connected Apps:
      - Strava: a one-time app setup (create an API application at
@@ -148,6 +150,7 @@ Calendar export (optional, Setup -> Calendar export):
                                                send one)
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -1186,7 +1189,9 @@ def calendar_ics_for(settings, from_date=None, to_date=None):
 
 
 def announce_setup_code(code):
-    print("  🔑 Login required — no account yet. Open the app and create one with")
+    # deploy.sh reads the code from the "setup code: " line.
+    print("  🔑 Login required — no account yet. Create it in the app: on this computer")
+    print("     (http://localhost) no code is needed; from another device use the")
     print(f"     setup code: {code}")
     print("     (shown only here; a restart makes a new one)")
 
@@ -1244,6 +1249,22 @@ class Handler(BaseHTTPRequestHandler):
     def _client_address(self):
         return self.client_address[0] if self.client_address else ""
 
+    def _is_local_request(self):
+        """True for the person at this computer: connected over loopback, to
+        a localhost address (not a DNS name pointing here, which a web page
+        could use to reach this server: DNS rebinding), and not through a
+        proxy (whose requests also arrive over loopback). Creating the
+        account needs no setup code then."""
+        try:
+            peer = ipaddress.ip_address(self._client_address())
+        except ValueError:
+            return False
+        if getattr(peer, "ipv4_mapped", None):
+            peer = peer.ipv4_mapped
+        hostname = urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
+        proxied = self.headers.get("X-Forwarded-For") or self.headers.get("Forwarded") or self.headers.get("X-Real-IP")
+        return peer.is_loopback and hostname in ("localhost", "127.0.0.1", "::1") and not proxied
+
     def _secure_cookie(self):
         return self._origin().startswith("https://")
 
@@ -1285,8 +1306,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in ("/api/auth/setup", "/api/auth/signin"):
                 if path == "/api/auth/setup":
-                    token = AUTH.create_account(body.get("code"), body.get("username"), body.get("password"), ua, addr)
-                    print(f"[auth] Account created ({AUTH.username()}) from {addr}")
+                    local = self._is_local_request()
+                    token = AUTH.create_account(body.get("code"), body.get("username"), body.get("password"),
+                                                ua, addr, require_code=not local)
+                    print(f"[auth] Account created ({AUTH.username()}) from {addr}"
+                          + (" on this computer (no setup code needed)" if local else ""))
                 else:
                     token = AUTH.sign_in(body.get("username"), body.get("password"), ua, addr)
                     print(f"[auth] Signed in from {addr} ({auth.describe_user_agent(ua)})")
@@ -1483,9 +1507,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect(auth.safe_next(qs.get("next", ["/"])[0]))
             return self._send_file(SIGNIN_PAGE, "text/html; charset=utf-8", no_cache=True)
         if path == "/api/auth/state":
-            AUTH.setup_code()  # with no account: make (and print) the code now
-            return self._send_json({"mode": "signin" if AUTH.has_account() else "setup",
-                                    "signedIn": bool(AUTH.session(self._session_token()))})
+            state = {"mode": "signin" if AUTH.has_account() else "setup",
+                     "signedIn": bool(AUTH.session(self._session_token()))}
+            if state["mode"] == "setup":
+                # On this computer the account is created without the code.
+                state["codeRequired"] = not self._is_local_request()
+                if state["codeRequired"]:
+                    AUTH.setup_code()  # make (and print) the code now
+            return self._send_json(state)
         if not self._check_auth(path, parsed.query):
             return
 

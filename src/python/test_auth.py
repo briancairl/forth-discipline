@@ -295,5 +295,92 @@ class ServerAuthTests(unittest.TestCase):
         self.assertEqual(res.status, 200)
 
 
+class LocalSetupTests(unittest.TestCase):
+    """No account yet: the person at this computer creates it without the
+    setup code; anything else still needs it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data = tempfile.mkdtemp()
+        os.makedirs(os.path.join(cls.data, "configs"))
+        with open(os.path.join(cls.data, "configs", "config.json"), "w") as f:
+            json.dump({"port": 8081}, f)
+        os.environ["EB_DATA_DIR"] = cls.data
+        sys.modules.pop("server", None)
+        import server
+        cls.server_mod = server
+        server.AUTH.announce = lambda code: None
+        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        os.environ.pop("EB_DATA_DIR", None)
+        shutil.rmtree(cls.data)
+
+    def setUp(self):
+        self.server_mod.AUTH.reset()
+        self.server_mod.AUTH.limiter = auth.FailureLimiter()
+
+    def req(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = dict(headers or {})
+        if body is not None:
+            h["Content-Type"] = "application/json"
+        conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=h)
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res, (json.loads(data) if data and res.getheader("Content-Type", "").startswith("application/json") else data)
+
+    def setup_body(self, code=None):
+        return {"code": code, "username": "kim", "password": "a-long-password"}
+
+    def test_state_from_this_computer_needs_no_code(self):
+        for host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}"):
+            res, data = self.req("GET", "/api/auth/state", headers={"Host": host})
+            self.assertEqual((data["mode"], data["codeRequired"]), ("setup", False), host)
+
+    def test_create_account_on_this_computer_without_code(self):
+        res, data = self.req("POST", "/api/auth/setup", self.setup_body(), headers={"Host": f"localhost:{self.port}"})
+        self.assertEqual(res.status, 200, data)
+        self.assertIn("fd_session=", res.getheader("Set-Cookie"))
+        self.assertEqual(self.server_mod.AUTH.username(), "kim")
+        res, data = self.req("GET", "/api/auth/state")
+        self.assertEqual(data["mode"], "signin")
+        # Only one account, ever.
+        res, _ = self.req("POST", "/api/auth/setup", self.setup_body())
+        self.assertEqual(res.status, 409)
+
+    def test_proxied_request_still_needs_the_code(self):
+        for header in ({"X-Forwarded-For": "203.0.113.9"}, {"Forwarded": "for=203.0.113.9"}, {"X-Real-IP": "203.0.113.9"}):
+            res, data = self.req("GET", "/api/auth/state", headers=header)
+            self.assertTrue(data["codeRequired"], header)
+            res, _ = self.req("POST", "/api/auth/setup", self.setup_body(), headers=header)
+            self.assertEqual(res.status, 403, header)
+        self.assertFalse(self.server_mod.AUTH.has_account())
+
+    def test_other_host_name_still_needs_the_code(self):
+        # A web page can make a browser reach this server under its own domain
+        # name (DNS rebinding): only localhost names count as this computer.
+        res, data = self.req("GET", "/api/auth/state", headers={"Host": "evil.example"})
+        self.assertTrue(data["codeRequired"])
+        res, _ = self.req("POST", "/api/auth/setup", self.setup_body(), headers={"Host": "evil.example"})
+        self.assertEqual(res.status, 403)
+        # ...but the right setup code works from anywhere, as before.
+        code = self.server_mod.AUTH.setup_code()
+        res, _ = self.req("POST", "/api/auth/setup", self.setup_body(code), headers={"Host": "evil.example"})
+        self.assertEqual(res.status, 200)
+
+    def test_cross_site_post_refused(self):
+        res, _ = self.req("POST", "/api/auth/setup", self.setup_body(),
+                          headers={"Host": f"localhost:{self.port}", "Origin": "https://evil.example"})
+        self.assertEqual(res.status, 403)
+        self.assertFalse(self.server_mod.AUTH.has_account())
+
+
 if __name__ == "__main__":
     unittest.main()

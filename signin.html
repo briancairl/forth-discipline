@@ -97,9 +97,11 @@
     <form id="setup" hidden novalidate>
       <h1>Create your account</h1>
       <p class="lead">This server has no account yet. Create the one you'll sign in with on every device.</p>
-      <label for="su-code">Setup code</label>
-      <input class="inp code" id="su-code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" required>
-      <div class="hint">Printed in the terminal where the server is running (or <code>docker compose logs</code>). It proves you're the one who started it.</div>
+      <div id="su-code-group">
+        <label for="su-code">Setup code</label>
+        <input class="inp code" id="su-code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" required>
+        <div class="hint">Printed in the terminal or log of the computer running the server (or <code>docker compose logs</code>). It proves you're the one who started it. Or open this page on that computer at <code>http://localhost</code>: no code is needed there.</div>
+      </div>
       <label for="su-user">Username</label>
       <input class="inp" id="su-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
       <label for="su-pass">Password</label>
@@ -170,9 +172,11 @@
     if (!$("si-user").value.trim() || !$("si-pass").value) throw new Error("Enter your username and password.");
     return { username: $("si-user").value, password: $("si-pass").value };
   });
+  // Set from /api/auth/state: no setup code on the server's own computer.
+  let codeRequired = true;
   wire($("setup"), "/api/auth/setup", () => {
     const code = $("su-code").value.trim(), user = $("su-user").value.trim(), pw = $("su-pass").value;
-    if (!code) throw new Error("Enter the setup code from the server's terminal.");
+    if (codeRequired && !code) throw new Error("Enter the setup code from the server's terminal.");
     if (!user) throw new Error("Choose a username.");
     if (pw.length < 8) throw new Error("Use at least 8 characters for the password.");
     if (pw !== $("su-pass2").value) throw new Error("The two passwords don't match.");
@@ -183,9 +187,12 @@
     if (s.signedIn) return location.replace(nextUrl());
     $("loading").hidden = true;
     const form = $(s.mode === "setup" ? "setup" : "signin");
+    codeRequired = s.codeRequired !== false;
+    $("su-code-group").hidden = !codeRequired;
     form.hidden = false;
     $("foot").hidden = s.mode === "setup";
-    form.querySelector("input").focus();
+    const first = [...form.querySelectorAll("input")].find((i) => i.offsetParent !== null);
+    if (first) first.focus();
   }).catch(() => {
     $("loading").textContent = "Can't reach the server. Check that it's running, then reload.";
   });
