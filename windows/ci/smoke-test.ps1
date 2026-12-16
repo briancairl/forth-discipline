@@ -1,5 +1,6 @@
 # Installs the setup wizard silently on a Windows CI machine and checks it end
-# to end: fresh install, the sign-in account, the server running and
+# to end: fresh install (no account yet), creating the account in the app the
+# way a user does on this computer (no setup code), the server running and
 # answering, loopback-only by default, password reset, an update that keeps
 # the data and account, and an uninstall that keeps the data. Run by
 # .github/workflows/windows-installer.yml.
@@ -44,7 +45,7 @@ function Run-And-Wait([string] $Exe, [string[]] $Arguments, [int] $Seconds = 300
 
 function Install([string] $LogName) {
     $code = Run-And-Wait $Installer @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$LogName",
-                                      "/PORT=$Port", '/NETWORK=0', '/USERNAME=ci')
+                                      "/PORT=$Port", '/NETWORK=0')
     if ($code -ne 0) { Fail "installer exited with $code" }
 }
 
@@ -98,9 +99,7 @@ $c = Config
 if ($c.port -ne $Port) { Fail "config port is $($c.port), expected $Port" }
 if ($c.bind_address -ne '127.0.0.1') { Fail "bind_address is '$($c.bind_address)', expected 127.0.0.1" }
 if ($c.PSObject.Properties.Name -contains 'access_password') { Fail 'config.json holds a plain-text password' }
-if (-not (Test-Path $AuthPath)) { Fail 'no sign-in account (secrets\auth.json) after install' }
-$a = Account
-if ($a.username -ne 'ci' -or -not $a.password_hash) { Fail "account: user '$($a.username)', hash present: $([bool]$a.password_hash)" }
+if ((Test-Path $AuthPath) -and (Account)) { Fail 'an account exists before the user created one' }
 foreach ($l in (Join-Path $Menu 'Fourth Discipline.lnk'), (Join-Path $Menu 'Stop Fourth Discipline.lnk'),
                (Join-Path $Menu 'Reset Fourth Discipline password.lnk'), $Startup) {
     if (-not (Test-Path $l)) { Fail "missing shortcut: $l" }
@@ -117,8 +116,26 @@ if ($r.StatusCode -ne 200) { Fail "GET /signin returned $($r.StatusCode) (sign-i
 $r = Get-Url '/api/connectors' -NoAuth
 if ($r.StatusCode -ne 401) { Fail "GET /api/connectors signed out returned $($r.StatusCode), expected 401" }
 
+Step 'Create the account in the app, on this computer (no setup code)'
+$out = & (Join-Path $App 'python\python.exe') (Join-Path $App 'launcher.py') 'reset-password'
+if ($LASTEXITCODE -eq 0) { Fail "reset-password with no account should refuse, said: $out" }
+$state = (Get-Url '/api/auth/state' -NoAuth).Content | ConvertFrom-Json
+if ($state.mode -ne 'setup' -or $state.codeRequired -ne $false) { Fail "auth state on this computer: mode '$($state.mode)', codeRequired '$($state.codeRequired)'" }
+# Through a proxy it isn't "this computer": the setup code is still required.
+$proxied = Invoke-WebRequest "http://127.0.0.1:$Port/api/auth/state" -Headers @{ 'X-Forwarded-For' = '203.0.113.9' } -SkipHttpErrorCheck
+if (($proxied.Content | ConvertFrom-Json).codeRequired -ne $true) { Fail 'a proxied request was treated as this computer' }
+$body = @{ username = 'ci'; password = 'first-password-1' } | ConvertTo-Json
+$r = Invoke-WebRequest "http://127.0.0.1:$Port/api/auth/setup" -Method Post -Body $body -ContentType 'application/json' `
+    -SessionVariable created -SkipHttpErrorCheck
+if ($r.StatusCode -ne 200) { Fail "creating the account returned $($r.StatusCode): $($r.Content)" }
+$script:Web = $created
+if ((Get-Url '/').StatusCode -ne 200) { Fail 'not signed in after creating the account' }
+$a = Account
+if ($a.username -ne 'ci' -or -not $a.password_hash) { Fail "account: user '$($a.username)', hash present: $([bool]$a.password_hash)" }
+$state = (Get-Url '/api/auth/state' -NoAuth).Content | ConvertFrom-Json
+if ($state.mode -ne 'signin') { Fail "after setup the state is '$($state.mode)', expected signin" }
+
 Step 'Reset password (what the Start menu shortcut runs), then sign in'
-# CI never saw the generated password (the wizard shows it on its last page), so set a known one.
 $out = & (Join-Path $App 'python\python.exe') (Join-Path $App 'launcher.py') 'reset-password'
 if ($LASTEXITCODE -ne 0) { Fail "reset-password failed: $out" }
 $reset = $out | ConvertFrom-Json
@@ -139,7 +156,7 @@ $exposed = @($listen | Where-Object { $_.LocalAddress -ne '127.0.0.1' })
 if ($exposed.Count -gt 0) { Fail "listening beyond loopback: $($exposed.LocalAddress -join ', ')" }
 $tz = & (Join-Path $App 'python\python.exe') -c "import sys; sys.path.insert(0, r'$App\app\vendor'); from zoneinfo import ZoneInfo; print(ZoneInfo('America/New_York'))"
 if ($tz -ne 'America/New_York') { Fail "bundled tzdata not usable: $tz" }
-Write-Host 'sign-in works, password hashed, loopback only, Windows update mode, tzdata OK'
+Write-Host 'account created in the app, reset and sign-in work, password hashed, loopback only, Windows update mode, tzdata OK'
 
 Step 'Update (reinstall) keeps data and account, restarts the server'
 $hash = (Account).password_hash

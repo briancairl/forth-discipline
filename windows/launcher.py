@@ -16,10 +16,10 @@ Data lives apart from the app, so reinstalling (updating) never touches it:
     launcher.py stop          stop it
     launcher.py status        print whether it's running
     launcher.py serve         run the server in this process (what `start` spawns)
-    launcher.py init-config --port P [--network] [--username U]
-                              new install: write config.json and create the
-                              sign-in account with a generated password
-                              (printed once). An update keeps both as they are.
+    launcher.py init-config --port P [--network]
+                              new install: write config.json. An update keeps
+                              it. The account is created in the app on first
+                              open (on this computer, no setup code needed).
     launcher.py reset-password
                               set a new generated password (signs out every
                               device) and show it
@@ -263,13 +263,14 @@ def cmd_status(_args):
 
 
 def cmd_init_config(args):
-    """New install: writes config.json and creates the sign-in account with a
-    generated password, printed once as JSON for the installer to show (only
-    its hash is stored, in secrets/auth.json). An update keeps the existing
-    config and account untouched."""
+    """New install: writes config.json and prints {"created": true, ...}. An
+    update keeps the existing config ("created": false). There's no account
+    yet on a new install: the app asks to create one the first time it's
+    opened, and needs no setup code on this computer."""
     app_modules()
     import auth
     path = config_path()
+    created = False
     if not os.path.exists(path):
         if not 1024 <= args.port <= 65535:
             print(json.dumps({"error": "port must be from 1024 to 65535"}))
@@ -285,17 +286,10 @@ def cmd_init_config(args):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
         os.replace(tmp, path)
+        created = True
     a = auth.Auth(auth_path())
-    out = {"created": False, "username": a.username(), "port": port()}
-    if not a.has_account():
-        try:
-            password = new_password()
-            out.update(created=True, username=a.set_password_locally(password, args.username),
-                       password=password)
-        except auth.AuthError as e:
-            print(json.dumps({"error": str(e)}))
-            return 2
-    print(json.dumps(out))
+    print(json.dumps({"created": created, "hasAccount": a.has_account(),
+                      "username": a.username(), "port": port()}))
     return 0
 
 
@@ -304,8 +298,17 @@ def cmd_reset_password(_args):
     signed-in device has to sign in again with it."""
     app_modules()
     import auth
+    a = auth.Auth(auth_path())
+    if not a.has_account():
+        text = (f"There's no account yet. Open Fourth Discipline (http://localhost:{port()}/) "
+                "and create one there: choose your username and password.")
+        if WINDOWS and sys.stdout is None:
+            message(text)
+        else:
+            print(json.dumps({"error": text}))
+        return 1
     password = new_password()
-    username = auth.Auth(auth_path()).set_password_locally(password)
+    username = a.set_password_locally(password)
     if WINDOWS and sys.stdout is None:
         message(f"Your new Fourth Discipline password:\n\n    Username:  {username}\n    Password:  {password}\n\n"
                 "Every device was signed out: sign in again with it. (Ctrl+C copies this message.)\n"
@@ -323,7 +326,6 @@ def main(argv=None):
     ic = sub.add_parser("init-config")
     ic.add_argument("--port", type=int, default=8081)
     ic.add_argument("--network", action="store_true", help="let other devices on the network connect")
-    ic.add_argument("--username", default="athlete")
     args = ap.parse_args(argv)
     handler = {"open": cmd_open, "start": cmd_start, "stop": cmd_stop, "status": cmd_status,
                "serve": cmd_serve, "init-config": cmd_init_config,

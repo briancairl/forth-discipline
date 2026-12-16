@@ -107,13 +107,13 @@ Releases are created with the workflow token, which doesn't trigger another run.
   `x64compatible`): per-user install, no admin (`PrivilegesRequired=lowest`). App in
   `%LOCALAPPDATA%\Programs\FourthDiscipline` (replaced wholesale on update via `[InstallDelete]`), data in
   `%LOCALAPPDATA%\FourthDiscipline\data` (`EB_DATA_DIR`, never touched by an update). Wizard pages for a new
-  install only: who can connect (`bind_address` 127.0.0.1 or 0.0.0.0), username, port. `launcher.py
-  init-config` writes config.json and creates the in-app sign-in account directly
-  (`auth.Auth.set_password_locally`, no setup code: pythonw has no terminal to show one) with a generated
-  password, printed once and shown on the last page; only its hash is stored. Start menu "Reset Fourth
-  Discipline password" runs `launcher.py reset-password` (new generated password, every device signed out,
-  shown in a dialog). Updates stop the running server first
-  (`PrepareToInstall`) and restart it if it was running. Silent install takes `/PORT= /NETWORK= /USERNAME=`.
+  install only: who can connect (`bind_address` 127.0.0.1 or 0.0.0.0) and port. `launcher.py
+  init-config` writes config.json only: **no account**. The browser opens on "Create your account",
+  which needs no setup code on this computer (see Auth; pythonw has no terminal to show one). Start
+  menu "Reset Fourth Discipline password" runs `launcher.py reset-password`
+  (`auth.Auth.set_password_locally`: new generated password, every device signed out, shown in a
+  dialog; with no account it says to create one in the app). Updates stop the running server first
+  (`PrepareToInstall`) and restart it if it was running. Silent install takes `/PORT= /NETWORK=`.
   Uninstall asks before deleting data (a silent uninstall keeps it). Keep the file ASCII-only (no BOM).
 - `windows/launcher.py` (stdlib; also runs on Linux for testing): `open` / `start` / `stop` / `status` /
   `serve` / `init-config` / `reset-password`. `serve` sets `EB_DATA_DIR`, `EB_UPDATE_MODE=windows`, `EB_APP_VERSION`, logs to
@@ -122,8 +122,9 @@ Releases are created with the workflow token, which doesn't trigger another run.
   pythonw (a stale pid can't kill another program). Dialogs only under pythonw, never under python.exe.
 - Server bits for it: `bind_address` in config.json (`get_bind_address()`), and `EB_UPDATE_MODE=windows`
   (Update card links to the latest release; `/api/update` answers 409; `/api/update/status` has `version`).
-- `windows/ci/smoke-test.ps1`: silent install, files/config/shortcuts, the account exists (hash only, no
-  plain text anywhere), signed out → redirect to /signin and 401 on the API, reset-password + cookie sign-in,
+- `windows/ci/smoke-test.ps1`: silent install, files/config/shortcuts, no account yet, signed out →
+  redirect to /signin and 401 on the API, account created via `/api/auth/setup` with no code (and the code
+  still required with a proxy header), reset-password + cookie sign-in (hash only, no plain text anywhere),
   loopback only, update keeps data and account (and the session) and restarts the server, stop, uninstall
   keeps data.
 
@@ -667,10 +668,17 @@ looking for the longest valid-JSON prefix) — keep it around.
   of the file can't be used to sign in. Cookie `fd_session`: HttpOnly, `SameSite=Lax`, `Secure` when
   the origin is https, 1 year. **Must stay Lax**: provider sign-ins come back to
   `/connect/<id>/callback` as cross-site navigations, and a Strict cookie would be dropped there.
-- No account yet = setup mode: `/signin` shows "Create your account", which needs the setup
-  code printed in the server's log (held in memory; a restart makes a new one). That stops
-  anyone else on the network from claiming the server first. `deploy.sh` repeats the code
-  when a deploy finishes with no account.
+- No account yet = setup mode: `/signin` shows "Create your account". From another device it
+  needs the setup code printed in the server's log (held in memory; a restart makes a new one),
+  which stops anyone else on the network from claiming the server first. `deploy.sh` repeats
+  the code when a deploy finishes with no account.
+- **This computer needs no code** (`Handler._is_local_request`): the peer is loopback, the `Host`
+  is `localhost`/`127.0.0.1`/`::1` (not a DNS name, so a DNS-rebinding page can't qualify), and
+  there's no `X-Forwarded-For`/`Forwarded`/`X-Real-IP` (a reverse proxy's requests also arrive
+  over loopback). `/api/auth/state` then answers `codeRequired: false` (only in setup mode) and
+  `signin.html` hides the code field; `create_account(require_code=False)`. The cross-site POST
+  check still applies. In Docker, requests come from the bridge, not loopback, so the code is
+  still asked for. The Windows app relies on this: its installer creates no account.
 - Without a session: `/api/*` gets 401 `{"signin": true}` with **no** `WWW-Authenticate`
   (which would bring the pop-up back), and page loads 302 to `/signin?next=<path>`
   (`auth.safe_next` keeps `next` on this server). A `window.fetch` wrapper at the top of

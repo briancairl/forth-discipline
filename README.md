@@ -20,10 +20,11 @@ page) and run it.
   code-signed): click **More info**, then **Run anyway**. Each release also
   has a `.sha256` file to check the download against.
 - The wizard asks who can open the app (**only this computer**, the default,
-  or also your phone on the same network), a username, and the port. It
-  creates your sign-in with a generated password and shows it at the end
-  (only a hash of it is stored). Change it in Setup → Account; forgot it?
-  Start menu → **Reset Fourth Discipline password** sets a new one.
+  or also your phone on the same network) and the port. When the app first
+  opens, it asks you to create your account: choose a username and password.
+  On this computer that needs no setup code. Change the password in Setup →
+  Account; forgot it? Start menu → **Reset Fourth Discipline password** sets
+  a new one and shows it.
 - It installs to `%LOCALAPPDATA%\Programs\FourthDiscipline`, with your data
   kept separately in `%LOCALAPPDATA%\FourthDiscipline\data`. It adds Start
   menu shortcuts (open, stop, data folder) and, if you leave it ticked,
@@ -69,15 +70,19 @@ if you haven't already. The app is then at `http://localhost:8081/`.
 
 ### Signing in
 
-The first time you open the app it asks you to create an account. Creating it
-takes a one-time **setup code** that only the server shows, so nobody else on
-your network can claim the server first. Find it in the server's output:
+The first time you open the app it asks you to create an account. On the
+computer running the server, at `http://localhost:<port>/`, that's all: choose a
+username and password. From any other device (or through a proxy), creating it
+also takes a one-time **setup code** that only the server shows, so nobody else
+on your network can claim the server first. Find it in the server's output:
 
 ```bash
 docker compose logs energy-balance | grep "setup code"
 ```
 
-(Running `python3 src/python/server.py` directly prints it in the terminal.)
+(Running `python3 src/python/server.py` directly prints it in the terminal.
+With Docker, even `localhost` reaches the server from outside its container, so
+it asks for the code there too.)
 After that, every device signs in with that username and password and stays
 signed in. **Setup → Account** lists the signed-in devices, signs them out, and
 changes the password. If you forget the password, reset the login and create

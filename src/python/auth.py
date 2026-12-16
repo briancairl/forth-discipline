@@ -8,9 +8,12 @@ Replaced HTTP Basic Auth, whose browser pop-up couldn't be styled, offered no
   only the token's SHA-256 is stored, so a copy of auth.json can't be used to
   sign in.
 - With no account yet, anyone who can reach the server could create one, so
-  creating it needs a setup code that only the server's terminal/log shows.
-  The code lives in memory: a restart prints a new one; creating the account
-  ends setup mode.
+  creating it from another device needs a setup code that only the server's
+  terminal/log shows. The code lives in memory: a restart prints a new one;
+  creating the account ends setup mode. The person at the server's own
+  computer (a loopback request to localhost, not via a proxy) needs no code:
+  they can already read the data, and a terminal may not be at hand (the
+  Windows app has none).
 - Failed sign-ins and setup-code guesses are rate limited per client address.
 - Forgot the password: `python3 src/python/server.py --reset-login` (or delete
   secrets/auth.json). The running server notices, prints a new setup code,
@@ -268,13 +271,15 @@ class Auth:
         return token
 
     # -- public operations; each returns a new session token where one starts.
-    def create_account(self, code, username, password, user_agent="", address=""):
+    def create_account(self, code, username, password, user_agent="", address="", require_code=True):
+        """require_code=False only for a request from the server's own
+        computer (see the module docstring); the server decides that."""
         self.limiter.check(address)
         with self._lock:
             if self._account():
                 raise AuthError("An account already exists. Sign in instead.", 409)
             expected = self.setup_code()
-            if not hmac.compare_digest(normalize_setup_code(code), normalize_setup_code(expected)):
+            if require_code and not hmac.compare_digest(normalize_setup_code(code), normalize_setup_code(expected)):
                 self.limiter.fail(address)
                 raise AuthError("That setup code isn't right. Use the code shown in the server's terminal or log.", 403)
             name = clean_username(username)

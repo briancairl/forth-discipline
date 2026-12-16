@@ -9,7 +9,9 @@
 ;   data  %LOCALAPPDATA%\FourthDiscipline\data       (never touched by an update)
 ;
 ; Silent install, as CI does it:
-;   FourthDiscipline-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /PORT=8081 /NETWORK=0 /USERNAME=athlete
+;   FourthDiscipline-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /PORT=8081 /NETWORK=0
+; There's no account until the user creates it in the app on first open
+; (from this computer the app asks for no setup code).
 ; A silent uninstall keeps the data.
 
 #ifndef AppVersion
@@ -87,10 +89,10 @@ Type: filesandordirs; Name: "{app}"
 [Code]
 var
   AccessPage: TInputOptionWizardPage;
-  LoginPage: TInputQueryWizardPage;
+  PortPage: TInputQueryWizardPage;
   WasRunning: Boolean;
-  NewLogin: Boolean;
-  LoginUser, LoginPassword, LoginPort: String;
+  HasAccount: Boolean;
+  AccountUser, AppPort: String;
 
 function DataDir(): String;
 begin
@@ -102,7 +104,7 @@ begin
   Result := DataDir() + '\configs\config.json';
 end;
 
-{ An update keeps its config and account: the access and sign-in pages are only for a new install. }
+{ An update keeps its config and account: the access and port pages are only for a new install. }
 function IsUpdate(): Boolean;
 begin
   Result := FileExists(ConfigFile());
@@ -139,17 +141,6 @@ begin
   end;
 end;
 
-function ValidUsername(const S: String): Boolean;
-var
-  I: Integer;
-begin
-  Result := (Length(S) >= 1) and (Length(S) <= 32);
-  for I := 1 to Length(S) do
-    if not (((S[I] >= 'a') and (S[I] <= 'z')) or ((S[I] >= 'A') and (S[I] <= 'Z')) or
-            ((S[I] >= '0') and (S[I] <= '9')) or (S[I] = '.') or (S[I] = '_') or (S[I] = '-')) then
-      Result := False;
-end;
-
 procedure InitializeWizard();
 begin
   AccessPage := CreateInputOptionPage(wpSelectTasks,
@@ -164,18 +155,16 @@ begin
   else
     AccessPage.SelectedValueIndex := 0;
 
-  LoginPage := CreateInputQueryPage(AccessPage.ID,
-    'Sign-in', 'Fourth Discipline asks you to sign in, so other people and programs can''t open it.',
-    'A password is generated for you and shown at the end. Your browser can remember it, and you can change it in the app.');
-  LoginPage.Add('Username:', False);
-  LoginPage.Add('Port (leave as is unless another program already uses it):', False);
-  LoginPage.Values[0] := ExpandConstant('{param:USERNAME|athlete}');
-  LoginPage.Values[1] := ExpandConstant('{param:PORT|8081}');
+  PortPage := CreateInputQueryPage(AccessPage.ID,
+    'Port', 'The address Fourth Discipline uses on this computer.',
+    'Leave this as it is unless another program already uses that port.');
+  PortPage.Add('Port:', False);
+  PortPage.Values[0] := ExpandConstant('{param:PORT|8081}');
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := ((PageID = AccessPage.ID) or (PageID = LoginPage.ID)) and IsUpdate();
+  Result := ((PageID = AccessPage.ID) or (PageID = PortPage.ID)) and IsUpdate();
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -183,15 +172,9 @@ var
   Port: Integer;
 begin
   Result := True;
-  if CurPageID = LoginPage.ID then
+  if CurPageID = PortPage.ID then
   begin
-    if not ValidUsername(Trim(LoginPage.Values[0])) then
-    begin
-      MsgBox('Use 1 to 32 letters, digits, dots, dashes or underscores for the username.', mbError, MB_OK);
-      Result := False;
-      Exit;
-    end;
-    Port := StrToIntDef(Trim(LoginPage.Values[1]), 0);
+    Port := StrToIntDef(Trim(PortPage.Values[0]), 0);
     if (Port < 1024) or (Port > 65535) then
     begin
       MsgBox('The port must be a number from 1024 to 65535.', mbError, MB_OK);
@@ -225,20 +208,21 @@ begin
   if CurStep <> ssPostInstall then Exit;
   SaveStringToFile(ExpandConstant('{app}\version.txt'), '{#AppVersion}', False);
 
-  Args := 'init-config --port ' + IntToStr(StrToIntDef(Trim(LoginPage.Values[1]), 8081)) +
-          ' --username ' + Trim(LoginPage.Values[0]);
+  Args := 'init-config --port ' + IntToStr(StrToIntDef(Trim(PortPage.Values[0]), 8081));
   if AccessPage.SelectedValueIndex = 1 then Args := Args + ' --network';
   Json := '';
   if ExecAndCaptureOutput(ExpandConstant('{app}\python\python.exe'),
        '"' + ExpandConstant('{app}\launcher.py') + '" ' + Args, ExpandConstant('{app}'),
        SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) and (GetArrayLength(Output.StdOut) > 0) then
     Json := Output.StdOut[0];
-  NewLogin := (JsonValue(Json, 'created') = 'true');
-  LoginUser := JsonValue(Json, 'username');
-  LoginPassword := JsonValue(Json, 'password');
-  LoginPort := JsonValue(Json, 'port');
-  if (ResultCode <> 0) or (LoginUser = '') then
+  HasAccount := (JsonValue(Json, 'hasAccount') = 'true');
+  AccountUser := JsonValue(Json, 'username');
+  AppPort := JsonValue(Json, 'port');
+  if (ResultCode <> 0) or (AppPort = '') then
+  begin
     Log('init-config failed (' + IntToStr(ResultCode) + '): ' + Json);
+    AppPort := IntToStr(StrToIntDef(Trim(PortPage.Values[0]), 8081));
+  end;
 
   { An update restarts a server that was running before it. }
   if WasRunning then
@@ -251,15 +235,14 @@ var
   Text: String;
 begin
   if CurPageID <> wpFinished then Exit;
-  Text := 'Fourth Discipline is installed. It opens in your browser at http://localhost:' + LoginPort + '/';
-  if NewLogin then
-    Text := Text + #13#10#13#10 + 'Your sign-in (write it down, or let your browser remember it):' + #13#10 +
-            '    Username:  ' + LoginUser + #13#10 +
-            '    Password:  ' + LoginPassword + #13#10#13#10 +
-            'Change it any time in Setup > Account. Forgot it? Start menu > Reset Fourth Discipline password.' + #13#10#13#10 +
-            'Next, connect your apps in Setup > Connected Apps.'
-  else if LoginUser <> '' then
-    Text := Text + #13#10#13#10 + 'Your data, sign-in (' + LoginUser + ') and connections were kept.';
+  Text := 'Fourth Discipline is installed. It opens in your browser at http://localhost:' + AppPort + '/';
+  if HasAccount then
+    Text := Text + #13#10#13#10 + 'Your data, sign-in (' + AccountUser + ') and connections were kept.'
+  else
+    Text := Text + #13#10#13#10 + 'When it opens, create your account: choose a username and a password ' +
+            '(at least 8 characters). Your browser can remember it. Forgot it later? ' +
+            'Start menu > Reset Fourth Discipline password.' + #13#10#13#10 +
+            'Then connect your apps in Setup > Connected Apps.';
   WizardForm.FinishedLabel.Caption := Text;
   WizardForm.FinishedLabel.AutoSize := True;
 end;
