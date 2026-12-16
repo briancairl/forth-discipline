@@ -246,12 +246,19 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   after the block or next week, whichever is later; N times, scale %, +% per repeat, quantize, optionally
   replacing planned sessions in the target weeks — on by default when copying Actual; optional per-sport
   scale % on top of the overall scale, `typeScalePct`, and per-sport +% per repeat that replaces the overall one
-  when filled in, `typeProgressPct`; weekdays kept), day limits (a max hours per weekday, saved on the profile as
-  `profile.designerDayLimits` = { weekday: "hours as typed" }, read by `getDayLimitsMin`; a day over its limit has
-  all its sessions scaled down by the same factor, rounded down — to the quantize step when that leaves something —
-  by `capDayDurations`; only the sessions being changed or pasted count toward a day. Applied by Scale / quantize
-  and Copy forward when their "cap" box is ticked (on by default, after scaling and quantizing), or alone from the
-  Day limits tab), templates (below), shift (the selected sessions a week earlier/later as a group, `designerShift`: planned
+  when filled in, `typeProgressPct`; weekdays kept), day limits (max hours per weekday, in total and per workout type, saved on the profile as
+  `profile.designerDayLimits` = { weekday: { all: "1.5", Run: "1", ... } } — hours as typed; an older plain string per
+  weekday is that day's total, read by `dayLimitsRawFor` / `getDayLimitsMin`; summarized by `fmtDayLimits`. Per-date
+  overrides live in `profile.designerDateLimits` = { "YYYY-MM-DD": { all, Run, ..., note } }: a date listed there uses
+  its own limits instead of its weekday's (all blank = no limits that day); new ones start from that weekday's limits.
+  `getDayLimitsMin` returns `{ weekly: { weekday: lim }, dates: { date: lim } }` (minutes) for `capDayDurations`. On a day
+  over a limit, `capDayDurations` first scales each workout type over its own limit down to fit, then the whole day
+  to fit its total, all sessions in a group by the same factor, rounded down — to the quantize step when that leaves
+  something; only the sessions passed in count toward a day. Applied by Scale / quantize, Copy forward and the
+  templates when their "cap" box is ticked (on by default, after scaling and quantizing), or from the Day limits tab
+  to either the whole plan from today (every planned occurrence from today through the last dated session, at least
+  12 weeks out, whatever the chart shows or selects — so limits can be applied after a plan is made) or the selected
+  sessions), templates (below), shift (the selected sessions a week earlier/later as a group, `designerShift`: planned
   sessions in the destination dates outside the selection that pass the filters are overwritten; recurring
   occurrences split out as singles; moved singles are detached from their plan; the selection moves with them),
   add repeating sessions between two dates (expanded into single
