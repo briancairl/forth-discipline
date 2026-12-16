@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Sign in · Fourth Discipline</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/favicon-32x32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#0F1416">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<!--
+  The app's own sign-in (see src/python/auth.py). Served by server.py at
+  /signin without a session, so it can't use app.js or the CDN React: plain
+  HTML + a little JS. Colors match index.html's theme variables.
+-->
+<style>
+  :root {
+    --ink: #0F1416; --panel: #161D20; --panel2: #1D262A; --line: #2A363B;
+    --paper: #EDE6D6; --cyan: #4FD1D9; --amber: #E8A33D; --coral: #E1604D; --dim: #7C8B8F;
+    color-scheme: dark;
+  }
+  :root[data-theme="light"] {
+    --ink: #EDE6D6; --panel: #FAF6EC; --panel2: #F2ECDC; --line: #D9CFB4;
+    --paper: #14181A; --cyan: #0E7C86; --amber: #B36E14; --coral: #C23F2D; --dim: #6B6357;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--ink); color: var(--paper);
+    font-family: 'Inter', system-ui, sans-serif; font-size: 14px;
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px 16px;
+  }
+  .wrap { width: 100%; max-width: 380px; }
+  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 22px; justify-content: center; }
+  .brand img { border-radius: 8px; display: block; }
+  .brand .name { font-family: 'Space Grotesk', system-ui, sans-serif; font-weight: 700; font-size: 20px; letter-spacing: -0.01em; }
+  .brand .tag { font-size: 11px; color: var(--dim); font-family: 'IBM Plex Mono', ui-monospace, monospace; margin-top: 1px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 24px 22px 22px; }
+  h1 { font-family: 'Space Grotesk', system-ui, sans-serif; font-weight: 600; font-size: 17px; margin: 0 0 6px; }
+  .lead { font-size: 12.5px; color: var(--dim); line-height: 1.5; margin: 0 0 18px; }
+  label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin: 14px 0 6px; font-weight: 600; }
+  .inp { width: 100%; background: var(--panel2); border: 1px solid var(--line); color: var(--paper); border-radius: 4px; padding: 10px 11px; font-size: 15px; font-family: 'IBM Plex Mono', ui-monospace, monospace; }
+  .inp:focus { outline: none; border-color: var(--cyan); }
+  .code { text-transform: uppercase; letter-spacing: 0.18em; font-size: 17px; text-align: center; }
+  .pw { position: relative; }
+  .pw .inp { padding-right: 58px; }
+  .pw button { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: none; color: var(--dim); font-size: 11.5px; cursor: pointer; padding: 6px; font-family: inherit; }
+  .hint { font-size: 11.5px; color: var(--dim); margin-top: 6px; line-height: 1.45; }
+  code { font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; background: var(--panel2); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+  .btn { width: 100%; margin-top: 22px; background: var(--cyan); color: var(--ink); border: none; padding: 12px 18px; border-radius: 4px; font-weight: 700; font-size: 14px; cursor: pointer; letter-spacing: 0.02em; font-family: inherit; }
+  .btn:disabled { opacity: 0.55; cursor: default; }
+  .error { display: none; margin-top: 16px; border: 1px solid var(--coral); background: rgba(225,96,77,0.08); border-radius: 4px; padding: 10px 12px; font-size: 12.5px; line-height: 1.45; }
+  .error.show { display: block; }
+  .foot { text-align: center; font-size: 11.5px; color: var(--dim); margin-top: 16px; line-height: 1.5; }
+  .foot code { display: inline-block; margin: 4px 0; white-space: nowrap; max-width: 100%; overflow-x: auto; vertical-align: middle; }
+  [hidden] { display: none !important; }
+</style>
+<script>
+  (function () {
+    const saved = localStorage.getItem("theme");
+    document.documentElement.dataset.theme = saved || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  })();
+</script>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <img src="/logo-header.png" alt="" width="36" height="36">
+    <div>
+      <div class="name">Fourth Discipline</div>
+      <div class="tag">swim · bike · run · fuel</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div id="loading" class="lead" style="margin:0">Loading…</div>
+
+    <form id="signin" hidden novalidate>
+      <h1>Sign in</h1>
+      <p class="lead">Sign in once on each device; it stays signed in.</p>
+      <label for="si-user">Username</label>
+      <input class="inp" id="si-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="si-pass">Password</label>
+      <div class="pw">
+        <input class="inp" id="si-pass" name="password" type="password" autocomplete="current-password" required>
+        <button type="button" data-toggle="si-pass">Show</button>
+      </div>
+      <button class="btn" type="submit">Sign in</button>
+      <div class="error" role="alert"></div>
+    </form>
+
+    <form id="setup" hidden novalidate>
+      <h1>Create your account</h1>
+      <p class="lead">This server has no account yet. Create the one you'll sign in with on every device.</p>
+      <label for="su-code">Setup code</label>
+      <input class="inp code" id="su-code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" required>
+      <div class="hint">Printed in the terminal where the server is running (or <code>docker compose logs</code>). It proves you're the one who started it.</div>
+      <label for="su-user">Username</label>
+      <input class="inp" id="su-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="su-pass">Password</label>
+      <div class="pw">
+        <input class="inp" id="su-pass" name="password" type="password" autocomplete="new-password" minlength="8" required>
+        <button type="button" data-toggle="su-pass">Show</button>
+      </div>
+      <div class="hint">At least 8 characters.</div>
+      <label for="su-pass2">Confirm password</label>
+      <input class="inp" id="su-pass2" type="password" autocomplete="new-password" required>
+      <button class="btn" type="submit">Create account</button>
+      <div class="error" role="alert"></div>
+    </form>
+  </div>
+  <div class="foot" id="foot" hidden>Forgot the password? On the server, run<br><code>python3 src/python/server.py --reset-login</code><br>then create the account again. Your data is kept.</div>
+</div>
+
+<script>
+  // Where to go after signing in: only a path on this server.
+  function nextUrl() {
+    const n = new URLSearchParams(location.search).get("next") || "/";
+    return n.startsWith("/") && !n.startsWith("//") && !n.startsWith("/\\") ? n : "/";
+  }
+
+  function showError(form, message) {
+    const el = form.querySelector(".error");
+    el.textContent = message;
+    el.classList.toggle("show", !!message);
+  }
+
+  async function post(url, body) {
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* empty body */ }
+    if (!res.ok) throw new Error(data.error || "Something went wrong (" + res.status + ").");
+    return data;
+  }
+
+  function wire(form, url, collect) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = form.querySelector(".btn");
+      const label = btn.textContent;
+      showError(form, "");
+      let body;
+      try { body = collect(); } catch (err) { return showError(form, err.message); }
+      btn.disabled = true;
+      btn.textContent = "One moment…";
+      try {
+        await post(url, body);
+        location.replace(nextUrl());
+      } catch (err) {
+        showError(form, err.message);
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    });
+  }
+
+  const $ = (id) => document.getElementById(id);
+  document.querySelectorAll("[data-toggle]").forEach((b) => b.addEventListener("click", () => {
+    const inp = $(b.dataset.toggle);
+    inp.type = inp.type === "password" ? "text" : "password";
+    b.textContent = inp.type === "password" ? "Show" : "Hide";
+  }));
+
+  wire($("signin"), "/api/auth/signin", () => {
+    if (!$("si-user").value.trim() || !$("si-pass").value) throw new Error("Enter your username and password.");
+    return { username: $("si-user").value, password: $("si-pass").value };
+  });
+  wire($("setup"), "/api/auth/setup", () => {
+    const code = $("su-code").value.trim(), user = $("su-user").value.trim(), pw = $("su-pass").value;
+    if (!code) throw new Error("Enter the setup code from the server's terminal.");
+    if (!user) throw new Error("Choose a username.");
+    if (pw.length < 8) throw new Error("Use at least 8 characters for the password.");
+    if (pw !== $("su-pass2").value) throw new Error("The two passwords don't match.");
+    return { code, username: user, password: pw };
+  });
+
+  fetch("/api/auth/state").then((r) => r.json()).then((s) => {
+    if (s.signedIn) return location.replace(nextUrl());
+    $("loading").hidden = true;
+    const form = $(s.mode === "setup" ? "setup" : "signin");
+    form.hidden = false;
+    $("foot").hidden = s.mode === "setup";
+    form.querySelector("input").focus();
+  }).catch(() => {
+    $("loading").textContent = "Can't reach the server. Check that it's running, then reload.";
+  });
+</script>
+</body>
+</html>

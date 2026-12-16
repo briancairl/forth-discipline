@@ -23,6 +23,29 @@ persist across restarts — same as running `python3 src/python/server.py`
 directly. Copy `configs/config.example.json` to `configs/config.json` first
 if you haven't already. The app is then at `http://localhost:8081/`.
 
+### Signing in
+
+The first time you open the app it asks you to create an account. Creating it
+takes a one-time **setup code** that only the server shows, so nobody else on
+your network can claim the server first. Find it in the server's output:
+
+```bash
+docker compose logs energy-balance | grep "setup code"
+```
+
+(Running `python3 src/python/server.py` directly prints it in the terminal.)
+After that, every device signs in with that username and password and stays
+signed in. **Setup → Account** lists the signed-in devices, signs them out, and
+changes the password. If you forget the password, reset the login and create
+the account again with the new setup code. Your data is kept:
+
+```bash
+docker compose exec energy-balance python3 src/python/server.py --reset-login
+```
+
+An install from before the in-app sign-in keeps its old username and password:
+on first start they move from `config.json` into the hashed account.
+
 ### Installing as a service (Linux)
 
 ```bash
