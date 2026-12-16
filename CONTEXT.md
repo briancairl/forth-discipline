@@ -248,7 +248,10 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   scale % on top of the overall scale, `typeScalePct`, and per-sport +% per repeat that replaces the overall one
   when filled in, `typeProgressPct`; weekdays kept), day limits (max hours per weekday, in total and per workout type, saved on the profile as
   `profile.designerDayLimits` = { weekday: { all: "1.5", Run: "1", ... } } — hours as typed; an older plain string per
-  weekday is that day's total, read by `dayLimitsRawFor` / `getDayLimitsMin`; summarized by `fmtDayLimits`. On a day
+  weekday is that day's total, read by `dayLimitsRawFor` / `getDayLimitsMin`; summarized by `fmtDayLimits`. Per-date
+  overrides live in `profile.designerDateLimits` = { "YYYY-MM-DD": { all, Run, ..., note } }: a date listed there uses
+  its own limits instead of its weekday's (all blank = no limits that day); new ones start from that weekday's limits.
+  `getDayLimitsMin` returns `{ weekly: { weekday: lim }, dates: { date: lim } }` (minutes) for `capDayDurations`. On a day
   over a limit, `capDayDurations` first scales each workout type over its own limit down to fit, then the whole day
   to fit its total, all sessions in a group by the same factor, rounded down — to the quantize step when that leaves
   something; only the sessions passed in count toward a day. Applied by Scale / quantize, Copy forward and the

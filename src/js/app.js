@@ -610,7 +610,7 @@
     const byDate = /* @__PURE__ */ new Map();
     items.forEach((it, i) => (byDate.get(it.date) || byDate.set(it.date, []).get(it.date)).push(i));
     for (const [date, idxs] of byDate) {
-      const lim = limits[weekdayOfKey(date)];
+      const lim = limits.dates && Object.prototype.hasOwnProperty.call(limits.dates, date) ? limits.dates[date] : (limits.weekly || {})[weekdayOfKey(date)];
       if (!lim) continue;
       for (const t of ACTIVITY_TYPES) if (lim[t]) shrink(idxs.filter((i) => typeOf(items[i]) === t), lim[t]);
       if (lim.all) shrink(idxs, lim.all);
@@ -622,27 +622,38 @@
     const v = raw && raw[d];
     return v && typeof v === "object" ? v : v != null && v !== "" ? { all: v } : {};
   }
+  function parseLimitRow(row) {
+    const lim = {};
+    for (const k of DAY_LIMIT_KEYS) {
+      const h = parseFloat(row && row[k]);
+      if (h > 0) lim[k] = Math.round(h * 60);
+    }
+    return lim;
+  }
   function getDayLimitsMin(profile) {
     const raw = profile && profile.designerDayLimits || {};
-    const out = {};
+    const weekly = {};
     for (let d = 0; d < 7; d++) {
-      const day = dayLimitsRawFor(raw, d);
-      const lim = {};
-      for (const k of DAY_LIMIT_KEYS) {
-        const h = parseFloat(day[k]);
-        if (h > 0) lim[k] = Math.round(h * 60);
-      }
-      if (Object.keys(lim).length) out[d] = lim;
+      const lim = parseLimitRow(dayLimitsRawFor(raw, d));
+      if (Object.keys(lim).length) weekly[d] = lim;
     }
-    return Object.keys(out).length ? out : null;
+    const dates = {};
+    for (const [date, row] of Object.entries(profile && profile.designerDateLimits || {})) dates[date] = parseLimitRow(row);
+    const any = Object.keys(weekly).length || Object.values(dates).some((l) => Object.keys(l).length);
+    return any ? { weekly, dates } : null;
+  }
+  function fmtLimitRow(lim) {
+    const types = ACTIVITY_TYPES.filter((t) => lim[t]).map((t) => `${t} ${fmtHours(lim[t])}`).join(", ");
+    if (!lim.all && !types) return "no limit";
+    return `${lim.all ? fmtHours(lim.all) : ""}${lim.all && types ? ` (${types})` : types}`;
   }
   function fmtDayLimits(limits, weekStart = 0) {
     if (!limits) return "";
-    return weekdayOrder(weekStart).filter((d) => limits[d]).map((d) => {
-      const lim = limits[d];
-      const types = ACTIVITY_TYPES.filter((t) => lim[t]).map((t) => `${t} ${fmtHours(lim[t])}`).join(", ");
-      return `${WEEKDAY_LABELS[d]} ${lim.all ? fmtHours(lim.all) : ""}${lim.all && types ? ` (${types})` : types}`;
-    }).join(" \xB7 ");
+    const weekly = limits.weekly || {};
+    const parts = weekdayOrder(weekStart).filter((d) => weekly[d]).map((d) => `${WEEKDAY_LABELS[d]} ${fmtLimitRow(weekly[d])}`);
+    const n = Object.keys(limits.dates || {}).length;
+    if (n) parts.push(`${n} date override${n === 1 ? "" : "s"}`);
+    return parts.join(" \xB7 ");
   }
   function finishPlan(plan, { quantStep = 0, quantMode = "nearest", dayLimits = null } = {}) {
     let out = quantStep ? plan.map((p) => ({ ...p, durationMin: quantizeMinutes(p.durationMin, quantStep, quantMode) })) : plan;
@@ -5309,6 +5320,22 @@
       const all = p && p.designerDayLimits || {};
       return { ...p, designerDayLimits: { ...all, [d]: { ...dayLimitsRawFor(all, d), [key]: v } } };
     });
+    const dateLimitsRaw = profile && profile.designerDateLimits || {};
+    const overrideDates = Object.keys(dateLimitsRaw).sort();
+    const setDateLimits = (fn) => setProfile((p) => ({ ...p, designerDateLimits: fn({ ...p && p.designerDateLimits || {} }) }));
+    const setDateLimit = (date, key, v) => setDateLimits((m) => ({ ...m, [date]: { ...m[date] || {}, [key]: v } }));
+    const removeDateLimit = (date) => setDateLimits((m) => {
+      delete m[date];
+      return m;
+    });
+    const [newOverrideDate, setNewOverrideDate] = useState("");
+    function addDateLimit() {
+      const date = newOverrideDate;
+      if (!date || dateLimitsRaw[date]) return;
+      const base = dayLimitsRawFor(dayLimitsRaw, weekdayOfKey(date));
+      setDateLimits((m) => ({ ...m, [date]: Object.fromEntries(DAY_LIMIT_KEYS.filter((k) => base[k]).map((k) => [k, base[k]])) }));
+      setNewOverrideDate("");
+    }
     const capByKey = (list, durOf, step) => {
       const capped = capDayDurations(list.map((o) => ({ date: o.date, durationMin: durOf(o), activityType: o.activityType })), dayLimits, step);
       return new Map(list.map((o, i) => [o.key, capped[i]]));
@@ -5602,7 +5629,7 @@
           }
         ));
       }));
-    })))), dayLimits && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, marginBottom: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, fmtDayLimits(dayLimits, ws)), /* @__PURE__ */ React.createElement(
+    })))), dayLimits && Object.keys(dayLimits.weekly).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, marginBottom: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, fmtDayLimits({ weekly: dayLimits.weekly }, ws)), /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -5610,7 +5637,72 @@
         onClick: () => setProfile((p) => ({ ...p, designerDayLimits: {} })),
         style: { padding: "5px 10px", fontSize: 12 }
       },
-      "Clear all"
+      "Clear weekdays"
+    )), /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Date overrides"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 8, lineHeight: 1.5 } }, "A date here uses its own limits instead of its weekday's \u2014 tighter (travel, a work trip) or looser (a big day on a usually short weekday). Leave every box blank for no limits that day. New overrides start from that weekday's limits."), overrideDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto", marginBottom: 8 } }, /* @__PURE__ */ React.createElement("table", { style: { borderCollapse: "collapse", fontSize: 11.5 } }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null), DAY_LIMIT_KEYS.map((k) => /* @__PURE__ */ React.createElement("th", { key: k, style: { padding: "0 3px 4px", fontWeight: 600, color: dim, textAlign: "left", whiteSpace: "nowrap" } }, k === "all" ? "Total" : k === "Strength" ? "Str." : k)), /* @__PURE__ */ React.createElement("th", { style: { padding: "0 3px 4px", fontWeight: 600, color: dim, textAlign: "left" } }, "Note"))), /* @__PURE__ */ React.createElement("tbody", null, overrideDates.map((date) => {
+      var _a;
+      const row = dateLimitsRaw[date] || {};
+      const past = date < todayKey;
+      return /* @__PURE__ */ React.createElement("tr", { key: date, style: { opacity: past ? 0.5 : 1 } }, /* @__PURE__ */ React.createElement("td", { style: { padding: "2px 6px 2px 0", fontWeight: 600, whiteSpace: "nowrap", fontFamily: mono }, title: past ? "In the past" : void 0 }, /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          className: "btn-ghost",
+          onClick: () => removeDateLimit(date),
+          "aria-label": `Remove the ${date} override`,
+          title: "Remove",
+          style: { padding: "4px 5px", display: "flex" }
+        },
+        /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 11, color: coral })
+      ), WEEKDAY_LABELS[weekdayOfKey(date)], " ", fmtWeekKey(date, date.slice(0, 4) !== todayKey.slice(0, 4)))), DAY_LIMIT_KEYS.map((k) => {
+        var _a2;
+        return /* @__PURE__ */ React.createElement("td", { key: k, style: { padding: 2 } }, /* @__PURE__ */ React.createElement(
+          "input",
+          {
+            className: "inp",
+            type: "number",
+            min: "0",
+            step: "0.25",
+            value: (_a2 = row[k]) != null ? _a2 : "",
+            placeholder: "\u2014",
+            "aria-label": `${date} ${k === "all" ? "total" : k} max hours`,
+            onChange: (e) => setDateLimit(date, k, e.target.value),
+            style: { padding: "5px 5px", fontSize: 12.5, width: k === "all" ? 54 : 48, fontWeight: k === "all" ? 700 : 400 }
+          }
+        ));
+      }), /* @__PURE__ */ React.createElement("td", { style: { padding: 2 } }, /* @__PURE__ */ React.createElement(
+        "input",
+        {
+          className: "inp",
+          value: (_a = row.note) != null ? _a : "",
+          placeholder: "note",
+          "aria-label": `${date} note`,
+          onChange: (e) => setDateLimit(date, "note", e.target.value),
+          style: { padding: "5px 6px", fontSize: 12.5, width: 90 }
+        }
+      )));
+    })))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 14 } }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: newOverrideDate, onChange: (e) => setNewOverrideDate(e.target.value), "aria-label": "Override date", style: { width: "auto" } }), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        className: "btn-ghost",
+        disabled: !newOverrideDate || !!dateLimitsRaw[newOverrideDate],
+        onClick: addDateLimit,
+        style: { padding: "7px 11px", fontSize: 12, display: "inline-flex", alignItems: "center", gap: 6, opacity: newOverrideDate && !dateLimitsRaw[newOverrideDate] ? 1 : 0.5 }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 12, color: paper }),
+      " Add override"
+    ), newOverrideDate && dateLimitsRaw[newOverrideDate] && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, "That date already has one."), overrideDates.some((d) => d < todayKey) && /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        className: "btn-ghost",
+        onClick: () => setDateLimits((m) => {
+          for (const d of Object.keys(m)) if (d < todayKey) delete m[d];
+          return m;
+        }),
+        style: { padding: "7px 11px", fontSize: 12 }
+      },
+      "Remove past"
     )), /* @__PURE__ */ React.createElement("div", { role: "radiogroup", "aria-label": "Apply limits to", style: { display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim, marginRight: 4 } }, "Apply to:"), [["plan", `Whole plan from today (to ${fmtWeekKey(planTo, true)})`], ["selection", "Selected sessions"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
       "button",
       {
