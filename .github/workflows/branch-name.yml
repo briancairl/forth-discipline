@@ -1,0 +1,21 @@
+name: Branch name
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Branch follows feat/<name>
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check branch name
+        env:
+          # Passed via env, never interpolated into the script: branch names are
+          # untrusted input.
+          BRANCH: ${{ github.head_ref }}
+        run: scripts/check_branch_name.sh "$BRANCH"

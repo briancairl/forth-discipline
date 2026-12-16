@@ -669,6 +669,14 @@ without waiting ~30s for the background poll): `python3 src/python/sync_schedule
 automatic import to work — it's a convenience for testing/forcing, not the primary mechanism
 anymore.
 
+## Branch naming
+
+Branches are named `feat/<feature-dependent-name>`: lowercase kebab-case describing the
+change (`feat/designer-day-limits`). The `Branch name` workflow
+(`.github/workflows/branch-name.yml`) fails pull requests from any other branch name;
+`scripts/check_branch_name.sh [branch]` runs the same check locally. Branches created
+before this rule (`claude/<random-words>`) are not renamed retroactively.
+
 ## If you're picking this up cold
 
 1. Read `src/js/app-source.jsx` — it's commented at the point of most decisions above.
