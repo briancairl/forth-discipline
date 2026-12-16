@@ -10,11 +10,17 @@
 # in the `energy-balance-data` volume. That volume is `external`, so
 # `docker compose down -v` can't delete it; only
 # `docker volume rm energy-balance-data` can.
-name: energy-balance
+#
+# `deploy.sh --instance NAME` installs a second copy from this same file: its
+# .env sets EB_PROJECT / EB_VOLUME / EB_IMAGE (energy-balance-NAME,
+# energy-balance-NAME-data, energy-balance:NAME-app), so the two never share
+# a container, a volume or an image tag. Without them, the defaults below are
+# the original names.
+name: ${EB_PROJECT:-energy-balance}
 
 services:
   energy-balance:
-    image: energy-balance:app
+    image: ${EB_IMAGE:-energy-balance:app}
     environment:
       EB_DATA_DIR: /data
       EB_UPDATE_MODE: remote
@@ -22,7 +28,7 @@ services:
       - "${EB_PORT:-8081}:${EB_PORT:-8081}"
       - "${EB_TLS_PORT:-8082}:${EB_TLS_PORT:-8082}"
     volumes:
-      - energy-balance-data:/data
+      - data:/data
       # Lets `tailscale cert`/`status` in the container use THIS host's
       # tailscaled (see ../docker-compose.yml). Harmless if the host has no
       # Tailscale — Docker just creates an empty directory.
@@ -30,5 +36,6 @@ services:
     restart: unless-stopped
 
 volumes:
-  energy-balance-data:
+  data:
     external: true
+    name: ${EB_VOLUME:-energy-balance-data}

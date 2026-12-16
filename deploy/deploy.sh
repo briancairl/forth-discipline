@@ -18,6 +18,19 @@
 # compose file goes on the remote; default ~/energy-balance), --platform
 # linux/arm64 etc. (default: detected from the remote's `uname -m`).
 #
+# A second, separate copy of the app on the same host (e.g. for a friend):
+#
+#   deploy/deploy.sh --instance NAME --port 8083 user@host   first install
+#   deploy/deploy.sh --instance NAME user@host               update it
+#   (and --status / --backup / --rollback / --config-set with --instance NAME)
+#
+#   Each instance has its own compose project, data volume, image tags and
+#   ports, so it can never touch the default install's data, or another
+#   instance's. A new instance starts EMPTY (its own login, no connections):
+#   this machine's data is never copied into it, and --force-data is refused.
+#   --port P publishes HTTP on P and HTTPS on P+1 (first install only).
+#   Use `local` as the host to deploy onto this machine itself, without ssh.
+#
 # How the data is handled:
 #   * The app image (`app` stage of the Dockerfile) is code only.
 #   * The remote keeps config.json, schedule_sources/, secrets/ and caches/
@@ -38,23 +51,20 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VOLUME="energy-balance-data"
-IMG_APP="energy-balance:app"            # what the remote runs
-IMG_PREV="energy-balance:previous"      # what it ran before (for --rollback)
-IMG_SHIP_APP="energy-balance:deploy-app"
-IMG_SHIP_SEED="energy-balance:deploy-seed"
 
 log()  { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^# How the data is handled/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 ACTION=deploy
 FORCE_DATA=0
 YES=0
-REMOTE_DIR='~/energy-balance'
+REMOTE_DIR=""
 PLATFORM=""
 HOST=""
+INSTANCE=""
+PORT=""
 CONFIG_SET=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -66,6 +76,8 @@ while [ $# -gt 0 ]; do
     --config-set) shift; ACTION=config; CONFIG_SET+=("${1:?--config-set needs KEY=VALUE}") ;;
     --remote-dir) shift; REMOTE_DIR="${1:?--remote-dir needs a value}" ;;
     --platform)   shift; PLATFORM="${1:?--platform needs a value}" ;;
+    --instance)   shift; INSTANCE="${1:?--instance needs a name}" ;;
+    --port)       shift; PORT="${1:?--port needs a number}" ;;
     -h|--help)    usage; exit 0 ;;
     -*)           usage >&2; die "unknown option: $1" ;;
     *)            [ -z "$HOST" ] || die "only one host, got '$HOST' and '$1'"; HOST="$1" ;;
@@ -73,7 +85,42 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$HOST" ] || { usage >&2; die "missing user@host"; }
+
+# --- which install: the default one, or a named instance ---------------------
+# Everything that could collide between two installs on one host is derived
+# from the instance name: compose project, data volume, image tags, and the
+# remote directory. The default install keeps its original names.
+if [ -n "$INSTANCE" ]; then
+  [[ "$INSTANCE" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "--instance: use lowercase letters, digits and dashes (e.g. friend)"
+  [ "$INSTANCE" != default ] || die "--instance default is the install without --instance; leave the option out"
+  PROJECT="energy-balance-$INSTANCE"
+  TAG_PREFIX="$INSTANCE-"
+else
+  PROJECT="energy-balance"
+  TAG_PREFIX=""
+fi
+VOLUME="$PROJECT-data"
+IMG_APP="energy-balance:${TAG_PREFIX}app"            # what the remote runs
+IMG_PREV="energy-balance:${TAG_PREFIX}previous"      # what it ran before (for --rollback)
+IMG_TMP="energy-balance:${TAG_PREFIX}rollback-tmp"
+IMG_SHIP_APP="energy-balance:${TAG_PREFIX}deploy-app"
+IMG_SHIP_SEED="energy-balance:${TAG_PREFIX}deploy-seed"
+[ -n "$REMOTE_DIR" ] || REMOTE_DIR="~/$PROJECT"
 case "$REMOTE_DIR" in *[[:space:]\'\"\;\&\|\$\`]*) die "--remote-dir must be a plain path" ;; esac
+
+if [ -n "$PORT" ]; then
+  [ -n "$INSTANCE" ] || die "--port is for a new --instance (the default install takes its ports from your config.json)"
+  [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65534 ] || die "--port must be a number from 1024 to 65534"
+fi
+if [ -n "$INSTANCE" ] && [ "$FORCE_DATA" -eq 1 ]; then
+  die "--force-data copies THIS machine's data and secrets; it's refused with --instance (an instance starts empty)"
+fi
+
+LOCAL=0
+[ "$HOST" = local ] && LOCAL=1
+TARGET="$HOST"; [ "$LOCAL" -eq 1 ] && TARGET="this machine"
+INSTANCE_ARG="${INSTANCE:+--instance $INSTANCE }"   # for the hints this script prints
+[ -n "$INSTANCE" ] && TARGET="$TARGET (instance $INSTANCE)"
 
 # --- ssh: one multiplexed connection for every remote step -------------------
 WORK="$(mktemp -d)"
@@ -84,15 +131,20 @@ cleanup() {
   # The seed image holds this machine's secrets — never leave it lying around
   # (on either end; the remote copy is removed right after seeding).
   if [ "$SEED_BUILT" -eq 1 ]; then docker rmi "$IMG_SHIP_SEED" >/dev/null 2>&1 || true; fi
-  "${SSH[@]}" -O exit "$HOST" >/dev/null 2>&1 || true
+  [ "$LOCAL" -eq 1 ] || "${SSH[@]}" -O exit "$HOST" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-rsh() { "${SSH[@]}" "$HOST" "$@"; }
-
-log "Connecting to $HOST"
-rsh true || die "cannot ssh to $HOST"
+# Runs a command on the target: over ssh, or here for `local`.
+if [ "$LOCAL" -eq 1 ]; then
+  rsh() { bash -c "$*"; }
+  log "Using this machine (no ssh)"
+else
+  rsh() { "${SSH[@]}" "$HOST" "$@"; }
+  log "Connecting to $HOST"
+  rsh true || die "cannot ssh to $HOST"
+fi
 
 if rsh 'docker info >/dev/null 2>&1'; then
   RD="docker"
@@ -140,14 +192,18 @@ report_https() {
       printf '%s' "$logs" | grep -qE "$done_re" && break
       printf '%s' "$logs" | grep -q 'Setting up HTTPS' || break
       if [ "$waited" -eq 0 ]; then
-        log "Waiting for $HOST's HTTPS certificate (a machine's first one can take a few minutes)…"
+        log "Waiting for $TARGET's HTTPS certificate (a machine's first one can take a few minutes)…"
         waited=1
       fi
     fi
     sleep 2
   done
   if [ -z "$logs" ]; then
-    warn "no startup output from the server yet — check: ssh $HOST 'cd $REMOTE_DIR && docker compose logs'"
+    if [ "$LOCAL" -eq 1 ]; then
+      warn "no startup output from the server yet — check: cd $REMOTE_DIR && docker compose logs"
+    else
+      warn "no startup output from the server yet — check: ssh $HOST 'cd $REMOTE_DIR && docker compose logs'"
+    fi
     return
   fi
   if printf '%s' "$logs" | grep -q 'HTTPS (real, trusted cert)'; then
@@ -156,33 +212,33 @@ report_https() {
     return
   fi
   if ! printf '%s' "$logs" | grep -qE 'Setting up HTTPS|tls_enabled is true'; then
-    warn "HTTPS is OFF on $HOST (tls_enabled is false in its config.json), so it's plain HTTP only."
+    warn "HTTPS is OFF on $TARGET (tls_enabled is false in its config.json), so it's plain HTTP only."
     warn "  Browsers will say 'not secure' and phones set to HTTPS-only won't load it. Turn it on with:"
-    warn "    deploy/deploy.sh --config-set tls_enabled=true $HOST"
+    warn "    deploy/deploy.sh $INSTANCE_ARG--config-set tls_enabled=true $HOST"
     return
   fi
   if ! printf '%s' "$logs" | grep -qE "$done_re"; then
-    warn "HTTPS isn't up on $HOST yet — still waiting for its certificate (HTTP works meanwhile)."
-    warn "  Check again in a few minutes with: deploy/deploy.sh --status $HOST"
+    warn "HTTPS isn't up on $TARGET yet — still waiting for its certificate (HTTP works meanwhile)."
+    warn "  Check again in a few minutes with: deploy/deploy.sh $INSTANCE_ARG--status $HOST"
     return
   fi
-  warn "HTTPS failed to start on $HOST, so it's plain HTTP only (the server retries every 5 minutes). It said:"
+  warn "HTTPS failed to start on $TARGET, so it's plain HTTP only (the server retries every 5 minutes). It said:"
   printf '%s\n' "$logs" | { grep -E 'tailscale|tls_hostname|HTTPS|TLS|certificate|Retrying' || true; } | sed 's/^/      /' >&2
   if ! rsh 'test -S /var/run/tailscale/tailscaled.sock'; then
-    warn "  $HOST has no Tailscale daemon socket at /var/run/tailscale/tailscaled.sock."
+    warn "  $TARGET has no Tailscale daemon socket at /var/run/tailscale/tailscaled.sock."
     warn "  Install Tailscale there (https://tailscale.com/download/linux), run 'sudo tailscale up',"
-    warn "  then: deploy/deploy.sh --config-set tls_enabled=true $HOST   (restarts the app)"
+    warn "  then: deploy/deploy.sh $INSTANCE_ARG--config-set tls_enabled=true $HOST   (restarts the app)"
   fi
   local pinned
   pinned="$(printf '%s' "$logs" | sed -n 's/.*Setting up HTTPS for \(.*\) (from tls_hostname in config.json).*/\1/p' | tail -1)"
   if [ -n "$pinned" ]; then
     warn "  config.json pins tls_hostname='$pinned'. Tailscale only issues a cert for the machine's own"
     warn "  name, so if that's another machine's, let it auto-detect with:"
-    warn "    deploy/deploy.sh --config-set tls_hostname= $HOST"
+    warn "    deploy/deploy.sh $INSTANCE_ARG--config-set tls_hostname= $HOST"
   else
     local name
     name="$(printf '%s' "$logs" | sed -n 's/.*Setting up HTTPS for \(.*\) (auto-detected).*/\1/p' | tail -1)"
-    warn "  To see what Tailscale itself says, run this ON $HOST (it can take a minute or two):"
+    warn "  To see what Tailscale itself says, run this ON $TARGET (it can take a minute or two):"
     warn "    sudo tailscale cert --cert-file /tmp/eb.crt --key-file /tmp/eb.key ${name:-<its-name>.ts.net}"
   fi
 }
@@ -195,7 +251,7 @@ if [ "$ACTION" = status ]; then
     echo "app image:  not deployed"
   fi
   remote_has_image "$IMG_PREV" && rsh "$RD image inspect $IMG_PREV --format 'previous:   {{index .Config.Labels \"org.energy-balance.revision\"}}'"
-  rsh "$RD ps -a --filter label=com.docker.compose.project=energy-balance --format 'container:  {{.Names}} {{.Status}}'" || true
+  rsh "$RD ps -a --filter label=com.docker.compose.project=$PROJECT --format 'container:  {{.Names}} {{.Status}}'" || true
   set +e; marker="$(remote_data_state)"; rc=$?; set -e
   case $rc in
     0) echo "data:       initialized — $marker" ;;
@@ -207,19 +263,19 @@ if [ "$ACTION" = status ]; then
 fi
 
 if [ "$ACTION" = backup ]; then
-  remote_has_volume && remote_has_image "$IMG_APP" || die "$HOST has no deployed data to back up"
+  remote_has_volume && remote_has_image "$IMG_APP" || die "$TARGET has no deployed data to back up"
   mkdir -p "$APP_DIR/backups"
-  out="$APP_DIR/backups/$(printf '%s' "$HOST" | tr -c 'A-Za-z0-9._-' '_')-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
-  log "Downloading $HOST's data volume"
+  out="$APP_DIR/backups/$(printf '%s' "$HOST${INSTANCE:+-$INSTANCE}" | tr -c 'A-Za-z0-9._-' '_')-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+  log "Downloading $TARGET's data volume"
   ( umask 077; rsh "$RD run --rm -v $VOLUME:/data:ro --entrypoint tar $IMG_APP -czf - -C /data --exclude=./.backups ." > "$out" )
   log "Saved $out ($(du -h "$out" | cut -f1)) — contains secrets, keep it private"
   exit 0
 fi
 
 if [ "$ACTION" = rollback ]; then
-  remote_has_image "$IMG_PREV" || die "$HOST has no previous app image to roll back to"
+  remote_has_image "$IMG_PREV" || die "$TARGET has no previous app image to roll back to"
   log "Swapping the current and previous app images"
-  rsh "$RD tag $IMG_APP energy-balance:rollback-tmp && $RD tag $IMG_PREV $IMG_APP && $RD tag energy-balance:rollback-tmp $IMG_PREV && $RD rmi energy-balance:rollback-tmp >/dev/null"
+  rsh "$RD tag $IMG_APP $IMG_TMP && $RD tag $IMG_PREV $IMG_APP && $RD tag $IMG_TMP $IMG_PREV && $RD rmi $IMG_TMP >/dev/null"
   since="$(rsh 'date -u +%Y-%m-%dT%H:%M:%SZ')"
   rsh "$RCOMPOSE up -d --remove-orphans"
   log "Rolled back (run --rollback again to undo). Data was not touched."
@@ -228,9 +284,9 @@ if [ "$ACTION" = rollback ]; then
 fi
 
 if [ "$ACTION" = config ]; then
-  remote_has_volume && remote_has_image "$IMG_APP" || die "$HOST has nothing deployed yet"
+  remote_has_volume && remote_has_image "$IMG_APP" || die "$TARGET has nothing deployed yet"
   rsh "$RD run --rm --entrypoint test $IMG_APP -f /app/deploy/config_set.py" \
-    || die "$HOST's app image predates --config-set; deploy once (deploy/deploy.sh $HOST), then retry"
+    || die "$TARGET's app image predates --config-set; deploy once (deploy/deploy.sh $INSTANCE_ARG$HOST), then retry"
   changes="$(python3 - "${CONFIG_SET[@]}" <<'PY'
 import json, sys
 out = {}
@@ -245,7 +301,7 @@ for arg in sys.argv[1:]:
 print(json.dumps(out))
 PY
 )"
-  log "Updating config.json on $HOST (previous copy kept as config.json.bak-*)"
+  log "Updating config.json on $TARGET (previous copy kept as config.json.bak-*)"
   rsh "$RCOMPOSE stop >/dev/null 2>&1 || true"
   printf '%s' "$changes" | rsh "$RD run --rm -i -v $VOLUME:/data --entrypoint python3 $IMG_APP /app/deploy/config_set.py" \
     || { rsh "$RCOMPOSE up -d >/dev/null 2>&1"; die "could not update config.json (app restarted unchanged)"; }
@@ -276,6 +332,13 @@ if [ "$FORCE_DATA" -eq 1 ]; then
   fi
 elif [ "$DATA_STATE" -eq 0 ]; then
   log "Remote data is initialized — shipping the app only, data stays as is"
+  [ -z "$PORT" ] || warn "--port only applies to a new instance; to change its ports use --config-set port=N tls_port=N+1"
+elif [ -n "$INSTANCE" ]; then
+  # A new instance starts empty: only a fresh config.json (its own ports and
+  # login) is seeded. Never this machine's data.
+  [ -n "$PORT" ] || die "new instance '$INSTANCE': pass --port (e.g. --port 8083 for HTTP 8083, HTTPS 8084)"
+  log "Instance '$INSTANCE' has no data yet — it will start empty (ports $PORT and $((PORT + 1)))"
+  SEED=1
 elif [ "$DATA_STATE" -eq 1 ]; then
   log "Remote has no data yet — it will be initialized from this machine"
   SEED=1
@@ -283,6 +346,34 @@ else
   # seed-data.sh (without --force) refuses if it finds data, so this is safe.
   log "Can't tell whether the remote volume holds data — shipping seed data; it's only used if the volume is empty"
   SEED=1
+fi
+
+# A new instance's ports must not be published by any other container there
+# (e.g. the default install's 8081/8082).
+if [ -n "$INSTANCE" ] && [ -n "$PORT" ] && [ "$DATA_STATE" -ne 0 ]; then
+  published="$(rsh "$RD ps --format '{{.Label \"com.docker.compose.project\"}}|{{.Ports}}'" || true)"
+  listening="$(rsh "ss -ltnH 2>/dev/null" || true)"   # e.g. server.py run directly (if `ss` exists)
+  taken="$(python3 - "$PROJECT" "$published" "$listening" <<'PY'
+import re, sys
+me, published, listening = sys.argv[1:4]
+ports = set()
+for line in published.splitlines():
+    project, _, mappings = line.partition("|")
+    if project == me:
+        continue
+    # "0.0.0.0:8081-8082->8081-8082/tcp, [::]:8083->8083/tcp": host side is before "->"
+    for lo, hi in re.findall(r":(\d+)(?:-(\d+))?->", mappings):
+        ports.update(range(int(lo), int(hi or lo) + 1))
+for line in listening.splitlines():
+    fields = line.split()
+    if len(fields) >= 4 and re.search(r":(\d+)$", fields[3]):
+        ports.add(int(re.search(r":(\d+)$", fields[3]).group(1)))
+print("\n".join(map(str, sorted(ports))))
+PY
+)"
+  for p in "$PORT" "$((PORT + 1))"; do
+    printf '%s\n' "$taken" | grep -qx "$p" && die "port $p is already in use on ${TARGET% (instance*} (by another container or program); pick another --port"
+  done
 fi
 
 # --- build --------------------------------------------------------------------
@@ -314,7 +405,36 @@ log "Building the app image for $PLATFORM ($REVISION)"
 "${BUILD[@]}" --platform "$PLATFORM" --target app "${LABELS[@]}" -t "$IMG_SHIP_APP" "$APP_DIR"
 SHIP=("$IMG_SHIP_APP")
 
-if [ "$SEED" -eq 1 ]; then
+NEW_LOGIN=""
+if [ "$SEED" -eq 1 ] && [ -n "$INSTANCE" ]; then
+  STAGE="$WORK/seed"
+  mkdir -p "$STAGE/configs" "$STAGE/caches" "$STAGE/secrets"
+  log "Staging a fresh, empty config for instance '$INSTANCE' (none of this machine's data)"
+  NEW_LOGIN="$(python3 - "$STAGE" "$INSTANCE" "$PORT" "$(hostname)" "$REVISION" <<'PY'
+import json, os, secrets, sys
+from datetime import datetime, timezone
+stage, name, port, host, rev = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+password = secrets.token_urlsafe(12)
+cfg = {"port": port, "tls_port": port + 1, "tls_enabled": True, "tls_hostname": "",
+       "access_username": name, "access_password": password}
+path = os.path.join(stage, "configs", "config.json")
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(cfg, f, indent=2)
+with open(os.path.join(stage, ".eb-seed-info"), "w") as f:
+    json.dump({"instance": name, "fresh": True, "created_from": host, "revision": rev,
+               "seeded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+               "files": ["configs/config.json"]}, f)
+print(f"{name} {password}")
+PY
+)"
+  log "Building the seed image (app + a fresh config)"
+  SEED_BUILT=1
+  "${BUILD[@]}" --platform "$PLATFORM" --target seed --build-context "seeddata=$STAGE" \
+    "${LABELS[@]}" -t "$IMG_SHIP_SEED" "$APP_DIR"
+  rm -rf "$STAGE"
+  SHIP+=("$IMG_SHIP_SEED")
+elif [ "$SEED" -eq 1 ]; then
   [ -f "$APP_DIR/configs/config.json" ] || die "configs/config.json is missing here — nothing to initialize the remote with"
   STAGE="$WORK/seed"
   mkdir -p "$STAGE/configs" "$STAGE/caches"
@@ -365,16 +485,20 @@ PY
 fi
 
 # --- ship ---------------------------------------------------------------------
-log "Sending ${SHIP[*]} to $HOST"
-# Saved together, the seed image's shared app layers only travel once.
-if command -v pv >/dev/null 2>&1; then
-  docker save "${SHIP[@]}" | gzip -1 | pv | rsh "gunzip | $RD load -q"
+if [ "$LOCAL" -eq 1 ]; then
+  :  # built straight into this machine's Docker; nothing to send
 else
-  docker save "${SHIP[@]}" | gzip -1 | rsh "gunzip | $RD load -q"
+  log "Sending ${SHIP[*]} to $HOST"
+  # Saved together, the seed image's shared app layers only travel once.
+  if command -v pv >/dev/null 2>&1; then
+    docker save "${SHIP[@]}" | gzip -1 | pv | rsh "gunzip | $RD load -q"
+  else
+    docker save "${SHIP[@]}" | gzip -1 | rsh "gunzip | $RD load -q"
+  fi
 fi
 
 # --- install on the remote ---------------------------------------------------
-log "Setting up $REMOTE_DIR on $HOST"
+log "Setting up $REMOTE_DIR on $TARGET"
 rsh "mkdir -p $REMOTE_DIR && cat > $REMOTE_DIR/docker-compose.yml" < "$APP_DIR/deploy/docker-compose.remote.yml"
 rsh "$RD volume create $VOLUME >/dev/null"
 
@@ -391,6 +515,7 @@ if [ "$SEED" -eq 1 ]; then
   rc=$?
   set -e
   rsh "$RD rmi $IMG_SHIP_SEED >/dev/null 2>&1 || true"   # the seed layer held secrets; it's in the volume now
+  [ "$LOCAL" -eq 1 ] && SEED_BUILT=0                          # (locally, that was the same image)
   case $rc in
     0) ;;
     3) log "Kept the remote's existing data" ;;
@@ -411,6 +536,8 @@ t = int(c.get(\"tls_port\") or p + 1)
 print(\"EB_PORT=%d\" % p)
 print(\"EB_TLS_PORT=%d\" % t)
 ' > $REMOTE_DIR/.env"
+# Which project, volume and image this directory's compose file runs.
+rsh "printf 'EB_PROJECT=%s\nEB_VOLUME=%s\nEB_IMAGE=%s\n' $PROJECT $VOLUME $IMG_APP >> $REMOTE_DIR/.env"
 
 since="$(rsh 'date -u +%Y-%m-%dT%H:%M:%SZ')"
 log "Starting the app"
@@ -423,8 +550,16 @@ rsh "systemctl is-enabled docker >/dev/null 2>&1" \
 
 report_https "$since"
 port="$(rsh "sed -n 's/^EB_PORT=//p' $REMOTE_DIR/.env")"
+if [ "$LOCAL" -eq 1 ]; then web_host=localhost; else web_host="${HOST#*@}"; fi
 if [ -n "$HTTPS_URL" ]; then
-  log "Done — $REVISION is running on $HOST. Open $HTTPS_URL (plain HTTP is also on port ${port:-8081})"
+  log "Done — $REVISION is running on $TARGET. Open $HTTPS_URL (plain HTTP is also on port ${port:-8081})"
 else
-  log "Done — $REVISION is running on $HOST at http://${HOST#*@}:${port:-8081}/ (HTTP only, see above)"
+  log "Done — $REVISION is running on $TARGET at http://$web_host:${port:-8081}/ (HTTP only, see above)"
+fi
+if [ -n "$NEW_LOGIN" ]; then
+  echo
+  echo "  Login for instance '$INSTANCE' (shown once; it's in that instance's config.json):"
+  echo "    username: ${NEW_LOGIN% *}"
+  echo "    password: ${NEW_LOGIN#* }"
+  echo "  It starts with no data and no connected apps: they set those up in Setup → Connected Apps."
 fi
