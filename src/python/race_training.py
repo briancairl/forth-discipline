@@ -209,7 +209,8 @@ def wls_predictive(xs, ys, ws):
 
     def se_at(x0):
         return math.sqrt(max(0.0, sigma2 * infl * (1.0 / n + (x0 - mx) ** 2 / sxx)))
-    return {"a": a, "b": b, "mx": mx, "sxx": sxx, "sigma": math.sqrt(sigma2), "nEff": n_eff,
+    return {"a": a, "b": b, "mx": mx, "sxx": sxx, "sigma": math.sqrt(sigma2), "nEff": n_eff, "n": n,
+            "s2Infl": sigma2 * infl,
             "r2": 1 - sse / sst if sst > 0 else 0.0, "seAt": se_at,
             "slopeSe": math.sqrt(sigma2 * infl / sxx), "xMin": min(xs), "xMax": max(xs)}
 
@@ -611,7 +612,11 @@ def fit_session_costs(activities, weight_kg, max_hr=None, today=None, prev=None)
             "intensityProxy": "single rate" if disc == "Strength" else "average HR / max HR",
             "fit": ({"intercept": round(fit["a"], 1), "slopePerHrPct": round(fit["b"] / 100, 2),
                      "slopeSE": round(fit["slopeSe"] / 100, 2), "r2": round(fit["r2"], 3),
-                     "hrPctRange": [round(fit["xMin"] * 100), round(fit["xMax"] * 100)]} if fit else None),
+                     "hrPctRange": [round(fit["xMin"] * 100), round(fit["xMax"] * 100)],
+                     # Prediction SE at any HR fraction x (kcal/h), for pricing one
+                     # workout at its own average HR: sqrt(s2 * (1/n + (x - mx)^2 / sxx)).
+                     "pred": {"mx": round(fit["mx"], 5), "sxx": round(fit["sxx"], 6),
+                              "s2": round(fit["s2Infl"], 2), "n": fit["n"]}} if fit else None),
             "fitNote": fit_note,
         }
     swim = [a for a in activities if a["disc"] == "Swim" and a["kcal"] and a["hours"] * 3600 >= MIN_ACTIVITY_SEC]

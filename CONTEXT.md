@@ -311,7 +311,7 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
 - Log: manual macros, weight, CSV import. The stored nutrition / training / weight
   logs live behind the "Stored data…" button (a modal with one tab each). The training tab is
   read-only: every cached Strava + intervals.icu activity, with intervals.icu rows on Strava days dimmed
-  (the model ignores them there).
+  (the model ignores them there). A kcal with `*` is a manual override (set from the Schedule calendar).
 - Schedule: the calendar has two views (per-browser `localStorage` key `schedule-view`): **Month** (default;
   4-week grid from this Sunday) and **Week** (one Sunday–Saturday week as a column of day rows, all as tall as
   the week's busiest day; sessions stack vertically with the matched actual beside each, like the grid; the list
@@ -326,6 +326,20 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   under 700px, except in Week view). The full Races / Single / Recurring lists live behind "All sessions & races".
   The calendar's Add offers only Single session and Race: repeating sessions are added from the Designer
   (existing recurring entries can still be edited/deleted here).
+  Clicking a **matched** actual chip (one paired with a planned session, auto or by hand; not an extra)
+  opens `ActivityKcalOverrideEditor`: the workout's calories burned, one field per recording for a multi-part
+  match, the device's figure, and up to two estimates, each with "Use this":
+  - **Personal** (`rtActivityKcalEstimate`, Race Training Mode on with a calibration, ≥6 sessions of the type):
+    the type's HR line (`sessionCost[type].fit`: intercept + slopePerHrPct · HR%) at the workout's own average
+    HR ÷ that sport's max HR, when inside the fitted HR range ± 4%; ± from `fit.pred` (prediction SE of the
+    line, so the typical cost at that HR, not the single workout); "still learning" above 10% relative SE.
+    Outside the range or with no line: the rate of the zone the HR falls in. Strength: its single rate.
+  - **Generic** (`hrKcalEstimate`, Keytel et al. 2005: avg HR, moving time, sex, age, weight logged that day).
+  Time in zone / HR streams would not help: on a straight line, pricing every second sums to pricing the
+  average. They'd only matter if the cost model became non-linear in HR.
+  Feedback: an override taken from the personal line goes back into the next fit as a point on that line,
+  which slightly overstates its precision; with dozens of sessions per type the effect is small.
+  See "Manual calories per activity" below.
 - Designer (`TrainingDesignerTab`): bulk editing of planned sessions. A stacked bar chart of weekly volume
   (hours per activity type, `ACTIVITY_COLORS`, Sun–Sat weeks, stored durations) over 8–52 weeks,
   source switchable between Planned and Actual (synced activities, read-only, from `getActivityLibrary`).
@@ -403,6 +417,15 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   `skipDates`, honoured by `getScheduledSessionsForDate` and by `schedule_sync.covered_by_existing`.
 
 ## Data model — things that aren't obvious from a schema alone
+
+### Manual calories per activity (`activity-kcal-overrides`)
+`{ "strava-123": 640, "intervals-i456": 410 }`, written only through `POST /api/activity/kcal-override`
+(`{activityKey, kcal}`; `kcal: null` clears) from the Schedule calendar's matched chips. An override replaces
+the device's figure **everywhere**, in both models: `getActivityLibrary` (calendar, learned matched rates,
+`stackOnActuals` pairing, designer), `dailyRows` (`effectiveActivityKcal`, Strava and intervals.icu),
+Race Training's fit (`race_training._record`, `fit_empirical_relation`) and the expenditure audit. Saving a
+field blank or equal to the device's figure clears it. An overridden activity stays in the library even at
+0 kcal so it can be reset. Loaded at startup with the other store keys.
 
 ### Nutrition is dual-source, not a flat value
 Each date in the `nutrition-log` store key is `{ manual: {...} | null, macrosfirst: {...} | null }`.
@@ -510,8 +533,8 @@ history and just persist as entered.
 `src/python/expenditure_audit.py` (stdlib, CLI + `GET /api/expenditure/audit?days=56`, read-only) measures
 what the athlete burns outside logged workouts instead of assuming it:
 observed TDEE = mean logged intake − 7700 × (RTS-smoothed trend-weight change) / days; non-exercise =
-TDEE − device workout kcal (counted exactly like the standard (non-Race-Training) `dailyRows` path: Strava `calories` → kJ
-fallback, else intervals.icu). That non-exercise figure (BMR + TEF + NEAT + EPOC + logging bias) is compared
+TDEE − device workout kcal (counted exactly like the standard (non-Race-Training) `dailyRows` path: manual
+override → Strava `calories` → kJ fallback, else intervals.icu). That non-exercise figure (BMR + TEF + NEAT + EPOC + logging bias) is compared
 with the app's `baseline + EPOC + fatigue buffer`, and the suggested `neatFactor` / `neatOffset` is the one
 that closes the gap with EPOC sensitivity and the fatigue buffer left as they are. Uncertainty = smoother level
 SD at both ends + a ±0.25 kg water/glycogen floor + 600 kcal per unlogged day. Also reports rolling 14-day
@@ -526,8 +549,8 @@ Replaced IronMan mode (December 2026). A layer on top of the core model that *le
 own numbers from logged activities, food and weigh-ins, and uses each one only once it's accurate.
 **Off = byte-for-byte the standard behavior.** Verified by rendering Dashboard / Schedule / Log against
 `main`'s compiled app.js with the same store: identical text and identical API requests. Everything is
-gated on `rtModel(profile, rtCal)` (null with the mode off), and the calibration/overrides are only
-fetched while the mode is on.
+gated on `rtModel(profile, rtCal)` (null with the mode off), and the calibration is only
+fetched while the mode is on. (Manual activity calories are not part of the mode: they apply with it off too.)
 
 **Migration from IronMan mode.** `migrateIronmanProfile()` maps `ironmanMode` → `raceTrainingMode`,
 `imGutCarbGPerH` → `rtGutCarbGPerH`, `imLightDayMaxKcal` → `rtLightDayMaxKcal` on load (old keys dropped
@@ -587,7 +610,7 @@ activities by id after each re-fit (never replacing them).
   get `rtCal`; the day tooltip says how many sessions used personal rates). With the mode on, the session editor's
   zone picker shows kcal/h per zone for the chosen sport as planned sessions are costed (`zoneBurnRates`; bold =
   personal, `*` = standard) and the session's estimate.
-- While `rtActive` (= `status.active`): Strava kcal respects `activity-kcal-overrides`; demand =
+- While `rtActive` (= `status.active`): demand =
   `neat·BMR + k·sessionKcal` (the EPOC column shows `(k−1)·sessionKcal`, fatigue buffer 0, both inside the
   fit); the **training-day floor** — on any day with session kcal, `carbDrivenTarget = max(…, demand)`, except
   a light training day (≤ `profile.rtLightDayMaxKcal`, default 500, never a pre-/race-loading day;

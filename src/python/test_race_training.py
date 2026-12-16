@@ -136,6 +136,21 @@ class SessionCost(unittest.TestCase):
         self.assertTrue(all(ride["kcalPerHourByZone"][z] <= ride["kcalPerHourByZone"][z + 1] for z in range(1, 5)))
         self.assertEqual(ride["maxHr"]["source"], "profile")
 
+    def test_prediction_terms_reproduce_the_fit(self):
+        # The stored line + prediction terms price a workout at any HR (the
+        # Schedule's calories editor uses them): at Ride zone 3's reference HR
+        # they must give the fit's own value and SE.
+        import math
+        ride = self._fit(_hr_store())["Ride"]
+        f, p = ride["fit"], ride["fit"]["pred"]
+        x = ic.HR_ZONE_REF[3]
+        rate = f["intercept"] + f["slopePerHrPct"] * x * 100
+        se = math.sqrt(p["s2"] * (1 / p["n"] + (x - p["mx"]) ** 2 / p["sxx"]))
+        self.assertAlmostEqual(rate, 1200 * x - 120, delta=25)
+        self.assertGreater(se, 0)
+        self.assertLess(se / rate, ic.COST_REL_SE_READY)
+        self.assertEqual(p["n"], ride["nWithHr"])
+
     def test_ready_cells_and_extrapolation(self):
         costs = self._fit(_hr_store())
         ride = costs["Ride"]

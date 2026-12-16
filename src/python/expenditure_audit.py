@@ -76,7 +76,17 @@ def epoc_factor_for(intensity):
     return 0.05
 
 
-def strava_kcal(a):
+def _override(overrides, provider, a):
+    """The athlete's manual kcal for this activity (store key
+    activity-kcal-overrides, keyed "<provider>-<id>"), or None."""
+    v = ic.fnum((overrides or {}).get(f"{provider}-{a.get('id')}"))
+    return v if v is not None and v >= 0 else None
+
+
+def strava_kcal(a, overrides=None):
+    ov = _override(overrides, "strava", a)
+    if ov is not None:
+        return ov
     c = ic.fnum(a.get("calories"))
     if c and c > 0:
         return c
@@ -91,7 +101,10 @@ def strava_intensity(a):
     return 0.7
 
 
-def intervals_kcal(a):
+def intervals_kcal(a, overrides=None):
+    ov = _override(overrides, "intervals", a)
+    if ov is not None:
+        return ov
     c = ic.fnum(a.get("calories"))
     if c and c > 0:
         return c
@@ -117,7 +130,7 @@ def _act_date(a):
 
 def build_days(store, start, end, trend_by_date):
     """One row per day: logged intake, exercise kcal exactly as the app's
-    standard (non-Race-Training) path counts it (Strava > intervals.icu fallback), the app's
+    standard (non-Race-Training) path counts it (manual override > Strava > intervals.icu fallback), the app's
     EPOC and fatigue-buffer kcal, BMR at the smoothed weight, and whether
     the day's training data is actually known (synced) or a gap."""
     p = store.get("profile") or {}
@@ -129,6 +142,7 @@ def build_days(store, start, end, trend_by_date):
     nut = store.get("nutrition-log") or {}
     sc = store.get("strava-cache") or {}
     icc = store.get("intervals-cache") or {}
+    overrides = store.get("activity-kcal-overrides") or {}
     strava_by, icu_by = {}, {}
     for a in sc.get("activities") or []:
         strava_by.setdefault(_act_date(a), []).append(a)
@@ -156,14 +170,14 @@ def build_days(store, start, end, trend_by_date):
         if strava_by.get(k):
             src = "strava"
             for a in strava_by[k]:
-                kc = strava_kcal(a)
+                kc = strava_kcal(a, overrides)
                 ex += kc
                 epoc += kc * epoc_factor_for(strava_intensity(a)) * epoc_sens
                 hours += (ic.fnum(a.get("moving_time"), 0) or 0) / 3600.0
         elif icu_by.get(k):
             src = "intervals"
             for a in icu_by[k]:
-                kc = intervals_kcal(a)
+                kc = intervals_kcal(a, overrides)
                 ex += kc
                 epoc += kc * epoc_factor_for(intervals_intensity(a)) * epoc_sens
                 hours += (ic.fnum(a.get("moving_time"), 0) or 0) / 3600.0

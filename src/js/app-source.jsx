@@ -248,6 +248,19 @@ async function apiSetScheduleMatchOverride(date, plannedKey, actualKey) {
   if (!res.ok) throw new Error(data.error || `Save failed (${res.status}).`);
   return data;
 }
+// Manual calories-burned figure for one synced activity ("strava-123" /
+// "intervals-i456"), used everywhere in place of the device's estimate;
+// kcal null clears it.
+async function apiSetActivityKcalOverride(activityKey, kcal) {
+  const res = await fetchWithRetry("/api/activity/kcal-override", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ activityKey, kcal }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Save failed (${res.status}).`);
+  return data;
+}
 async function apiSaveWeightDay(date, kg) {
   const res = await fetchWithRetry(`/api/weight/day?date=${date}`, {
     method: "POST",
@@ -300,6 +313,32 @@ function stravaActivityKcal(act) {
   if (typeof act.calories === "number" && act.calories > 0) return act.calories;
   if (typeof act.kilojoules === "number") return act.kilojoules / 4.184 / 0.24;
   return 0;
+}
+// The athlete's manual calories for an activity (store key
+// `activity-kcal-overrides`, keyed `${provider}-${id}`), or null when the
+// device's figure stands. Set from a matched workout on the Schedule calendar.
+function kcalOverrideFor(kcalOverrides, provider, act) {
+  const ov = kcalOverrides && kcalOverrides[`${provider}-${act.id}`];
+  return typeof ov === "number" && ov >= 0 ? ov : null;
+}
+// Calories from average heart rate: Keytel et al. (2005), "Prediction of
+// energy expenditure from heart rate monitoring during submaximal exercise"
+// (gross kcal, like device figures). Needs the athlete's sex, age and weight;
+// null when any input is missing or the HR is implausible.
+function hrKcalEstimate(avgHr, durationMin, sex, weightKg, age) {
+  if (!(avgHr >= 60 && avgHr <= 230) || !(durationMin > 0) || !(weightKg > 0) || !(age > 0)) return null;
+  const kjPerMin = sex === "female"
+    ? -20.4022 + 0.4472 * avgHr - 0.1263 * weightKg + 0.074 * age
+    : -55.0969 + 0.6309 * avgHr + 0.1988 * weightKg + 0.2017 * age;
+  const kcal = (kjPerMin / 4.184) * durationMin;
+  return kcal > 0 ? Math.round(kcal) : null;
+}
+// What every consumer counts for a synced activity: the override if there is
+// one, else the device's calories (kJ / joules fallback).
+function effectiveActivityKcal(provider, act, kcalOverrides) {
+  const ov = kcalOverrideFor(kcalOverrides, provider, act);
+  if (ov !== null) return ov;
+  return provider === "strava" ? stravaActivityKcal(act) : activityKcal(act);
 }
 function intensityFactor(act) {
   if (typeof act.icu_intensity === "number") return act.icu_intensity;
@@ -429,7 +468,7 @@ function localStartSec(startDateLocal) {
   const m = /^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(startDateLocal || "");
   return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0)) : null;
 }
-function getActivityLibrary(stravaData, intervalsData) {
+function getActivityLibrary(stravaData, intervalsData, kcalOverrides) {
   const byDateStrava = {};
   for (const a of stravaData.activities) {
     const d = (a.start_date_local || "").slice(0, 10);
@@ -451,9 +490,13 @@ function getActivityLibrary(stravaData, intervalsData) {
       ? stravaActs.map((a) => ({ provider: "strava", raw: a }))
       : (byDateIntervals[d] || []).map((a) => ({ provider: "intervals", raw: a }));
     for (const { provider, raw: a } of acts) {
-      const kcal = provider === "strava" ? stravaActivityKcal(a) : activityKcal(a);
+      const deviceKcal = provider === "strava" ? stravaActivityKcal(a) : activityKcal(a);
+      const override = kcalOverrideFor(kcalOverrides, provider, a);
+      const kcal = override !== null ? override : deviceKcal;
       const durationMin = Math.round((a.moving_time || 0) / 60);
-      if (!kcal || !durationMin) continue;
+      // An overridden activity stays even at 0 kcal, so its chip (and the
+      // override editor) doesn't vanish from the calendar.
+      if (!durationMin || (!kcal && override === null)) continue;
       const IF = provider === "strava" ? stravaIntensityFactor(a) : intensityFactor(a);
       out.push({
         key: `${provider}-${a.id}`,
@@ -471,6 +514,9 @@ function getActivityLibrary(stravaData, intervalsData) {
         startSec: localStartSec(a.start_date_local),
         elapsedSec: a.elapsed_time || a.moving_time || 0,
         kcal: Math.round(kcal),
+        kcalOverridden: override !== null,
+        deviceKcal: Math.round(deviceKcal),
+        avgHr: typeof a.average_heartrate === "number" && a.average_heartrate > 0 ? a.average_heartrate : null,
         intensityFactor: IF,
         zone: nearestZone(IF),
       });
@@ -1115,8 +1161,8 @@ const MATCHED_KCAL_LOOKBACK_DAYS = 120;
 // nothing about this athlete), less specific than sourceActivity (which is
 // one hand-picked real session, not an average) — so it's checked after
 // sourceActivity but before falling back to the MET table.
-function buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrides) {
-  const activityLibrary = getActivityLibrary(stravaData, intervalsData);
+function buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrides, kcalOverrides) {
+  const activityLibrary = getActivityLibrary(stravaData, intervalsData, kcalOverrides);
   const byDate = {};
   for (const a of activityLibrary) (byDate[a.date] || (byDate[a.date] = [])).push(a);
 
@@ -1451,6 +1497,55 @@ function rtCell(rt, activityType, zone) {
   const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
   return c && rate > 0 ? { rate, ready: !!c.ready, relSe: c.relSe, reason: c.reason } : null;
 }
+// One synced workout priced with the athlete's own Race Training calibration
+// (`rt` = rtModel(...)): the type's HR line (kcal/h = intercept + slope · HR%)
+// at the workout's own average HR, when that HR lies within the HR range the
+// line was fitted on (± 4%, as the fit's own extrapolation rule); otherwise the
+// rate of the zone that HR falls in. Strength has one rate and needs no HR.
+// Returns { kcal, se, relSe, accurate, hrPct, maxHrBpm, zone, source } or null.
+// Pricing each second of a HR stream on a straight line gives the same total
+// as pricing the average, so time-in-zone wouldn't change this.
+const RT_HR_ZONE_UPPER = [0.60, 0.70, 0.80, 0.90]; // race_training.HR_ZONE_UPPER
+const RT_COST_REL_SE_READY = 0.10;                // race_training.COST_REL_SE_READY
+const RT_COST_MIN_SESSIONS = 6;                   // race_training.COST_MIN_SESSIONS
+function rtActivityKcalEstimate(rt, activityType, avgHr, durationMin) {
+  if (!rt || !rt.cal || !(durationMin > 0)) return null;
+  const type = normalizeActivityType(activityType);
+  const d = rt.cal.sessionCost[type];
+  // Too few sessions of this type to say anything personal yet.
+  if (!d || !(d.n >= RT_COST_MIN_SESSIONS)) return null;
+  const hours = durationMin / 60;
+  const cellAt = (z, source, extra = {}) => {
+    const c = (d.zones || {})[z];
+    const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
+    if (!c || !(rate > 0) || c.source === "MET (no data)") return null;
+    const se = typeof c.se === "number" ? c.se * hours : null;
+    return { kcal: Math.round(rate * hours), se: se !== null ? Math.round(se) : null, relSe: c.relSe ?? null,
+      accurate: !!c.ready, zone: z, source, ...extra };
+  };
+  if (type === "Strength") return cellAt(2, "your Strength rate");
+  const maxHrBpm = d.maxHr && parseFloat(d.maxHr.bpm);
+  if (!(avgHr > 0) || !(maxHrBpm > 0)) return null;
+  const x = avgHr / maxHrBpm;
+  if (x < 0.35 || x > 1.05) return null; // same glitch rule as the fit
+  const hrPct = Math.round(x * 100);
+  let zone = 5;
+  for (let i = 0; i < RT_HR_ZONE_UPPER.length; i++) if (x < RT_HR_ZONE_UPPER[i]) { zone = i + 1; break; }
+  const f = d.fit;
+  if (f && Array.isArray(f.hrPctRange) && x * 100 >= f.hrPctRange[0] - 4 && x * 100 <= f.hrPctRange[1] + 4) {
+    const rate = f.intercept + f.slopePerHrPct * x * 100;
+    if (rate > 0) {
+      const p = f.pred;
+      const seRate = p && p.n > 0 && p.sxx > 0 ? Math.sqrt(Math.max(0, p.s2 * (1 / p.n + (x - p.mx) ** 2 / p.sxx))) : null;
+      // Calibrations fitted before `pred` existed: the zone cell's accuracy stands in.
+      const cell = (d.zones || {})[zone] || {};
+      const relSe = seRate !== null ? seRate / rate : (cell.relSe ?? null);
+      return { kcal: Math.round(rate * hours), se: relSe !== null ? Math.round(relSe * rate * hours) : null, relSe,
+        accurate: relSe !== null && relSe <= RT_COST_REL_SE_READY, zone, hrPct, maxHrBpm, source: `your ${type} heart-rate line` };
+    }
+  }
+  return cellAt(zone, `your ${type} zone ${zone} rate`, { hrPct, maxHrBpm });
+}
 // Personalized kcal for one planned session, or null when its type/zone
 // cell isn't accurate yet — the caller then uses the standard
 // estimatePlannedKcal. A session modeled on a picked actual activity
@@ -1510,16 +1605,6 @@ function rtInterp(anchors, x) {
 }
 function rtCarbGPerKgForLoad(sessionKcal) {
   return rtInterp(RT_CARB_LOAD_ANCHORS, Math.max(0, sessionKcal || 0));
-}
-// Strava calories with the athlete's manual activity-kcal-overrides applied
-// (only while the mode is active — the fit itself uses the overrides, the
-// standard model has never consulted that key).
-function rtStravaKcal(act, kcalOverrides) {
-  const ov = kcalOverrides && kcalOverrides[`strava-${act.id}`];
-  if (typeof ov === "number" && ov >= 0) return ov;
-  return (typeof act.calories === "number" && act.calories > 0)
-    ? act.calories
-    : (typeof act.kilojoules === "number" ? act.kilojoules / 4.184 / 0.24 : 0);
 }
 
 // ---------- effort shapes + fueling minimums ----------
@@ -1766,6 +1851,11 @@ function App() {
   // { 'YYYY-MM-DD': { [plannedMatchKey]: actualKey | null } } — manual
   // corrections to the Schedule tab's auto planned-vs-actual matching.
   const [matchOverrides, setMatchOverrides] = useState({});
+  // The athlete's manual calories for synced activities (store key
+  // `activity-kcal-overrides`, { "strava-123": 640 }), edited from a matched
+  // workout on the Schedule calendar. Used everywhere an activity's kcal is
+  // counted, in place of the device's figure.
+  const [kcalOverrides, setKcalOverrides] = useState({});
   // Recurring: { id, kind: "recurring", activityType, zone, durationMin, daysOfWeek, startDate, endDate, notes }
   // Single:    { id, kind: "single", activityType, zone, durationMin, date, notes } — one-off, non-repeating
   // Race:      { id, kind: "race", activityType, zone, durationMin, raceDate, carbLoadDays, notes }
@@ -1798,11 +1888,8 @@ function App() {
   const [macrosfirstPushRequest, setMacrosfirstPushRequest] = useState(0);
 
   // Race Training Mode: the fitted personal models (store key
-  // `race-training-calibration`) and the athlete's manual per-activity kcal
-  // corrections. Only fetched while the mode is on, so with it off the app's
-  // requests are exactly as before.
+  // `race-training-calibration`). Only fetched while the mode is on.
   const [rtCal, setRtCal] = useState(null);
-  const [kcalOverrides, setKcalOverrides] = useState({});
   const [rtCalibrating, setRtCalibrating] = useState(false);
   const [rtCalError, setRtCalError] = useState(null);
   const [rtProjection, setRtProjection] = useState(null);
@@ -1810,12 +1897,13 @@ function App() {
 
   useEffect(() => {
     (async () => {
-      const [p, n, w, sched, matchOv, cached, stravaCached, mfLastSync] = await Promise.all([
+      const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync] = await Promise.all([
         storageGet("profile", null),
         storageGet("nutrition-log", {}),
         storageGet("weight-log", {}),
         storageGet("training-schedule", []),
         storageGet("schedule-match-overrides", {}),
+        storageGet("activity-kcal-overrides", {}),
         storageGet("intervals-cache", null),
         storageGet("strava-cache", null),
         storageGet("macrosfirst-last-auto-sync", null),
@@ -1826,6 +1914,7 @@ function App() {
       // schedule is saved.
       setSchedule(sched.map((e) => (e.activityType && !ACTIVITY_TYPES.includes(e.activityType) ? { ...e, activityType: "Other" } : e)));
       setMatchOverrides(matchOv);
+      setKcalOverrides(kcalOv || {});
       setMacrosfirstLastAutoSync(mfLastSync);
 
       // Weight always reflects the most recent logged entry, so a fresh
@@ -1900,10 +1989,9 @@ function App() {
   useEffect(() => {
     if (!loaded || !profile.raceTrainingMode) return;
     let cancelled = false;
-    Promise.all([storageGet("race-training-calibration", null), storageGet("activity-kcal-overrides", {})])
-      .then(([cal, ov]) => {
+    storageGet("race-training-calibration", null)
+      .then((cal) => {
         if (cancelled) return;
-        setKcalOverrides(ov || {});
         if (cal && cal.version === RT_CAL_VERSION) setRtCal(cal);
         else recalibrateRaceTraining();
       });
@@ -1998,6 +2086,25 @@ function App() {
       return next;
     });
     await apiSetScheduleMatchOverride(date, plannedKey, actualKey);
+  }
+
+  // Applied locally first (like the match corrections above), then saved; a
+  // failed save puts the previous value back and rethrows for the editor to show.
+  async function setActivityKcalOverride(activityKey, kcal) {
+    const prevValue = kcalOverrides[activityKey];
+    const apply = (value) => setKcalOverrides((prev) => {
+      const next = { ...prev };
+      if (value === null || value === undefined) delete next[activityKey];
+      else next[activityKey] = value;
+      return next;
+    });
+    apply(kcal);
+    try {
+      await apiSetActivityKcalOverride(activityKey, kcal);
+    } catch (e) {
+      apply(prevValue);
+      throw e;
+    }
   }
 
   const bmr = useMemo(
@@ -2364,10 +2471,10 @@ function App() {
   // below so a not-yet-happened session's estimate reflects how this
   // athlete actually burns energy at that type/zone, not just a generic
   // MET-table guess. Recomputed whenever the schedule, real activity data,
-  // or a manual match correction changes.
+  // a manual match correction, or a manual calories override changes.
   const matchedKcalRates = useMemo(
-    () => buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrides),
-    [schedule, stravaData, intervalsData, matchOverrides]
+    () => buildMatchedKcalRates(schedule, stravaData, intervalsData, matchOverrides, kcalOverrides),
+    [schedule, stravaData, intervalsData, matchOverrides, kcalOverrides]
   );
 
   const dailyRows = useMemo(() => {
@@ -2396,7 +2503,7 @@ function App() {
     // (same matcher, same manual corrections) — used to find the
     // stackOnActuals sessions that haven't happened yet.
     const libraryByDate = {};
-    for (const a of getActivityLibrary(stravaData, intervalsData)) (libraryByDate[a.date] || (libraryByDate[a.date] = [])).push(a);
+    for (const a of getActivityLibrary(stravaData, intervalsData, kcalOverrides)) (libraryByDate[a.date] || (libraryByDate[a.date] = [])).push(a);
     const days = [];
     // Race Training Mode is a layer on top. `rt` is null with the mode off;
     // `rtActive` (personal NEAT/EPOC, floor, carb periodization) stays false
@@ -2433,6 +2540,8 @@ function App() {
       // days therefore use the latest), never the profile's current weight.
       const weightForDay = weightLog[key] ?? weightOnOrBefore(weightLog, sortedWeightKeys, key) ?? (parseFloat(profile.weightKg) || null);
 
+      // An activity's manual calories override (set from the Schedule calendar)
+      // wins over any device figure.
       // Prefer Strava's own per-activity `calories` (accurate) when we have it
       // for this day; fall back to intervals.icu; fall back further to a
       // planned-session estimate (only relevant when nothing's actually
@@ -2443,9 +2552,7 @@ function App() {
       if (stravaActs.length) {
         source = "strava";
         for (const a of stravaActs) {
-          const kcal = rtActive ? rtStravaKcal(a, kcalOverrides) : (typeof a.calories === "number" && a.calories > 0)
-            ? a.calories
-            : (typeof a.kilojoules === "number" ? a.kilojoules / 4.184 / 0.24 : 0);
+          const kcal = effectiveActivityKcal("strava", a, kcalOverrides);
           exerciseKcal += kcal;
           const IF = stravaIntensityFactor(a);
           epocKcal += kcal * epocFactorFor(IF) * profile.epocSensitivity;
@@ -2455,7 +2562,7 @@ function App() {
       } else if (intervalsActs.length) {
         source = "intervals";
         for (const a of intervalsActs) {
-          const kcal = activityKcal(a);
+          const kcal = effectiveActivityKcal("intervals", a, kcalOverrides);
           exerciseKcal += kcal;
           const IF = intensityFactor(a);
           epocKcal += kcal * epocFactorFor(IF) * profile.epocSensitivity;
@@ -3112,6 +3219,7 @@ function App() {
             onDelete={deleteScheduleEntry} stravaData={stravaData} intervalsData={intervalsData}
             matchOverrides={matchOverrides}
             onSetMatchOverride={setScheduleMatchOverride} profile={profile} setProfile={setProfile}
+            kcalOverrides={kcalOverrides} onSetKcalOverride={setActivityKcalOverride}
             weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal} />
         )}
         {tab === "designer" && (
@@ -3120,6 +3228,7 @@ function App() {
             onDelete={deleteScheduleEntry} stravaData={stravaData} intervalsData={intervalsData}
             matchOverrides={matchOverrides}
             onSetMatchOverride={setScheduleMatchOverride} profile={profile} setProfile={setProfile}
+            kcalOverrides={kcalOverrides} onSetKcalOverride={setActivityKcalOverride}
             weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal} />
         )}
         {tab === null && (
@@ -4946,16 +5055,16 @@ function TrainingLogView({ stravaData, intervalsData, kcalOverrides }) {
       const date = (a.start_date_local || "").slice(0, 10);
       if (!date) continue;
       stravaDates.add(date);
-      const ov = kcalOverrides && kcalOverrides[`strava-${a.id}`];
       out.push({ key: `strava-${a.id}`, date, provider: "strava", name: a.name || a.type || "Activity", type: a.type || "",
         durationMin: Math.round((a.moving_time || 0) / 60), kcal: stravaActivityKcal(a),
-        override: typeof ov === "number" && ov >= 0 ? ov : null, IF: stravaIntensityFactor(a) });
+        override: kcalOverrideFor(kcalOverrides, "strava", a), IF: stravaIntensityFactor(a) });
     }
     for (const a of intervalsData.activities) {
       const date = (a.start_date_local || a.start_date || "").slice(0, 10);
       if (!date) continue;
       out.push({ key: `intervals-${a.id}`, date, provider: "intervals", name: a.name || a.type || "Activity", type: a.type || "",
-        durationMin: Math.round((a.moving_time || 0) / 60), kcal: activityKcal(a), override: null, IF: intensityFactor(a) });
+        durationMin: Math.round((a.moving_time || 0) / 60), kcal: activityKcal(a),
+        override: kcalOverrideFor(kcalOverrides, "intervals", a), IF: intensityFactor(a) });
     }
     for (const r of out) r.superseded = r.provider === "intervals" && stravaDates.has(r.date);
     out.sort((x, y) => (x.date === y.date ? y.provider.localeCompare(x.provider) : x.date < y.date ? 1 : -1)); // Strava first within a day
@@ -4972,6 +5081,7 @@ function TrainingLogView({ stravaData, intervalsData, kcalOverrides }) {
         {rows.length} cached activit{rows.length === 1 ? "y" : "ies"} across {syncedDays} synced day{syncedDays === 1 ? "" : "s"}.
         Read-only — this is what the server has cached from Strava and intervals.icu. On days Strava has data, intervals.icu
         copies are ignored by the model (shown dimmed). Change how many days get pulled in Setup → Training data.
+        A kcal marked * is your own figure: click a matched workout on the Schedule calendar to change or reset it.
       </div>
       {rows.length > 0 && (
         <input className="inp" type="search" value={filter} onChange={(e) => setFilter(e.target.value)}
@@ -4992,7 +5102,7 @@ function TrainingLogView({ stravaData, intervalsData, kcalOverrides }) {
                   <td>{r.durationMin ? `${Math.floor(r.durationMin / 60)}:${String(r.durationMin % 60).padStart(2, "0")}` : "—"}</td>
                   <td style={{ color: amber }}>
                     {r.override !== null
-                      ? <span title={`Overridden — device reported ${fmt(r.kcal)} kcal (used in Race Training Mode once its models are active)`}>{fmt(r.override)}*</span>
+                      ? <span title={`Your figure — the device reported ${fmt(r.kcal)} kcal. Change or reset it from the workout on the Schedule calendar.`}>{fmt(r.override)}*</span>
                       : r.kcal ? fmt(r.kcal) : "—"}
                   </td>
                   <td style={{ color: dim }}>{fmt(r.IF, 2)}</td>
@@ -6033,8 +6143,140 @@ function WeekCompletionLegend({ stats, compact = false }) {
   );
 }
 
+// Calories burned for a matched workout, in place of what Strava /
+// intervals.icu reported. One row per recording (a multi-part match lists
+// each); a row left blank or set back to the device's figure drops its
+// override. Saved to `activity-kcal-overrides`, which the dashboard, the
+// learned burn rates, Race Training Mode's fit and the expenditure audit all read.
+function ActivityKcalOverrideEditor({ activities, onSave, onClose, profile = {}, weightLog = {}, rt = null }) {
+  const [inputs, setInputs] = useState(() => Object.fromEntries(activities.map((a) => [a.key, String(a.kcal)])));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+  const parsed = activities.map((a) => {
+    const raw = (inputs[a.key] || "").trim();
+    const n = raw === "" ? null : Number(raw);
+    return { a, raw, n, valid: raw === "" || (Number.isFinite(n) && n >= 0 && n <= 20000) };
+  });
+  const allValid = parsed.every((p) => p.valid);
+  // The value to store for each row: null (use the device's figure) or kcal.
+  const target = (p) => (p.n === null || Math.round(p.n) === p.a.deviceKcal ? null : Math.round(p.n));
+  const changes = parsed.filter((p) => p.valid && target(p) !== (p.a.kcalOverridden ? p.a.kcal : null));
+  async function save() {
+    if (!allValid || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      for (const p of changes) await onSave(p.a.key, target(p));
+      onClose();
+    } catch (e) {
+      setError(e.message || "Couldn't save.");
+      setSaving(false);
+    }
+  }
+  // Heart-rate estimate per recording, at the weight logged that day (else the profile's).
+  const age = parseFloat(profile.age);
+  const hrEstimate = (a) => {
+    const kg = parseFloat(weightLog[a.date]) || parseFloat(profile.weightKg);
+    return a.avgHr ? hrKcalEstimate(a.avgHr, a.durationMin, profile.sex, kg, age) : null;
+  };
+  const missingProfile = !(parseFloat(profile.weightKg) > 0) || !(age > 0);
+  const total = parsed.reduce((sum, p) => sum + (p.valid && p.n !== null ? Math.round(p.n) : p.a.deviceKcal), 0);
+  return (
+    <Modal title="Calories burned" onClose={onClose} icon={ICONS.flame} iconColor={amber} maxWidth={420}>
+      <div style={{ fontSize: 12, color: dim, marginBottom: 14, lineHeight: 1.5 }}>
+        Use your own figure when the device's estimate is off, or the estimate from the workout's heart rate. It
+        replaces the device's number everywhere the app counts this workout. Leave a field blank to go back to the
+        device's number.
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        {parsed.map((p, i) => (
+          <div key={p.a.key}>
+            <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 2, display: "flex", alignItems: "center", gap: 6 }}>
+              <span style={{ width: 8, height: 8, borderRadius: 2, background: ACTIVITY_COLORS[p.a.activityType] || dim, display: "inline-block", flexShrink: 0 }} />
+              {p.a.name}
+              <ProviderBadge provider={p.a.provider} />
+            </div>
+            <div style={{ fontSize: 11.5, color: dim, marginBottom: 6 }}>
+              {p.a.date}{p.a.startTime ? ` · ${fmtStartTime(p.a.startTime)}` : ""} · {p.a.activityType} · {p.a.durationMin}m
+              {" "}· device: {p.a.deviceKcal} kcal
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input className="inp" type="number" min="0" step="1" inputMode="numeric" autoFocus={i === 0}
+                aria-label={`Calories burned, ${p.a.name}`}
+                value={inputs[p.a.key]} placeholder={String(p.a.deviceKcal)}
+                onChange={(e) => setInputs((prev) => ({ ...prev, [p.a.key]: e.target.value }))}
+                onKeyDown={(e) => { if (e.key === "Enter") save(); }}
+                style={{ width: 120, borderColor: p.valid ? undefined : coral }} />
+              <span style={{ fontSize: 12, color: dim }}>kcal</span>
+              {p.raw !== "" && p.raw !== String(p.a.deviceKcal) && (
+                <button type="button" className="btn-ghost" style={{ padding: "5px 9px", fontSize: 11.5, marginLeft: "auto" }}
+                  onClick={() => setInputs((prev) => ({ ...prev, [p.a.key]: String(p.a.deviceKcal) }))}>
+                  Use device's
+                </button>
+              )}
+            </div>
+            {(() => {
+              const useBtn = (value) => p.raw !== String(value) && (
+                <button type="button" className="btn-ghost" style={{ padding: "4px 8px", fontSize: 11.5, flexShrink: 0 }}
+                  onClick={() => setInputs((prev) => ({ ...prev, [p.a.key]: String(value) }))}>
+                  Use this
+                </button>
+              );
+              const line = (key, label, title, value, note) => (
+                <div key={key} style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: dim }}>
+                  <span title={title}>{label}: <b style={{ color: paper }}>~{fmt(value)} kcal</b>{note}</span>
+                  {useBtn(value)}
+                </div>
+              );
+              const lines = [];
+              // 1. The athlete's own calibration (Race Training Mode), when it has this type.
+              const mine = rtActivityKcalEstimate(rt, p.a.activityType, p.a.avgHr, p.a.durationMin);
+              if (mine) {
+                const hrText = mine.hrPct ? `${Math.round(p.a.avgHr)} bpm = ${mine.hrPct}% of max ${Math.round(mine.maxHrBpm)}` : null;
+                lines.push(line("rt", `From ${mine.source}${hrText ? ` (${hrText})` : ""}`,
+                  "Race Training Mode's fit of your own workouts' calories against heart rate, at this workout's average heart rate and moving time. ± is how sure the fit is of your typical cost at this heart rate, not this one workout.",
+                  mine.kcal,
+                  <>
+                    {mine.se !== null && <span> ± {fmt(mine.se)}</span>}
+                    {!mine.accurate && <span style={{ color: amber }}> · still learning{mine.relSe !== null ? ` (±${Math.round(mine.relSe * 100)}%)` : ""}</span>}
+                  </>));
+              }
+              // 2. The generic heart-rate equation.
+              const est = hrEstimate(p.a);
+              if (est !== null) {
+                lines.push(line("keytel", `${mine ? "Generic formula" : "From heart rate"} (avg ${Math.round(p.a.avgHr)} bpm)`,
+                  "Keytel et al. (2005) heart-rate equation: average HR, moving time, and your sex, age and weight that day",
+                  est, null));
+              }
+              if (lines.length) return <>{lines}</>;
+              return (
+                <div style={{ fontSize: 11, color: dim, marginTop: 6 }}>
+                  {!p.a.avgHr ? "No heart-rate data synced for this workout."
+                    : missingProfile ? "Add your weight and age in Setup → Athlete profile to estimate from heart rate."
+                    : "Heart-rate data looks off, so no estimate from it."}
+                </div>
+              );
+            })()}
+            {!p.valid && <div style={{ fontSize: 11, color: coral, marginTop: 4 }}>Enter a number from 0 to 20,000.</div>}
+          </div>
+        ))}
+      </div>
+      {parsed.length > 1 && (
+        <div style={{ fontSize: 12, color: dim, marginTop: 12 }}>Total: <b style={{ color: amber }}>{fmt(total)} kcal</b></div>
+      )}
+      {error && <div style={{ fontSize: 12, color: coral, marginTop: 12 }}>{error}</div>}
+      <div style={{ display: "flex", gap: 8, marginTop: 18, justifyContent: "flex-end" }}>
+        <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
+        <button type="button" className="btn-primary" onClick={save} disabled={!allValid || saving}>
+          {saving ? "Saving…" : "Save"}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, intervalsData,
-  matchOverrides, onSetMatchOverride,
+  matchOverrides, onSetMatchOverride, kcalOverrides = {}, onSetKcalOverride = null,
   profile, setProfile, weightLog, matchedKcalRates, rtCal = null,
   // Training designer embedding: show just this one week (the first day of a week, per profile.weekStart) in
   // Week view, without the view switcher / week navigation / list button,
@@ -6048,6 +6290,9 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   const [listView, setListView] = useState(null); // null | "races" | "single" | "recurring"
   const [showCalendarExport, setShowCalendarExport] = useState(false);
   const [editingMatchDay, setEditingMatchDay] = useState(null); // date key, or null
+  // Calories override editor for a matched workout: its activity keys (one,
+  // or each recording of a multi-part match), or null.
+  const [editingKcalKeys, setEditingKcalKeys] = useState(null);
   // Calendar view: "month" (default; 4-week grid from the start of this week) or "week"
   // (one week as a vertical list, navigable by weekOffset from this week).
   // The view is a per-browser preference, like panel open state.
@@ -6068,8 +6313,8 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   const rt = rtModel(profile, rtCal); // null unless Race Training Mode is on
 
   const activityLibrary = useMemo(
-    () => getActivityLibrary(stravaData, intervalsData),
-    [stravaData, intervalsData]
+    () => getActivityLibrary(stravaData, intervalsData, kcalOverrides),
+    [stravaData, intervalsData, kcalOverrides]
   );
   const actualsByDate = useMemo(() => {
     const map = {};
@@ -6202,7 +6447,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
           </label>
         </div>
         <div style={{ fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <span>{embedded ? "Outlined = in the designer selection" : rangeLabel} · hover a day for <b style={{ color: paper }}>+</b> to add, a session for <Icon path={ICONS.trash} size={10} color={coral} /> to remove, click a session to edit</span>
+          <span>{embedded ? "Outlined = in the designer selection" : rangeLabel} · hover a day for <b style={{ color: paper }}>+</b> to add, a session for <Icon path={ICONS.trash} size={10} color={coral} /> to remove, click a session to edit{showActual && onSetKcalOverride ? ", click a matched workout to set its calories" : ""}</span>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.flame} size={10} color={amber} /> pre-loads the day before</span>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.flame} size={10} color={gold} /> carb-loading</span>
           {hasDateOverrides && <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.gauge} size={10} color={lavender} /> limit override</span>}
@@ -6357,17 +6602,29 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             // extra, unscheduled activity that just happens to share a slot.
             // `parts`: the separate recordings a combined chip stands for
             // (see actualChipGroup), listed one per line in its tooltip.
+            // A matched workout opens the calories override editor on click.
             function actualChip(actual, matched, i, manual, parts) {
               const color = ACTIVITY_COLORS[actual.activityType] || dim;
+              const recordings = parts || [actual];
+              const overridden = recordings.some((a) => a.kcalOverridden);
+              const editable = matched && !!onSetKcalOverride;
               const status = `${matched ? "matched to the plan" : "not on the schedule"}${manual ? " · manually corrected" : ""}`;
+              const kcalNote = `${overridden ? " · calories set by you" : ""}${editable ? " — click to set calories burned" : ""}`;
               const title = parts
-                ? `${actual.activityType} · ${actual.durationMin}min · ${Math.round(actual.kcal)} kcal · ${parts.length} back-to-back sessions · ${status}\n`
-                  + parts.map((a) => `• ${a.startTime ? `${fmtStartTime(a.startTime)} · ` : ""}${a.name} · ${a.durationMin}min · ${Math.round(a.kcal)} kcal`).join("\n")
-                : `${actual.name} · ${actual.activityType} · ${actual.durationMin}min · ${status}`;
+                ? `${actual.activityType} · ${actual.durationMin}min · ${Math.round(actual.kcal)} kcal · ${parts.length} back-to-back sessions · ${status}${kcalNote}\n`
+                  + parts.map((a) => `• ${a.startTime ? `${fmtStartTime(a.startTime)} · ` : ""}${a.name} · ${a.durationMin}min · ${Math.round(a.kcal)} kcal${a.kcalOverridden ? " (yours)" : ""}`).join("\n")
+                : `${actual.name} · ${actual.activityType} · ${actual.durationMin}min · ${Math.round(actual.kcal)} kcal · ${status}${kcalNote}`;
               return (
                 <div key={`a${i}`}
                   title={title}
+                  role={editable ? "button" : undefined}
+                  tabIndex={editable ? 0 : undefined}
+                  onClick={editable ? (e) => { e.stopPropagation(); setEditingKcalKeys(recordings.map((a) => a.key)); } : undefined}
+                  onKeyDown={editable ? (e) => {
+                    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setEditingKcalKeys(recordings.map((a) => a.key)); }
+                  } : undefined}
                   style={{
+                    cursor: editable ? "pointer" : undefined,
                     border: `1px solid ${color}`,
                     color,
                     borderRadius: 3,
@@ -6384,6 +6641,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                   <span className="cal-chip-text">{actual.activityType} · {actual.durationMin}m</span>
                   <span className="cal-chip-emoji">{ACTIVITY_EMOJI[actual.activityType] || "🎯"}</span>
                   {manual && <Icon path={ICONS.pencil} size={8} color={color} />}
+                  {overridden && <span style={{ display: "flex" }}><Icon path={ICONS.flame} size={8} color={color} /></span>}
                   {kcalBadge(actual.kcal, false, false)}
                 </div>
               );
@@ -6615,6 +6873,13 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
         );
       })()}
 
+
+      {editingKcalKeys && (() => {
+        const acts = editingKcalKeys.map((k) => activityLibrary.find((a) => a.key === k)).filter(Boolean);
+        if (!acts.length) return null;
+        return <ActivityKcalOverrideEditor activities={acts} onSave={onSetKcalOverride} onClose={() => setEditingKcalKeys(null)}
+          profile={profile} weightLog={weightLog} rt={rt} />;
+      })()}
 
       {showCalendarExport && (
         <Modal title="Export to calendar" onClose={() => setShowCalendarExport(false)} icon={ICONS.calendar} maxWidth={720}>
@@ -7197,7 +7462,7 @@ function TemplatesPanel({ selected, selWeeks, needSel, ...rest }) {
 }
 
 function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onDelete, stravaData, intervalsData,
-  matchOverrides, onSetMatchOverride, profile, setProfile, weightLog, matchedKcalRates, rtCal = null }) {
+  matchOverrides, onSetMatchOverride, kcalOverrides, onSetKcalOverride, profile, setProfile, weightLog, matchedKcalRates, rtCal = null }) {
   const todayKey = toLocalISODate(new Date());
   const ws = getWeekStart(profile);
   const thisWeek = weekStartKey(todayKey, ws);
@@ -7245,7 +7510,8 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   // start on Monday — drop it rather than silently shifting it a day.
   useEffect(() => { setSel(null); setExcluded(new Set()); }, [ws]);
 
-  const activityLibrary = useMemo(() => getActivityLibrary(stravaData, intervalsData), [stravaData, intervalsData]);
+  const activityLibrary = useMemo(() => getActivityLibrary(stravaData, intervalsData, kcalOverrides),
+    [stravaData, intervalsData, kcalOverrides]);
   const chartTo = shiftDateKey(chartFrom, chartWeeks * 7 - 1);
   const occsFor = (from, to) => (source === "planned"
     ? expandPlannedOccurrences(schedule, from, to)
@@ -8007,6 +8273,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
           <ScheduleTab schedule={schedule} onAdd={onAdd} onUpdate={onUpdate} onDelete={onDelete}
             stravaData={stravaData} intervalsData={intervalsData} matchOverrides={matchOverrides}
             onSetMatchOverride={onSetMatchOverride} profile={profile} setProfile={setProfile}
+            kcalOverrides={kcalOverrides} onSetKcalOverride={onSetKcalOverride}
             weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal}
             embedWeekStart={selFrom} highlightKeys={isActual ? null : selectedKeys} />
         </div>
