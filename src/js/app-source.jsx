@@ -1786,6 +1786,17 @@ function App() {
       setLoaded(true);
     })();
 
+    loadConnectionStatus();
+  }, []);
+
+  // Connected apps: the generic list for Setup (/api/connectors) plus the
+  // three per-app status checks the rest of the app keys off. Re-run after
+  // any connect/disconnect.
+  const [connectorsInfo, setConnectorsInfo] = useState(null);
+  function loadConnectionStatus() {
+    fetch("/api/connectors").then((r) => r.json()).then(setConnectorsInfo)
+      .catch(() => setConnectorsInfo({ connectors: [], unreachable: true }));
+
     fetch("/api/strava/status").then((r) => r.json()).then((s) => {
       setStravaStatus({ ...s, checked: true });
     }).catch(() => setStravaStatus({ connected: false, checked: true, unreachable: true }));
@@ -1797,7 +1808,21 @@ function App() {
     fetch("/api/macrosfirst/status").then((r) => r.json()).then((s) => {
       setMacrosfirstStatus({ ...s, checked: true });
     }).catch(() => setMacrosfirstStatus({ connected: false, checked: true, unreachable: true }));
-  }, []);
+  }
+
+  // Back from a provider's sign-in page (/connect/<id>/callback redirects to
+  // /?connector=<id>&result=…): land on Setup with the result showing.
+  const [connectResult, setConnectResult] = useState(() => takeConnectResultFromUrl());
+  useEffect(() => { if (connectResult) setTab((cur) => cur ?? "setup"); }, []);
+
+  // A newly connected app gets a first pull right away, once its status
+  // check reports it connected (the fetchers read that status).
+  const [pendingFirstSync, setPendingFirstSync] = useState(() => (connectResult?.ok ? [connectResult.id] : []));
+  function onConnectionsChanged(id, action) {
+    if (action === "connect") setPendingFirstSync((p) => [...p.filter((x) => x !== id), id]);
+    setConnectResult(null);
+    loadConnectionStatus();
+  }
 
   useEffect(() => { if (loaded) storageSet("profile", profile); }, [profile, loaded]);
 
@@ -1924,6 +1949,16 @@ function App() {
     if (!loaded || !stravaStatus.checked || !intervalsStatus.checked || !macrosfirstStatus.checked) return;
     setTab(fullyConfigured ? "dashboard" : "setup");
   }, [tab, loaded, stravaStatus.checked, intervalsStatus.checked, macrosfirstStatus.checked, fullyConfigured]);
+  useEffect(() => {
+    if (!loaded || !pendingFirstSync.length) return;
+    const ready = { strava: stravaStatus.connected, intervals: intervalsStatus.configured, macrosfirst: macrosfirstStatus.connected };
+    const go = pendingFirstSync.filter((id) => ready[id]);
+    if (!go.length) return;
+    setPendingFirstSync((p) => p.filter((id) => !go.includes(id)));
+    if (go.includes("strava")) fetchStrava();
+    if (go.includes("intervals")) fetchIntervals();
+    if (go.includes("macrosfirst")) syncMacrosFirstAndPush();
+  }, [loaded, pendingFirstSync, stravaStatus.connected, intervalsStatus.configured, macrosfirstStatus.connected]);
   // Safety net: if a status check never answers, don't sit on "Loading…".
   useEffect(() => {
     const t = setTimeout(() => setTab((cur) => cur ?? "setup"), 8000);
@@ -2905,6 +2940,7 @@ function App() {
         .navbtn:not(.active):hover { color: ${paper}; }
         .btn-primary { background: ${cyan}; color: ${ink}; border:none; padding: 10px 18px; border-radius: 4px; font-weight:700; font-size: 13px; cursor:pointer; letter-spacing:0.02em; display:inline-flex; align-items:center; gap:7px; }
         .btn-primary:disabled { opacity: 0.5; cursor: default; }
+        .btn-link { background: none; border: none; padding: 0; color: ${cyan}; cursor: pointer; font-size: inherit; font-family: inherit; text-decoration: underline; }
         .btn-ghost { background: transparent; color: ${paper}; border: 1px solid ${line}; padding: 9px 16px; border-radius: 4px; font-weight:600; font-size: 13px; cursor:pointer; }
         table.data { width:100%; border-collapse: collapse; font-family: ${mono}; font-size: 12.5px; }
         table.data th { text-align:right; padding: 8px 10px; color: ${dim}; font-weight:600; border-bottom: 1px solid ${line}; text-transform:uppercase; font-size:10.5px; letter-spacing:0.05em; position: sticky; top: 0; background: ${panel}; z-index: 1; }
@@ -2991,7 +3027,9 @@ function App() {
             macrosfirstStatus={macrosfirstStatus} macrosfirstFetching={macrosfirstFetching}
             macrosfirstError={macrosfirstError} onSyncMacrosFirst={syncMacrosFirstAndPush} macrosfirstLastAutoSync={macrosfirstLastAutoSync}
             onSetMacrosfirstPushTargets={setMacrosfirstPushTargets} macrosfirstPushing={macrosfirstPushing}
-            macrosfirstPushError={macrosfirstPushError} />
+            macrosfirstPushError={macrosfirstPushError}
+            connectorsInfo={connectorsInfo} connectResult={connectResult}
+            onDismissConnectResult={() => setConnectResult(null)} onConnectionsChanged={onConnectionsChanged} />
         )}
         {tab === "import" && (
           <ImportTab onFile={handleCSVFile} csvPreview={csvPreview} colMap={colMap} setColMap={setColMap}
@@ -3244,16 +3282,268 @@ function ScheduleImportPanel({ onImportFile, importFileError, importFileNotice }
   );
 }
 
-function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError }) {
+// ---------- Connected apps (Setup) ----------
+// One generic card per connector the server lists at /api/connectors
+// (src/python/connectors/): status, sign-in or pasted-key connect, one-time
+// app setup, disconnect. A connector added on the server shows up here with
+// no frontend change; `extras` adds app-specific controls under a card, by
+// connector id. Keys and tokens never reach the browser: /api/connectors
+// returns status and account names only.
+const CONNECTOR_LOOK = {
+  strava: { icon: ICONS.flame, color: amber },
+  intervals: { icon: ICONS.activity, color: cyan },
+  macrosfirst: { icon: ICONS.upload, color: mint },
+};
+const CONNECTOR_METHOD_LABEL = { oauth: "signed in", api_key: "API key", token: "access token" };
+
+// "connected" / "not connected" / "needs sign-in", for panel summaries.
+function connectorSummary(info, id) {
+  const c = info?.connectors?.find((x) => x.id === id);
+  if (!c) return info ? "unavailable" : "checking…";
+  if (c.status?.problem) return "needs sign-in";
+  return c.status?.connected ? "connected" : "not connected";
+}
+
+// Reads ?connector=<id>&result=connected|error&message=… left by the
+// server's /connect/<id>/callback redirect, then cleans the URL. Also opens
+// the Connected apps panel, so the result is in view on the Setup tab.
+function takeConnectResultFromUrl() {
+  try {
+    const q = new URLSearchParams(window.location.search);
+    const id = q.get("connector");
+    if (!id) return null;
+    window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+    writePanelState("setup", { ...readPanelState("setup"), connections: true });
+    return { id, ok: q.get("result") === "connected", message: q.get("message") };
+  } catch { return null; }
+}
+
+function ConnectedAppsPanel({ info, result, onDismissResult, onChanged, extras = {} }) {
+  if (!info) return <div style={{ fontSize: 12.5, color: dim }}>Checking connections…</div>;
+  if (info.unreachable) {
+    return <div style={{ fontSize: 12.5, color: coral }}>Can't reach the server. Make sure this page is served by <code>server.py</code>, not a plain file server.</div>;
+  }
+  const resultName = result && (info.connectors.find((c) => c.id === result.id)?.name || result.id);
+  return (
+    <div>
+      <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.5 }}>
+        Where this app gets your training and food data. Sign-ins and keys stay on the server
+        (<code>secrets/connections.json</code>), never in the browser, and every device that logs in here shares them.
+      </div>
+      {result && (
+        <Banner kind={result.ok ? "success" : "error"}>
+          {result.ok ? `${resultName} is connected. Pulling your data now.` : `${resultName}: ${result.message || "sign-in failed."}`}
+          {" "}<button className="btn-link" onClick={onDismissResult}>Dismiss</button>
+        </Banner>
+      )}
+      <div style={{ display: "grid", gap: 12, marginTop: 16 }}>
+        {info.connectors.map((c) => (
+          <ConnectorCard key={c.id} c={c} onChanged={onChanged} extra={extras[c.id]} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ConnectorFields({ fields, values, onChange, autoFocus }) {
+  return (
+    <div style={{ display: "grid", gap: 10, gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" }}>
+      {fields.map((f, i) => (
+        <Field key={f.name} label={f.label}>
+          <input className="inp" type={f.secret ? "password" : "text"} autoComplete="off" spellCheck={false}
+            placeholder={f.placeholder || ""} autoFocus={autoFocus && i === 0}
+            value={values[f.name] || ""} onChange={(e) => onChange({ ...values, [f.name]: e.target.value })} />
+        </Field>
+      ))}
+    </div>
+  );
+}
+
+function ConnectorSteps({ steps, url, label }) {
+  return (
+    <>
+      <ol style={{ margin: "0 0 12px", paddingLeft: 20, fontSize: 12.5, lineHeight: 1.6, color: paper }}>
+        {steps.map((s, i) => <li key={i}>{s}</li>)}
+      </ol>
+      {url && (
+        <a className="btn-ghost" href={url} target="_blank" rel="noreferrer"
+          style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 6, marginBottom: 14, fontSize: 12.5 }}>
+          <Icon path={ICONS.link} size={12} /> {label || "Open"} ↗
+        </a>
+      )}
+    </>
+  );
+}
+
+function CopyValue({ label, value }) {
+  const [copied, setCopied] = useState(false);
+  const canCopy = typeof navigator !== "undefined" && navigator.clipboard && window.isSecureContext;
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, flexWrap: "wrap" }}>
+      <span style={{ color: dim, minWidth: 200 }}>{label}</span>
+      <code style={{ userSelect: "all", background: panel, border: `1px solid ${line}`, borderRadius: 3, padding: "2px 6px" }}>{value}</code>
+      {canCopy && (
+        <button className="btn-link" onClick={() => navigator.clipboard.writeText(value).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => {})}>
+          {copied ? "copied" : "copy"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ConnectorCard({ c, onChanged, extra }) {
+  const st = c.status || {};
+  const app = c.appSetup;
+  const look = CONNECTOR_LOOK[c.id] || { icon: ICONS.link, color: cyan };
+  const [openMethod, setOpenMethod] = useState(null);
+  const [showApp, setShowApp] = useState(false);
+  const [values, setValues] = useState({});
+  const [appValues, setAppValues] = useState({});
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
+
+  const needsApp = !!(app && app.required && !app.configured);
+  const connected = !!st.connected;
+  const acct = st.account || {};
+  const who = acct.name || (acct.id != null && acct.id !== "0" ? `athlete ${acct.id}` : null);
+
+  const post = async (action, payload) => {
+    setBusy(action); setError(null); setNotice(null);
+    try {
+      const res = await fetch(`/api/connectors/${c.id}/${action}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload || {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
+      setValues({}); setAppValues({}); setOpenMethod(null); setShowApp(false);
+      if (data.signedOut) setNotice(`That's a different API application, so you're signed out of ${c.name}. Sign in again.`);
+      onChanged(c.id, action);
+    } catch (e) {
+      setError(e.message || "Request failed.");
+    } finally {
+      setBusy(null);
+    }
+  };
+  const disconnect = () => {
+    const revoke = c.id === "strava" ? " This also revokes the app's access in your Strava account." : "";
+    if (confirm(`Disconnect ${c.name}?${revoke}\n\nData already synced stays; nothing new comes in until you connect again.`)) post("disconnect");
+  };
+
+  const statusColor = st.problem ? coral : connected ? mint : dim;
+  const statusText = st.problem ? "Needs sign-in" : connected ? "Connected" : "Not connected";
+
+  const appSetupForm = app && (
+    <div style={{ border: `1px dashed ${line}`, borderRadius: 4, padding: "12px 14px", marginTop: 12 }}>
+      <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
+        {app.configured ? "Change the API application" : "One-time setup: your own API application"}
+      </div>
+      <ConnectorSteps steps={app.steps} url={app.consoleUrl} label={app.consoleLabel} />
+      {app.values?.length > 0 && (
+        <div style={{ display: "grid", gap: 6, marginBottom: 12 }}>
+          {app.values.map((v) => <CopyValue key={v.label} label={v.label} value={v.value} />)}
+        </div>
+      )}
+      {app.note && <div style={{ fontSize: 12, color: amber, marginBottom: 12, lineHeight: 1.5 }}>{app.note}</div>}
+      <form onSubmit={(e) => { e.preventDefault(); post("app", { fields: appValues }); }}>
+        <ConnectorFields fields={app.fields} values={appValues} onChange={setAppValues} />
+        <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+          <button className="btn-primary" type="submit" disabled={!!busy}>{busy === "app" ? "Saving…" : "Save"}</button>
+          {app.configured && <button className="btn-ghost" type="button" onClick={() => setShowApp(false)}>Cancel</button>}
+        </div>
+      </form>
+    </div>
+  );
+
+  const methods = c.authMethods || [];
+  const connectControls = (
+    <div style={{ marginTop: 12 }}>
+      {needsApp && appSetupForm}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: needsApp ? 12 : 0 }}>
+        {methods.map((m, i) => {
+          if (m.type === "oauth") {
+            return m.ready ? (
+              <a key={m.type} className="btn-primary" href={m.startUrl} style={{ textDecoration: "none" }}>
+                <Icon path={ICONS.link} size={13} color={ink} /> {m.label}
+              </a>
+            ) : (
+              <button key={m.type} className="btn-primary" disabled title="Finish the setup above first">
+                <Icon path={ICONS.link} size={13} color={ink} /> {m.label}
+              </button>
+            );
+          }
+          if (openMethod === m.type) return null;
+          return (
+            <button key={m.type} className={i === 0 ? "btn-primary" : "btn-ghost"} onClick={() => { setOpenMethod(m.type); setError(null); }}>
+              {i === 0 && <Icon path={ICONS.link} size={13} color={ink} />} {m.label}
+            </button>
+          );
+        })}
+      </div>
+      {methods.filter((m) => m.type === "oauth" && m.ready).length > 0 && app?.note && !needsApp && (
+        <div style={{ fontSize: 11.5, color: dim, marginTop: 8, lineHeight: 1.5 }}>{app.note}</div>
+      )}
+      {methods.filter((m) => m.type === openMethod).map((m) => (
+        <form key={m.type} onSubmit={(e) => { e.preventDefault(); post("connect", { method: m.type, fields: values }); }}
+          style={{ border: `1px dashed ${line}`, borderRadius: 4, padding: "12px 14px", marginTop: 12 }}>
+          <ConnectorSteps steps={m.steps || []} url={m.helpUrl} label={m.helpLabel} />
+          <ConnectorFields fields={m.fields || []} values={values} onChange={setValues} autoFocus />
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button className="btn-primary" type="submit" disabled={!!busy}>{busy === "connect" ? "Checking…" : "Check & connect"}</button>
+            <button className="btn-ghost" type="button" onClick={() => { setOpenMethod(null); setValues({}); setError(null); }}>Cancel</button>
+          </div>
+        </form>
+      ))}
+    </div>
+  );
+
+  return (
+    <div data-connector={c.id} style={{ border: `1px solid ${line}`, borderRadius: 6, padding: "14px 16px", background: panel2 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 8 }}>
+          <Icon path={look.icon} size={16} color={look.color} /> {c.name}
+        </div>
+        <span style={{ fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.07em", color: dim, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px" }}>{c.category}</span>
+        <span style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: statusColor, fontWeight: 600 }}>
+          <span style={{ width: 8, height: 8, borderRadius: 4, background: statusColor }} /> {statusText}
+        </span>
+      </div>
+      <div style={{ fontSize: 12.5, color: dim, marginTop: 6, lineHeight: 1.5 }}>{c.description}</div>
+
+      {connected && (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12, flexWrap: "wrap", fontSize: 13 }}>
+          <Icon path={ICONS.check} size={15} color={mint} />
+          <span>
+            {who ? <>Connected as <b>{who}</b></> : "Connected"}
+            <span style={{ color: dim }}>{` · ${CONNECTOR_METHOD_LABEL[st.method] || st.method}`}
+              {st.connectedAt ? ` · since ${new Date(st.connectedAt * 1000).toLocaleDateString()}` : ""}</span>
+          </span>
+          <button className="btn-ghost" style={{ marginLeft: "auto", padding: "5px 12px", fontSize: 12 }} disabled={!!busy} onClick={disconnect}>
+            {busy === "disconnect" ? "Disconnecting…" : "Disconnect"}
+          </button>
+        </div>
+      )}
+      {st.problem && <Banner kind="error">{st.problem}</Banner>}
+      {!connected && connectControls}
+      {connected && app?.configured && (
+        showApp ? appSetupForm : (
+          <div style={{ fontSize: 11.5, color: dim, marginTop: 8 }}>
+            {app.summary} · <button className="btn-link" onClick={() => setShowApp(true)}>change</button>
+          </div>
+        )
+      )}
+      {notice && <Banner kind="warning">{notice}</Banner>}
+      {error && <Banner kind="error">{error}</Banner>}
+      {extra && <div style={{ marginTop: 14, paddingTop: 12, borderTop: `1px solid ${line}` }}>{extra}</div>}
+    </div>
+  );
+}
+
+function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError, connectorsInfo, connectResult, onDismissConnectResult, onConnectionsChanged }) {
   const set = (k) => (e) => setProfile((p) => ({ ...p, [k]: e.target.value }));
   const units = profile.units || "metric";
   const [weightText, onWeightChange] = useUnitInput(profile.weightKg, units, kgToDisplay, displayToKg, 1);
   const [heightText, onHeightChange] = useUnitInput(profile.heightCm, units, cmToDisplayLen, displayToCm, 1);
-  const stravaSummary = !stravaStatus.checked ? "checking…" : stravaStatus.connected ? "connected" : "not connected";
-  const mfSummary = !macrosfirstStatus.checked ? "checking…"
-    : macrosfirstStatus.unreachable ? "server unreachable"
-    : macrosfirstStatus.configError ? "not configured" : "connected";
-  const intervalsSummary = !intervalsStatus.checked ? "checking…" : intervalsStatus.configured ? "configured" : "not configured";
   const panels = [
     { id: "profile", title: "Athlete profile", icon: ICONS.user, defaultOpen: true,
       keywords: "sex weight height age bmr mifflin",
@@ -3316,133 +3606,67 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
       summary: scheduleImportError ? "import failed" : null,
       content: <ScheduleImportPanel onImportFile={onImportScheduleFile} importFileError={scheduleImportError} importFileNotice={scheduleImportNotice} /> },
 
-    { id: "training-connections", title: "Training connections", icon: ICONS.link,
-      keywords: "strava intervals.icu intervals training calories oauth connect optional wellness tsb ctl atl api key",
-      summary: `Strava ${stravaSummary} · intervals.icu ${intervalsSummary}`,
-      content: (<>
-        <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 6, display: "flex", alignItems: "center", gap: 7 }}>
-          <Icon path={ICONS.flame} size={15} color={amber} /> Strava
-        </div>
-        <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
-          Strava only exposes accurate per-activity <code>calories</code> through an authenticated,
-          server-side call — this runs through <code>server.py</code> next to this page, which keeps your
-          client secret out of the browser. See <code>config.example.json</code> for setup. Every pull is
-          cached to disk by date server-side, so repeat pulls only ever hit Strava for today — a fresh
-          nutrition entry also triggers a background sync for just that date.
-        </div>
-        {!stravaStatus.checked ? (
-          <div style={{ fontSize: 12.5, color: dim }}>Checking connection…</div>
-        ) : stravaStatus.unreachable ? (
-          <div style={{ fontSize: 12.5, color: coral }}>Can't reach the local server. Make sure you're running this page via <code>python3 server.py</code>, not a plain file server.</div>
-        ) : stravaStatus.configError ? (
-          <div style={{ fontSize: 12.5, color: coral }}>Server is missing <code>config.json</code> — copy <code>config.example.json</code>, fill in your Strava client_id/secret, and restart <code>server.py</code>.</div>
-        ) : stravaStatus.connected ? (
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-            <Icon path={ICONS.check} size={15} color={mint} />
-            <span>Connected{stravaStatus.athlete?.firstname ? ` as ${stravaStatus.athlete.firstname} ${stravaStatus.athlete.lastname || ""}` : ""}</span>
-          </div>
-        ) : ["localhost", "127.0.0.1"].includes(window.location.hostname) ? (
-          <a className="btn-primary" href="/login" style={{ textDecoration: "none", width: "fit-content" }}>
-            <Icon path={ICONS.link} size={13} color={ink} /> Connect to Strava
-          </a>
-        ) : (
-          <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.5 }}>
-            Connect from <code>http://localhost:{window.location.port}/</code> on the computer running <code>server.py</code> — Strava's OAuth callback only works there.
-            Every device on this network shares that connection automatically once it's made.
-          </div>
-        )}
-        {stravaLastFetched && <div style={{ marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono }}>last synced {new Date(stravaLastFetched).toLocaleString()} · {stravaSyncedCount} day{stravaSyncedCount === 1 ? "" : "s"} covered</div>}
-        {stravaError && (
-          <div style={{ marginTop: 14, background: "rgba(225,96,77,0.12)", border: `1px solid ${coral}`, borderRadius: 4, padding: "10px 12px", fontSize: 12.5, display: "flex", gap: 8 }}>
-            <Icon path={ICONS.warn} size={15} color={coral} />
-            <span>{stravaError}</span>
-          </div>
-        )}
-
-        <div style={{ borderTop: `1px solid ${line}`, margin: "20px 0 16px" }} />
-        <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 6, display: "flex", alignItems: "center", gap: 7 }}>
-          <Icon path={ICONS.activity} size={15} color={cyan} /> intervals.icu <span style={{ color: dim, fontWeight: 400, fontSize: 12.5 }}>(optional — wellness / TSB only)</span>
-        </div>
-        <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
-          Used only for CTL/ATL/TSB (recovery buffer below) and as a calorie fallback on days Strava has no
-          data. Fetched and cached server-side too, the same way as Strava — add <code>intervals_api_key</code>
-          (and optionally <code>intervals_athlete_id</code>, default <code>0</code>) to <code>config.json</code>
-          and restart <code>server.py</code>. Get the key from intervals.icu → Settings → Developer Settings.
-        </div>
-        {!intervalsStatus.checked ? (
-          <div style={{ fontSize: 12.5, color: dim }}>Checking connection…</div>
-        ) : intervalsStatus.unreachable ? (
-          <div style={{ fontSize: 12.5, color: coral }}>Can't reach the local server. Make sure you're running this page via <code>python3 server.py</code>, not a plain file server.</div>
-        ) : intervalsStatus.configured ? (
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-            <Icon path={ICONS.check} size={15} color={mint} />
-            <span>Configured — athlete {intervalsStatus.athleteId}</span>
-          </div>
-        ) : (
-          <div style={{ fontSize: 12.5, color: dim }}>Not configured — add <code>intervals_api_key</code> to <code>config.json</code> and restart the server to enable this.</div>
-        )}
-        {lastFetched && <div style={{ marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono }}>last synced {new Date(lastFetched).toLocaleString()} · {intervalsSyncedCount} day{intervalsSyncedCount === 1 ? "" : "s"} covered</div>}
-      </>) },
-
-    { id: "macrosfirst", title: "Nutrition logging connection", icon: ICONS.upload,
-      keywords: "macrosfirst macros first api sync nutrition import automatic token push targets nutritional plan",
-      summary: mfSummary,
-      content: (<>
-        <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
-          MacrosFirst — pulls your daily log directly from MacrosFirst's personal API, through
-          <code> server.py</code>. See <code>config.example.json</code> for setup.
-        </div>
-        {!macrosfirstStatus.checked ? (
-          <div style={{ fontSize: 12.5, color: dim }}>Checking connection…</div>
-        ) : macrosfirstStatus.unreachable ? (
-          <div style={{ fontSize: 12.5, color: coral }}>Can't reach the local server. Make sure you're running this page via <code>python3 server.py</code>, not a plain file server.</div>
-        ) : macrosfirstStatus.configError ? (
-          <div style={{ fontSize: 12.5, color: coral }}>Not configured — add <code>macrosfirst_api_token</code> to <code>config.json</code> and restart the server.</div>
-        ) : (
-          <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-                <Icon path={ICONS.check} size={15} color={mint} /><span>Connected</span>
+    { id: "connections", title: "Connected Apps", icon: ICONS.link,
+      defaultOpen: !!connectorsInfo && connectorsInfo.connectors?.some((c) => !c.status?.connected && c.id !== "intervals"),
+      keywords: "strava intervals.icu intervals macrosfirst macros first connect sign in login oauth api key token " +
+        "disconnect training nutrition calories wellness tsb ctl atl sync push targets nutritional plan",
+      summary: ["strava", "intervals", "macrosfirst"].map((id) => {
+        const c = connectorsInfo?.connectors?.find((x) => x.id === id);
+        return `${c ? c.name : id} ${connectorSummary(connectorsInfo, id)}`;
+      }).join(" · "),
+      content: (
+        <ConnectedAppsPanel info={connectorsInfo} result={connectResult} onDismissResult={onDismissConnectResult}
+          onChanged={onConnectionsChanged} extras={{
+            strava: (stravaLastFetched || stravaError) ? (<>
+              {stravaLastFetched && <div style={{ fontSize: 11.5, color: dim, fontFamily: mono }}>last synced {new Date(stravaLastFetched).toLocaleString()} · {stravaSyncedCount} day{stravaSyncedCount === 1 ? "" : "s"} covered</div>}
+              {stravaError && <Banner kind="error">{stravaError}</Banner>}
+            </>) : null,
+            intervals: lastFetched ? (
+              <div style={{ fontSize: 11.5, color: dim, fontFamily: mono }}>last synced {new Date(lastFetched).toLocaleString()} · {intervalsSyncedCount} day{intervalsSyncedCount === 1 ? "" : "s"} covered</div>
+            ) : null,
+            macrosfirst: macrosfirstStatus.connected ? (<>
+              <div>
+                <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+                  <button className="btn-primary" onClick={onSyncMacrosFirst} disabled={macrosfirstFetching}>
+                    <Icon path={ICONS.refresh} size={13} color={ink} /> {macrosfirstFetching ? "Syncing…" : "Sync now"}
+                  </button>
+                </div>
+                <div style={{ marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono }}>
+                  {macrosfirstLastAutoSync
+                    ? `Last automatic sync: ${new Date(macrosfirstLastAutoSync).toLocaleString()}`
+                    : "No automatic sync yet — runs daily (set macrosfirst_sync_time in config.json, default 04:00), or click \"Sync now\"."}
+                </div>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 12.5, cursor: "pointer" }}>
+                  <input type="checkbox" checked={!!macrosfirstStatus.pushTargets}
+                    onChange={(e) => onSetMacrosfirstPushTargets(e.target.checked)} />
+                  Push my daily targets to MacrosFirst on every sync
+                </label>
+                <div style={{ fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 }}>
+                  Writes this app's calorie, protein, carb and fat targets for today and the coming days into your MacrosFirst
+                  Nutritional Plan whenever you Sync, and on the nightly auto-sync. MacrosFirst keeps one set of targets per weekday,
+                  so each push rewrites the next 7 days. Turning this on switches an Autopilot or Copilot plan to Manual.
+                  Saved as <code>macrosfirst_push_targets</code> in <code>config.json</code>.
+                </div>
+                {macrosfirstStatus.pushTargets && (
+                  <div style={{ marginTop: 8, marginLeft: 24, fontSize: 11.5, color: dim, fontFamily: mono }}>
+                    {macrosfirstPushing ? "Pushing targets…"
+                      : macrosfirstStatus.lastTargetPush
+                        ? `Last push: ${new Date(macrosfirstStatus.lastTargetPush.at).toLocaleString()} · ` +
+                          `${Object.keys(macrosfirstStatus.lastTargetPush.pushed || {}).length} day(s)` +
+                          (macrosfirstStatus.lastTargetPush.changed ? "" : " · already up to date")
+                        : "No push yet — happens on the next Sync."}
+                  </div>
+                )}
+                {macrosfirstStatus.pushTargets && macrosfirstStatus.lastTargetPush?.previousMode &&
+                  macrosfirstStatus.lastTargetPush.previousMode !== "Manual" && macrosfirstStatus.lastTargetPush.changed && (
+                  <Banner kind="info">Your MacrosFirst plan was on {macrosfirstStatus.lastTargetPush.previousMode}; it's now Manual, with targets from this app.</Banner>
+                )}
               </div>
-              <button className="btn-primary" onClick={onSyncMacrosFirst} disabled={macrosfirstFetching}>
-                <Icon path={ICONS.refresh} size={13} color={ink} /> {macrosfirstFetching ? "Syncing…" : "Sync now"}
-              </button>
-            </div>
-            <div style={{ marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono }}>
-              {macrosfirstLastAutoSync
-                ? `Last automatic sync: ${new Date(macrosfirstLastAutoSync).toLocaleString()}`
-                : "No automatic sync yet — runs daily (set macrosfirst_sync_time in config.json, default 04:00), or click \"Sync now\"."}
-            </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 12.5, cursor: "pointer" }}>
-              <input type="checkbox" checked={!!macrosfirstStatus.pushTargets}
-                onChange={(e) => onSetMacrosfirstPushTargets(e.target.checked)} />
-              Push my daily targets to MacrosFirst on every sync
-            </label>
-            <div style={{ fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 }}>
-              Writes this app's calorie, protein, carb and fat targets for today and the coming days into your MacrosFirst
-              Nutritional Plan whenever you Sync, and on the nightly auto-sync. MacrosFirst keeps one set of targets per weekday,
-              so each push rewrites the next 7 days. Turning this on switches an Autopilot or Copilot plan to Manual.
-              Saved as <code>macrosfirst_push_targets</code> in <code>config.json</code>.
-            </div>
-            {macrosfirstStatus.pushTargets && (
-              <div style={{ marginTop: 8, marginLeft: 24, fontSize: 11.5, color: dim, fontFamily: mono }}>
-                {macrosfirstPushing ? "Pushing targets…"
-                  : macrosfirstStatus.lastTargetPush
-                    ? `Last push: ${new Date(macrosfirstStatus.lastTargetPush.at).toLocaleString()} · ` +
-                      `${Object.keys(macrosfirstStatus.lastTargetPush.pushed || {}).length} day(s)` +
-                      (macrosfirstStatus.lastTargetPush.changed ? "" : " · already up to date")
-                    : "No push yet — happens on the next Sync."}
-              </div>
-            )}
-            {macrosfirstStatus.pushTargets && macrosfirstStatus.lastTargetPush?.previousMode &&
-              macrosfirstStatus.lastTargetPush.previousMode !== "Manual" && macrosfirstStatus.lastTargetPush.changed && (
-              <Banner kind="info">Your MacrosFirst plan was on {macrosfirstStatus.lastTargetPush.previousMode}; it's now Manual, with targets from this app.</Banner>
-            )}
-          </div>
-        )}
-        {macrosfirstError && <Banner kind="error">{macrosfirstError}</Banner>}
-        {macrosfirstPushError && <Banner kind="error">{macrosfirstPushError}</Banner>}
-      </>) },
+              {macrosfirstError && <Banner kind="error">{macrosfirstError}</Banner>}
+              {macrosfirstPushError && <Banner kind="error">{macrosfirstPushError}</Banner>}
+            </>) : (macrosfirstError ? <Banner kind="error">{macrosfirstError}</Banner> : null),
+          }} />
+      ) },
 
     { id: "tuning", title: "Model tuning", icon: ICONS.gauge, iconColor: amber,
       keywords: "neat epoc protein carb preload fat floor debt fatigue buffer tsb sliders",

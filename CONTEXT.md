@@ -19,7 +19,7 @@ The tree is grouped by kind rather than flat:
 assets/       Icons, logo, PWA manifest image
 configs/      config.json, schedule_sources/, Tailscale cert/key
 caches/       Strava/intervals.icu response caches
-secrets/      app_store.json, tokens.json — gitignored, never committed
+secrets/      app_store.json, connections.json — gitignored, never committed
 src/js/       Frontend source + compiled output
 src/python/   Backend
 index.html    Served as-is from the project root
@@ -38,12 +38,13 @@ index.html    Served as-is from the project root
 | `src/python/test_*.py` | Unit tests (synthetic fixtures only): `python3 -m unittest discover -s src/python -p 'test_*.py'`. |
 | `src/python/calendar_export.py` | Calendar export logic (stdlib, no I/O): schedule → events, `.ics` text, Google event bodies and the replace diff. |
 | `src/python/google_calendar.py` | Google Calendar API client + OAuth helpers used by `server.py`. |
+| `src/python/connectors/` | Connected apps: one `Connector` per provider (`strava.py`, `intervals.py`, `macrosfirst.py`) on a shared `base.py` (credential store, app config, HTTP client, OAuth state). See Connected apps below. Tests: `test_connectors.py`. |
 | `src/python/repair_store.py` | One-off recovery tool for a corrupted `secrets/app_store.json` (see Concurrency below). Keep around. |
 | `assets/favicon.ico`, `assets/icon-*.png`, `assets/apple-touch-icon.png`, `assets/logo-header.png`, `configs/manifest.json`, `assets/logo-master.svg` | App icon set + PWA manifest. `logo-master.svg` (rounded icon), `logo-maskable.svg` (full-bleed, mark inside the safe zone) and `logo-small.svg` (favicon: heavier bars) are the editable sources. The mark is four bars leaning forward: three teal (swim, bike, run) and the fourth in amber (fuel). Re-render every PNG with `node assets/render_icons.js` (uses the preinstalled Playwright/Chromium), then rebuild the .ico with `convert assets/favicon-16x16.png assets/favicon-32x32.png assets/favicon.ico`. |
 
 Data files server.py creates/manages at runtime (gitignore-worthy, contain personal data and
 secrets — never share these):
-`secrets/app_store.json` (main data store), `secrets/tokens.json` (Strava),
+`secrets/app_store.json` (main data store), `secrets/connections.json` (connected-app credentials),
 `caches/strava_cache.json`, `caches/intervals_cache.json`, `configs/tailscale.crt` / `configs/tailscale.key`.
 
 All of those (plus `configs/config.json` and `configs/schedule_sources/`) live under
@@ -93,14 +94,43 @@ src/js/app.js` confirms the compiled output is valid JS.
 
 ## Integrations
 
+### Connected apps (`src/python/connectors/`)
+- Every provider credential lives in **`secrets/connections.json`** (owner-only, written atomically):
+  `{"connections": {id: {method, account, connectedAt, secret, ...}}, "imported": [ids]}`. Only `secret`
+  holds keys/tokens; `/api/connectors` and the status endpoints are built from the rest and never return it.
+  App-level settings (a provider's OAuth client: Strava `client_id`/`client_secret`,
+  `intervals_client_id`/`intervals_client_secret`) stay in `config.json` (`AppConfig`, under `_json_lock`).
+- A connector (`base.Connector`) describes itself (name, category, auth methods, optional one-time app setup)
+  and implements whichever of `authorize_url`/`complete_oauth` (sign-in) or `connect_fields` (pasted key,
+  checked against the provider before saving) it supports, plus `disconnect`. Server routes are generic:
+  `GET /api/connectors`, `GET /connect/<id>/start|callback` (random single-use `state`, `OAuthStates`, 15 min),
+  `POST /api/connectors/<id>/connect|disconnect|app`. The callback redirects to
+  `/?connector=<id>&result=connected|error&message=…`, which the frontend turns into a banner on Setup.
+- Redirect URIs are built from the address the browser used (`Handler._origin()`: Host header, https on the
+  TLS listener; `public_base_url` in config.json overrides). No more localhost-only Strava connect.
+- Setup → **Connected Apps** is one panel of generic `ConnectorCard`s driven by `/api/connectors`; per-app
+  extras (Strava/intervals last-synced, MacrosFirst Sync now + push targets) go in by connector id. A new
+  connector needs only a module listed in `connectors.default_connectors()`. After a connect, the app runs a
+  first pull for that source (`pendingFirstSync` in `App`).
+- **Upgrade path**: on startup `import_legacy_credentials` copies the pre-connector credentials
+  (`secrets/tokens.json`, `intervals_api_key`/`intervals_athlete_id`, `macrosfirst_api_token` in config.json)
+  into connections.json once per connector. The originals are left in place and no longer read; Disconnect
+  deletes both. Rolling back to pre-connector code works for intervals/MacrosFirst, but Strava will likely
+  need a fresh connect (Strava rotates refresh tokens, so the old tokens.json goes stale).
+- To add a connector: subclass `Connector`, list it in `default_connectors()`, add tests with
+  `test_connectors.FakeHttp`. The sync code still lives in server.py and asks the connector only for
+  credentials (`STRAVA.access()`, `INTERVALS.api_access()`, `MACROSFIRST.token()`).
+
+
 ### Strava
-- OAuth2, server-brokered (`/login`, `/callback` in `server.py`). Config: `client_id`,
-  `client_secret`. Tokens in `tokens.json`.
-- **The OAuth callback only works from `http://localhost:<port>/callback`** — tied to
-  Strava's registered "Authorization Callback Domain". The one-time connect step must
-  happen on the machine running `server.py`, not from a phone over LAN/Tailscale. Guarded
-  both server-side (`WRONG_HOST_LOGIN_HTML`) and client-side (checks
-  `window.location.hostname`).
+- OAuth2 via `connectors/strava.py`. One-time app setup in the Strava card (Client ID/Secret →
+  `client_id`/`client_secret` in config.json), then "Sign in with Strava" (`/connect/strava/start`; the
+  old `/login` and `/callback` redirect there). Tokens in connections.json; `STRAVA.access()` refreshes
+  them under a lock (Strava rotates the refresh token) and flags `problem` if Strava refuses the refresh.
+  Disconnect also calls Strava's `/oauth/deauthorize`.
+- Strava checks only the redirect URI's host against the app's "Authorization Callback Domain", and always
+  allows localhost/127.0.0.1. So signing in works at `http://localhost` with any callback domain, and from
+  another address once the callback domain is that host (the card says which).
 - Activities cached per-date in `strava_cache.json`; only "today" is ever re-fetched live —
   a historical date is fetched from Strava at most once, ever. `/api/strava/activities`
   accepts either `?days=N` (full window, used for the initial bootstrap) or `?dates=csv`
@@ -114,10 +144,13 @@ src/js/app.js` confirms the compiled output is valid JS.
 
 ### intervals.icu
 - Server-side proxy mirroring Strava's exact caching pattern, in `intervals_cache.json`.
-- Config: `intervals_api_key`, `intervals_athlete_id` (default `"0"` — intervals.icu
-  resolves that to whichever athlete the key belongs to).
-- Basic auth to intervals.icu itself: username is the literal string `"API_KEY"`, password
-  is the actual key.
+- `connectors/intervals.py`. API key pasted in the card, checked with `GET /api/v1/athlete/0` (0 = the key's
+  owner), which also fills in the athlete id and name. Basic auth: username is the literal `"API_KEY"`.
+- "Sign in with intervals.icu" (OAuth, `https://intervals.icu/oauth/authorize` →
+  `POST /api/oauth/token` with client_id/client_secret/code; the API then takes `Authorization: Bearer`)
+  is offered when config.json has `intervals_client_id`/`intervals_client_secret` (intervals.icu issues these
+  on request; scope `intervals_oauth_scope`, default `ACTIVITY:READ,WELLNESS:READ`). Untested against a real
+  client: none was available. `INTERVALS.api_access()` gives the right headers either way.
 - Used for CTL/ATL/TSB (recovery/fatigue buffer) and as an activity-data fallback on dates
   Strava has nothing for.
 
@@ -127,13 +160,15 @@ src/js/app.js` confirms the compiled output is valid JS.
   static bearer token (a "personal access token", created at
   `https://app.macrosfirst.com/personal-access-tokens`, looks like `mf_live_...`) — not OAuth,
   so there's no refresh flow, no `/callback`, no localhost-only constraint.
-- Config: `macrosfirst_api_token`, `macrosfirst_sync_time` (default `"04:00"`).
+- `connectors/macrosfirst.py`: token pasted in the card, checked with `GET /v1/users/` (shows the account
+  email). Settings stay in config.json: `macrosfirst_sync_time` (default `"04:00"`), `macrosfirst_push_targets`.
+  The nightly loop always runs and re-reads the connection each time, so connecting later needs no restart.
 - `GET /v1/days?from_date=&to_date=` returns full day detail (max 62 days/request) including a
   `nutrients` map keyed by USDA nutrient code — `macrosfirst_day_macros()` reads calories/
   protein/carbs/fat from there (keys `208`/`203`/`205`/`204`), falling back to the same-named
   top-level fields only if a nutrient key is missing (those top-level fields are marked
   deprecated in the API's own schema).
-- Manual flow: Setup → Nutrition logging connection → "Sync now" (`/api/macrosfirst/sync`, POST) — fetches the last
+- Manual flow: Setup → Connected Apps → MacrosFirst → "Sync now" (`/api/macrosfirst/sync`, POST) — fetches the last
   `MACROSFIRST_SYNC_LOOKBACK_DAYS` (35) days and merges directly into `nutrition-log`'s
   `macrosfirst` slot per date. No column mapping, no preview step — the API already returns
   structured macros.
@@ -216,8 +251,8 @@ text filter on top that matches panel titles, per-panel `keywords`, and the pane
 per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the server store.
 - Setup: Athlete profile, Training data (the "days of training data to pull" `rangeDays` selector +
   manual "Pull training data" button), Import schedule (the `.json` plan drop zone that writes into
-  `schedule_sources/`), Training connections (Strava + intervals.icu status in one panel), Nutrition
-  logging connection (MacrosFirst status + "Sync now"), Model tuning, Goal, App update.
+  `schedule_sources/`), Connected Apps (Strava, intervals.icu, MacrosFirst cards: connect, disconnect,
+  last sync, MacrosFirst "Sync now" + push targets), Model tuning, Goal, App update.
 - Log: manual macros, weight, CSV import. The stored nutrition / training / weight
   logs live behind the "Stored data…" button (a modal with one tab each). The training tab is
   read-only: every cached Strava + intervals.icu activity, with intervals.icu rows on Strava days dimmed
@@ -562,10 +597,8 @@ looking for the longest valid-JSON prefix) — keep it around.
 - HTTP Basic Auth is **always** required — `ensure_auth_config()` auto-generates
   `access_username`/`access_password` into `configs/config.json` on first run if not already set.
   There's no "off" mode; this was a deliberate choice once the server became LAN-reachable.
-- Server binds `0.0.0.0` (LAN/Tailscale-reachable). Strava's OAuth callback is hardcoded to
-  `localhost` and can only be completed on the machine running `server.py` — see the Strava
-  section above. MacrosFirst uses a static bearer token instead of OAuth, so it has no such
-  constraint.
+- Server binds `0.0.0.0` (LAN/Tailscale-reachable). Connected-app sign-ins use the browser's own
+  address as the redirect (see Connected apps); Google Calendar's is still localhost-only.
 - Optional real HTTPS via Tailscale: `tls_enabled` / `tls_hostname` (auto-detected from
   `tailscale status --json` if blank) / `tls_port` (default `port + 1`). Runs as a **second**
   listener alongside the plain-HTTP one (doesn't replace it — this is what keeps local OAuth
@@ -580,12 +613,14 @@ looking for the longest valid-JSON prefix) — keep it around.
 
 | Field | Default if omitted | Purpose |
 |---|---|---|
-| `client_id` / `client_secret` | — (required) | Strava app credentials |
+| `client_id` / `client_secret` | — | Strava API application (set from the Strava card's app setup) |
+| `intervals_client_id` / `intervals_client_secret` / `intervals_oauth_scope` | — / — / `ACTIVITY:READ,WELLNESS:READ` | Optional intervals.icu OAuth client: enables "Sign in with intervals.icu" |
+| `public_base_url` | from the request | Base URL for OAuth redirect URIs (behind a reverse proxy) |
 | `port` | 8081 | Main HTTP port |
 | `access_username` / `access_password` | auto-generated | Basic Auth login |
-| `intervals_api_key` / `intervals_athlete_id` | — / `"0"` | intervals.icu |
+| `intervals_api_key` / `intervals_athlete_id` | — | Pre-connector; imported into connections.json once, then ignored |
 | `tls_enabled` / `tls_hostname` / `tls_port` | false / auto-detect / `port+1` | Tailscale HTTPS |
-| `macrosfirst_api_token` | — | MacrosFirst personal access token |
+| `macrosfirst_api_token` | — | Pre-connector; imported into connections.json once, then ignored |
 | `macrosfirst_sync_time` | `"04:00"` | Daily auto-sync time (24h, local time) |
 | `macrosfirst_push_targets` | `false` | Push the app's daily targets into MacrosFirst's Nutritional Plan on Sync (toggle in Setup) |
 | `google_client_id` / `google_client_secret` | — | Google OAuth client ("Web application") for calendar export |

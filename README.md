@@ -17,7 +17,7 @@ docker compose up -d --build
 ```
 
 This builds the image and runs it with the project directory mounted in, so
-`configs/config.json`, `secrets/tokens.json`, the `caches/`, and
+`configs/config.json`, `secrets/connections.json`, the `caches/`, and
 `secrets/app_store.json` are read/written straight from your checkout and
 persist across restarts — same as running `python3 src/python/server.py`
 directly. Copy `configs/config.example.json` to `configs/config.json` first
@@ -103,6 +103,31 @@ container restarts on boot as long as the Docker daemon is enabled at boot. The
 in-app Update button is turned off on a remote install; update it with
 `deploy.sh` from here.
 
+## Connected Apps
+
+Setup → **Connected Apps** connects Strava, intervals.icu and MacrosFirst from
+the app, with no config.json editing or restart:
+
+- **Strava**: a one-time setup of your own Strava API application (the card
+  links to strava.com/settings/api, shows the Website and Authorization
+  Callback Domain to enter, and takes the Client ID and Secret), then
+  **Sign in with Strava**. Signing in from `http://localhost` on the server
+  always works. From another address (LAN, Tailscale), set the app's
+  callback domain to that host first; the card tells you which.
+- **intervals.icu**: paste the API key from Settings → Developer Settings.
+  It's checked, and the athlete is filled in for you.
+- **MacrosFirst**: create a personal access token (the card links to the
+  page) and paste it. It's checked before it's saved.
+
+Credentials are kept in `secrets/connections.json`, never sent to the
+browser. **Disconnect** removes them (and revokes Strava's access). Each
+app gets a first sync right after it connects.
+
+Upgrading from an older version: on first start, the existing Strava
+sign-in (`secrets/tokens.json`) and the intervals.icu/MacrosFirst keys in
+`config.json` are copied into `connections.json`. The originals are left in
+place, no longer read; Disconnect deletes them too.
+
 ## Race Training Mode
 
 Setup → Goal → **Race Training Mode** (it replaces the old IronMan mode, and
@@ -150,7 +175,7 @@ download or a subscription link from the same card.
 assets/       Icons, logo, PWA manifest image
 configs/      config.json, manifest.json, schedule_sources/, Tailscale cert/key
 caches/       Strava/intervals.icu response caches
-secrets/      app_store.json (data store), tokens.json, google_tokens.json — gitignored, never committed
+secrets/      app_store.json (data store), connections.json, google_tokens.json — gitignored, never committed
 src/js/       Frontend source (app-source.jsx) and compiled output (app.js)
 src/python/   Backend: server.py and its helper scripts
 deploy/       deploy.sh (push to a remote over ssh) and its helpers

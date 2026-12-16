@@ -1411,6 +1411,11 @@
         }
         setLoaded(true);
       })();
+      loadConnectionStatus();
+    }, []);
+    const [connectorsInfo, setConnectorsInfo] = useState(null);
+    function loadConnectionStatus() {
+      fetch("/api/connectors").then((r) => r.json()).then(setConnectorsInfo).catch(() => setConnectorsInfo({ connectors: [], unreachable: true }));
       fetch("/api/strava/status").then((r) => r.json()).then((s) => {
         setStravaStatus({ ...s, checked: true });
       }).catch(() => setStravaStatus({ connected: false, checked: true, unreachable: true }));
@@ -1420,7 +1425,17 @@
       fetch("/api/macrosfirst/status").then((r) => r.json()).then((s) => {
         setMacrosfirstStatus({ ...s, checked: true });
       }).catch(() => setMacrosfirstStatus({ connected: false, checked: true, unreachable: true }));
+    }
+    const [connectResult, setConnectResult] = useState(() => takeConnectResultFromUrl());
+    useEffect(() => {
+      if (connectResult) setTab((cur) => cur != null ? cur : "setup");
     }, []);
+    const [pendingFirstSync, setPendingFirstSync] = useState(() => (connectResult == null ? void 0 : connectResult.ok) ? [connectResult.id] : []);
+    function onConnectionsChanged(id, action) {
+      if (action === "connect") setPendingFirstSync((p) => [...p.filter((x) => x !== id), id]);
+      setConnectResult(null);
+      loadConnectionStatus();
+    }
     useEffect(() => {
       if (loaded) storageSet("profile", profile);
     }, [profile, loaded]);
@@ -1517,6 +1532,16 @@
       if (!loaded || !stravaStatus.checked || !intervalsStatus.checked || !macrosfirstStatus.checked) return;
       setTab(fullyConfigured ? "dashboard" : "setup");
     }, [tab, loaded, stravaStatus.checked, intervalsStatus.checked, macrosfirstStatus.checked, fullyConfigured]);
+    useEffect(() => {
+      if (!loaded || !pendingFirstSync.length) return;
+      const ready = { strava: stravaStatus.connected, intervals: intervalsStatus.configured, macrosfirst: macrosfirstStatus.connected };
+      const go = pendingFirstSync.filter((id) => ready[id]);
+      if (!go.length) return;
+      setPendingFirstSync((p) => p.filter((id) => !go.includes(id)));
+      if (go.includes("strava")) fetchStrava();
+      if (go.includes("intervals")) fetchIntervals();
+      if (go.includes("macrosfirst")) syncMacrosFirstAndPush();
+    }, [loaded, pendingFirstSync, stravaStatus.connected, intervalsStatus.configured, macrosfirstStatus.connected]);
     useEffect(() => {
       const t = setTimeout(() => setTab((cur) => cur != null ? cur : "setup"), 8e3);
       return () => clearTimeout(t);
@@ -2244,6 +2269,7 @@
         .navbtn:not(.active):hover { color: ${paper}; }
         .btn-primary { background: ${cyan}; color: ${ink}; border:none; padding: 10px 18px; border-radius: 4px; font-weight:700; font-size: 13px; cursor:pointer; letter-spacing:0.02em; display:inline-flex; align-items:center; gap:7px; }
         .btn-primary:disabled { opacity: 0.5; cursor: default; }
+        .btn-link { background: none; border: none; padding: 0; color: ${cyan}; cursor: pointer; font-size: inherit; font-family: inherit; text-decoration: underline; }
         .btn-ghost { background: transparent; color: ${paper}; border: 1px solid ${line}; padding: 9px 16px; border-radius: 4px; font-weight:600; font-size: 13px; cursor:pointer; }
         table.data { width:100%; border-collapse: collapse; font-family: ${mono}; font-size: 12.5px; }
         table.data th { text-align:right; padding: 8px 10px; color: ${dim}; font-weight:600; border-bottom: 1px solid ${line}; text-transform:uppercase; font-size:10.5px; letter-spacing:0.05em; position: sticky; top: 0; background: ${panel}; z-index: 1; }
@@ -2331,7 +2357,11 @@
         macrosfirstLastAutoSync,
         onSetMacrosfirstPushTargets: setMacrosfirstPushTargets,
         macrosfirstPushing,
-        macrosfirstPushError
+        macrosfirstPushError,
+        connectorsInfo,
+        connectResult,
+        onDismissConnectResult: () => setConnectResult(null),
+        onConnectionsChanged
       }
     ), tab === "import" && /* @__PURE__ */ React.createElement(
       ImportTab,
@@ -2619,15 +2649,168 @@
       ))
     ), importFileError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, importFileError), !importFileError && importFileNotice && /* @__PURE__ */ React.createElement(Banner, { kind: "success" }, importFileNotice));
   }
-  function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError }) {
+  const CONNECTOR_LOOK = {
+    strava: { icon: ICONS.flame, color: amber },
+    intervals: { icon: ICONS.activity, color: cyan },
+    macrosfirst: { icon: ICONS.upload, color: mint }
+  };
+  const CONNECTOR_METHOD_LABEL = { oauth: "signed in", api_key: "API key", token: "access token" };
+  function connectorSummary(info, id) {
+    var _a, _b, _c;
+    const c = (_a = info == null ? void 0 : info.connectors) == null ? void 0 : _a.find((x) => x.id === id);
+    if (!c) return info ? "unavailable" : "checking\u2026";
+    if ((_b = c.status) == null ? void 0 : _b.problem) return "needs sign-in";
+    return ((_c = c.status) == null ? void 0 : _c.connected) ? "connected" : "not connected";
+  }
+  function takeConnectResultFromUrl() {
+    try {
+      const q = new URLSearchParams(window.location.search);
+      const id = q.get("connector");
+      if (!id) return null;
+      window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+      writePanelState("setup", { ...readPanelState("setup"), connections: true });
+      return { id, ok: q.get("result") === "connected", message: q.get("message") };
+    } catch {
+      return null;
+    }
+  }
+  function ConnectedAppsPanel({ info, result, onDismissResult, onChanged, extras = {} }) {
+    var _a;
+    if (!info) return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Checking connections\u2026");
+    if (info.unreachable) {
+      return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Can't reach the server. Make sure this page is served by ", /* @__PURE__ */ React.createElement("code", null, "server.py"), ", not a plain file server.");
+    }
+    const resultName = result && (((_a = info.connectors.find((c) => c.id === result.id)) == null ? void 0 : _a.name) || result.id);
+    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, "Where this app gets your training and food data. Sign-ins and keys stay on the server (", /* @__PURE__ */ React.createElement("code", null, "secrets/connections.json"), "), never in the browser, and every device that logs in here shares them."), result && /* @__PURE__ */ React.createElement(Banner, { kind: result.ok ? "success" : "error" }, result.ok ? `${resultName} is connected. Pulling your data now.` : `${resultName}: ${result.message || "sign-in failed."}`, " ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: onDismissResult }, "Dismiss")), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 12, marginTop: 16 } }, info.connectors.map((c) => /* @__PURE__ */ React.createElement(ConnectorCard, { key: c.id, c, onChanged, extra: extras[c.id] }))));
+  }
+  function ConnectorFields({ fields, values, onChange, autoFocus }) {
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 10, gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))" } }, fields.map((f, i) => /* @__PURE__ */ React.createElement(Field, { key: f.name, label: f.label }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: f.secret ? "password" : "text",
+        autoComplete: "off",
+        spellCheck: false,
+        placeholder: f.placeholder || "",
+        autoFocus: autoFocus && i === 0,
+        value: values[f.name] || "",
+        onChange: (e) => onChange({ ...values, [f.name]: e.target.value })
+      }
+    ))));
+  }
+  function ConnectorSteps({ steps, url, label }) {
+    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("ol", { style: { margin: "0 0 12px", paddingLeft: 20, fontSize: 12.5, lineHeight: 1.6, color: paper } }, steps.map((s, i) => /* @__PURE__ */ React.createElement("li", { key: i }, s))), url && /* @__PURE__ */ React.createElement(
+      "a",
+      {
+        className: "btn-ghost",
+        href: url,
+        target: "_blank",
+        rel: "noreferrer",
+        style: { textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 6, marginBottom: 14, fontSize: 12.5 }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 12 }),
+      " ",
+      label || "Open",
+      " \u2197"
+    ));
+  }
+  function CopyValue({ label, value }) {
+    const [copied, setCopied] = useState(false);
+    const canCopy = typeof navigator !== "undefined" && navigator.clipboard && window.isSecureContext;
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", { style: { color: dim, minWidth: 200 } }, label), /* @__PURE__ */ React.createElement("code", { style: { userSelect: "all", background: panel, border: `1px solid ${line}`, borderRadius: 3, padding: "2px 6px" } }, value), canCopy && /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: () => navigator.clipboard.writeText(value).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {
+    }) }, copied ? "copied" : "copy"));
+  }
+  function ConnectorCard({ c, onChanged, extra }) {
+    var _a;
+    const st = c.status || {};
+    const app = c.appSetup;
+    const look = CONNECTOR_LOOK[c.id] || { icon: ICONS.link, color: cyan };
+    const [openMethod, setOpenMethod] = useState(null);
+    const [showApp, setShowApp] = useState(false);
+    const [values, setValues] = useState({});
+    const [appValues, setAppValues] = useState({});
+    const [busy, setBusy] = useState(null);
+    const [error, setError] = useState(null);
+    const [notice, setNotice] = useState(null);
+    const needsApp = !!(app && app.required && !app.configured);
+    const connected = !!st.connected;
+    const acct = st.account || {};
+    const who = acct.name || (acct.id != null && acct.id !== "0" ? `athlete ${acct.id}` : null);
+    const post = async (action, payload) => {
+      setBusy(action);
+      setError(null);
+      setNotice(null);
+      try {
+        const res = await fetch(`/api/connectors/${c.id}/${action}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {})
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
+        setValues({});
+        setAppValues({});
+        setOpenMethod(null);
+        setShowApp(false);
+        if (data.signedOut) setNotice(`That's a different API application, so you're signed out of ${c.name}. Sign in again.`);
+        onChanged(c.id, action);
+      } catch (e) {
+        setError(e.message || "Request failed.");
+      } finally {
+        setBusy(null);
+      }
+    };
+    const disconnect = () => {
+      const revoke = c.id === "strava" ? " This also revokes the app's access in your Strava account." : "";
+      if (confirm(`Disconnect ${c.name}?${revoke}
+
+Data already synced stays; nothing new comes in until you connect again.`)) post("disconnect");
+    };
+    const statusColor = st.problem ? coral : connected ? mint : dim;
+    const statusText = st.problem ? "Needs sign-in" : connected ? "Connected" : "Not connected";
+    const appSetupForm = app && /* @__PURE__ */ React.createElement("div", { style: { border: `1px dashed ${line}`, borderRadius: 4, padding: "12px 14px", marginTop: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 600, fontSize: 13, marginBottom: 8 } }, app.configured ? "Change the API application" : "One-time setup: your own API application"), /* @__PURE__ */ React.createElement(ConnectorSteps, { steps: app.steps, url: app.consoleUrl, label: app.consoleLabel }), ((_a = app.values) == null ? void 0 : _a.length) > 0 && /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6, marginBottom: 12 } }, app.values.map((v) => /* @__PURE__ */ React.createElement(CopyValue, { key: v.label, label: v.label, value: v.value }))), app.note && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: amber, marginBottom: 12, lineHeight: 1.5 } }, app.note), /* @__PURE__ */ React.createElement("form", { onSubmit: (e) => {
+      e.preventDefault();
+      post("app", { fields: appValues });
+    } }, /* @__PURE__ */ React.createElement(ConnectorFields, { fields: app.fields, values: appValues, onChange: setAppValues }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 12 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", type: "submit", disabled: !!busy }, busy === "app" ? "Saving\u2026" : "Save"), app.configured && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", type: "button", onClick: () => setShowApp(false) }, "Cancel"))));
+    const methods = c.authMethods || [];
+    const connectControls = /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, needsApp && appSetupForm, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: needsApp ? 12 : 0 } }, methods.map((m, i) => {
+      if (m.type === "oauth") {
+        return m.ready ? /* @__PURE__ */ React.createElement("a", { key: m.type, className: "btn-primary", href: m.startUrl, style: { textDecoration: "none" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 13, color: ink }), " ", m.label) : /* @__PURE__ */ React.createElement("button", { key: m.type, className: "btn-primary", disabled: true, title: "Finish the setup above first" }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 13, color: ink }), " ", m.label);
+      }
+      if (openMethod === m.type) return null;
+      return /* @__PURE__ */ React.createElement("button", { key: m.type, className: i === 0 ? "btn-primary" : "btn-ghost", onClick: () => {
+        setOpenMethod(m.type);
+        setError(null);
+      } }, i === 0 && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 13, color: ink }), " ", m.label);
+    })), methods.filter((m) => m.type === "oauth" && m.ready).length > 0 && (app == null ? void 0 : app.note) && !needsApp && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 8, lineHeight: 1.5 } }, app.note), methods.filter((m) => m.type === openMethod).map((m) => /* @__PURE__ */ React.createElement(
+      "form",
+      {
+        key: m.type,
+        onSubmit: (e) => {
+          e.preventDefault();
+          post("connect", { method: m.type, fields: values });
+        },
+        style: { border: `1px dashed ${line}`, borderRadius: 4, padding: "12px 14px", marginTop: 12 }
+      },
+      /* @__PURE__ */ React.createElement(ConnectorSteps, { steps: m.steps || [], url: m.helpUrl, label: m.helpLabel }),
+      /* @__PURE__ */ React.createElement(ConnectorFields, { fields: m.fields || [], values, onChange: setValues, autoFocus: true }),
+      /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 12 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", type: "submit", disabled: !!busy }, busy === "connect" ? "Checking\u2026" : "Check & connect"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", type: "button", onClick: () => {
+        setOpenMethod(null);
+        setValues({});
+        setError(null);
+      } }, "Cancel"))
+    )));
+    return /* @__PURE__ */ React.createElement("div", { "data-connector": c.id, style: { border: `1px solid ${line}`, borderRadius: 6, padding: "14px 16px", background: panel2 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 8 } }, /* @__PURE__ */ React.createElement(Icon, { path: look.icon, size: 16, color: look.color }), " ", c.name), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.07em", color: dim, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px" } }, c.category), /* @__PURE__ */ React.createElement("span", { style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: statusColor, fontWeight: 600 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, background: statusColor } }), " ", statusText)), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginTop: 6, lineHeight: 1.5 } }, c.description), connected && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, marginTop: 12, flexWrap: "wrap", fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: mint }), /* @__PURE__ */ React.createElement("span", null, who ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Connected as ", /* @__PURE__ */ React.createElement("b", null, who)) : "Connected", /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, ` \xB7 ${CONNECTOR_METHOD_LABEL[st.method] || st.method}`, st.connectedAt ? ` \xB7 since ${new Date(st.connectedAt * 1e3).toLocaleDateString()}` : "")), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", style: { marginLeft: "auto", padding: "5px 12px", fontSize: 12 }, disabled: !!busy, onClick: disconnect }, busy === "disconnect" ? "Disconnecting\u2026" : "Disconnect")), st.problem && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, st.problem), !connected && connectControls, connected && (app == null ? void 0 : app.configured) && (showApp ? appSetupForm : /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 8 } }, app.summary, " \xB7 ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: () => setShowApp(true) }, "change"))), notice && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, notice), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), extra && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${line}` } }, extra));
+  }
+  function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError, connectorsInfo, connectResult, onDismissConnectResult, onConnectionsChanged }) {
     var _a, _b, _c, _d;
     const set = (k) => (e) => setProfile((p) => ({ ...p, [k]: e.target.value }));
     const units = profile.units || "metric";
     const [weightText, onWeightChange] = useUnitInput(profile.weightKg, units, kgToDisplay, displayToKg, 1);
     const [heightText, onHeightChange] = useUnitInput(profile.heightCm, units, cmToDisplayLen, displayToCm, 1);
-    const stravaSummary = !stravaStatus.checked ? "checking\u2026" : stravaStatus.connected ? "connected" : "not connected";
-    const mfSummary = !macrosfirstStatus.checked ? "checking\u2026" : macrosfirstStatus.unreachable ? "server unreachable" : macrosfirstStatus.configError ? "not configured" : "connected";
-    const intervalsSummary = !intervalsStatus.checked ? "checking\u2026" : intervalsStatus.configured ? "configured" : "not configured";
     const panels = [
       {
         id: "profile",
@@ -2672,27 +2855,40 @@
         content: /* @__PURE__ */ React.createElement(ScheduleImportPanel, { onImportFile: onImportScheduleFile, importFileError: scheduleImportError, importFileNotice: scheduleImportNotice })
       },
       {
-        id: "training-connections",
-        title: "Training connections",
+        id: "connections",
+        title: "Connected Apps",
         icon: ICONS.link,
-        keywords: "strava intervals.icu intervals training calories oauth connect optional wellness tsb ctl atl api key",
-        summary: `Strava ${stravaSummary} \xB7 intervals.icu ${intervalsSummary}`,
-        content: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 6, display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 15, color: amber }), " Strava"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "Strava only exposes accurate per-activity ", /* @__PURE__ */ React.createElement("code", null, "calories"), " through an authenticated, server-side call \u2014 this runs through ", /* @__PURE__ */ React.createElement("code", null, "server.py"), " next to this page, which keeps your client secret out of the browser. See ", /* @__PURE__ */ React.createElement("code", null, "config.example.json"), " for setup. Every pull is cached to disk by date server-side, so repeat pulls only ever hit Strava for today \u2014 a fresh nutrition entry also triggers a background sync for just that date."), !stravaStatus.checked ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Checking connection\u2026") : stravaStatus.unreachable ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Can't reach the local server. Make sure you're running this page via ", /* @__PURE__ */ React.createElement("code", null, "python3 server.py"), ", not a plain file server.") : stravaStatus.configError ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Server is missing ", /* @__PURE__ */ React.createElement("code", null, "config.json"), " \u2014 copy ", /* @__PURE__ */ React.createElement("code", null, "config.example.json"), ", fill in your Strava client_id/secret, and restart ", /* @__PURE__ */ React.createElement("code", null, "server.py"), ".") : stravaStatus.connected ? /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: mint }), /* @__PURE__ */ React.createElement("span", null, "Connected", ((_a = stravaStatus.athlete) == null ? void 0 : _a.firstname) ? ` as ${stravaStatus.athlete.firstname} ${stravaStatus.athlete.lastname || ""}` : "")) : ["localhost", "127.0.0.1"].includes(window.location.hostname) ? /* @__PURE__ */ React.createElement("a", { className: "btn-primary", href: "/login", style: { textDecoration: "none", width: "fit-content" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 13, color: ink }), " Connect to Strava") : /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, "Connect from ", /* @__PURE__ */ React.createElement("code", null, "http://localhost:", window.location.port, "/"), " on the computer running ", /* @__PURE__ */ React.createElement("code", null, "server.py"), " \u2014 Strava's OAuth callback only works there. Every device on this network shares that connection automatically once it's made."), stravaLastFetched && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, "last synced ", new Date(stravaLastFetched).toLocaleString(), " \xB7 ", stravaSyncedCount, " day", stravaSyncedCount === 1 ? "" : "s", " covered"), stravaError && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, background: "rgba(225,96,77,0.12)", border: `1px solid ${coral}`, borderRadius: 4, padding: "10px 12px", fontSize: 12.5, display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 15, color: coral }), /* @__PURE__ */ React.createElement("span", null, stravaError)), /* @__PURE__ */ React.createElement("div", { style: { borderTop: `1px solid ${line}`, margin: "20px 0 16px" } }), /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 6, display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.activity, size: 15, color: cyan }), " intervals.icu ", /* @__PURE__ */ React.createElement("span", { style: { color: dim, fontWeight: 400, fontSize: 12.5 } }, "(optional \u2014 wellness / TSB only)")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "Used only for CTL/ATL/TSB (recovery buffer below) and as a calorie fallback on days Strava has no data. Fetched and cached server-side too, the same way as Strava \u2014 add ", /* @__PURE__ */ React.createElement("code", null, "intervals_api_key"), "(and optionally ", /* @__PURE__ */ React.createElement("code", null, "intervals_athlete_id"), ", default ", /* @__PURE__ */ React.createElement("code", null, "0"), ") to ", /* @__PURE__ */ React.createElement("code", null, "config.json"), "and restart ", /* @__PURE__ */ React.createElement("code", null, "server.py"), ". Get the key from intervals.icu \u2192 Settings \u2192 Developer Settings."), !intervalsStatus.checked ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Checking connection\u2026") : intervalsStatus.unreachable ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Can't reach the local server. Make sure you're running this page via ", /* @__PURE__ */ React.createElement("code", null, "python3 server.py"), ", not a plain file server.") : intervalsStatus.configured ? /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: mint }), /* @__PURE__ */ React.createElement("span", null, "Configured \u2014 athlete ", intervalsStatus.athleteId)) : /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Not configured \u2014 add ", /* @__PURE__ */ React.createElement("code", null, "intervals_api_key"), " to ", /* @__PURE__ */ React.createElement("code", null, "config.json"), " and restart the server to enable this."), lastFetched && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, "last synced ", new Date(lastFetched).toLocaleString(), " \xB7 ", intervalsSyncedCount, " day", intervalsSyncedCount === 1 ? "" : "s", " covered"))
-      },
-      {
-        id: "macrosfirst",
-        title: "Nutrition logging connection",
-        icon: ICONS.upload,
-        keywords: "macrosfirst macros first api sync nutrition import automatic token push targets nutritional plan",
-        summary: mfSummary,
-        content: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "MacrosFirst \u2014 pulls your daily log directly from MacrosFirst's personal API, through", /* @__PURE__ */ React.createElement("code", null, " server.py"), ". See ", /* @__PURE__ */ React.createElement("code", null, "config.example.json"), " for setup."), !macrosfirstStatus.checked ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Checking connection\u2026") : macrosfirstStatus.unreachable ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Can't reach the local server. Make sure you're running this page via ", /* @__PURE__ */ React.createElement("code", null, "python3 server.py"), ", not a plain file server.") : macrosfirstStatus.configError ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Not configured \u2014 add ", /* @__PURE__ */ React.createElement("code", null, "macrosfirst_api_token"), " to ", /* @__PURE__ */ React.createElement("code", null, "config.json"), " and restart the server.") : /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: mint }), /* @__PURE__ */ React.createElement("span", null, "Connected")), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: onSyncMacrosFirst, disabled: macrosfirstFetching }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.refresh, size: 13, color: ink }), " ", macrosfirstFetching ? "Syncing\u2026" : "Sync now")), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, macrosfirstLastAutoSync ? `Last automatic sync: ${new Date(macrosfirstLastAutoSync).toLocaleString()}` : 'No automatic sync yet \u2014 runs daily (set macrosfirst_sync_time in config.json, default 04:00), or click "Sync now".'), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 12.5, cursor: "pointer" } }, /* @__PURE__ */ React.createElement(
-          "input",
+        defaultOpen: !!connectorsInfo && ((_a = connectorsInfo.connectors) == null ? void 0 : _a.some((c) => {
+          var _a2;
+          return !((_a2 = c.status) == null ? void 0 : _a2.connected) && c.id !== "intervals";
+        })),
+        keywords: "strava intervals.icu intervals macrosfirst macros first connect sign in login oauth api key token disconnect training nutrition calories wellness tsb ctl atl sync push targets nutritional plan",
+        summary: ["strava", "intervals", "macrosfirst"].map((id) => {
+          var _a2;
+          const c = (_a2 = connectorsInfo == null ? void 0 : connectorsInfo.connectors) == null ? void 0 : _a2.find((x) => x.id === id);
+          return `${c ? c.name : id} ${connectorSummary(connectorsInfo, id)}`;
+        }).join(" \xB7 "),
+        content: /* @__PURE__ */ React.createElement(
+          ConnectedAppsPanel,
           {
-            type: "checkbox",
-            checked: !!macrosfirstStatus.pushTargets,
-            onChange: (e) => onSetMacrosfirstPushTargets(e.target.checked)
+            info: connectorsInfo,
+            result: connectResult,
+            onDismissResult: onDismissConnectResult,
+            onChanged: onConnectionsChanged,
+            extras: {
+              strava: stravaLastFetched || stravaError ? /* @__PURE__ */ React.createElement(React.Fragment, null, stravaLastFetched && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, fontFamily: mono } }, "last synced ", new Date(stravaLastFetched).toLocaleString(), " \xB7 ", stravaSyncedCount, " day", stravaSyncedCount === 1 ? "" : "s", " covered"), stravaError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, stravaError)) : null,
+              intervals: lastFetched ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, fontFamily: mono } }, "last synced ", new Date(lastFetched).toLocaleString(), " \xB7 ", intervalsSyncedCount, " day", intervalsSyncedCount === 1 ? "" : "s", " covered") : null,
+              macrosfirst: macrosfirstStatus.connected ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: onSyncMacrosFirst, disabled: macrosfirstFetching }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.refresh, size: 13, color: ink }), " ", macrosfirstFetching ? "Syncing\u2026" : "Sync now")), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, macrosfirstLastAutoSync ? `Last automatic sync: ${new Date(macrosfirstLastAutoSync).toLocaleString()}` : 'No automatic sync yet \u2014 runs daily (set macrosfirst_sync_time in config.json, default 04:00), or click "Sync now".'), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 12.5, cursor: "pointer" } }, /* @__PURE__ */ React.createElement(
+                "input",
+                {
+                  type: "checkbox",
+                  checked: !!macrosfirstStatus.pushTargets,
+                  onChange: (e) => onSetMacrosfirstPushTargets(e.target.checked)
+                }
+              ), "Push my daily targets to MacrosFirst on every sync"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 } }, "Writes this app's calorie, protein, carb and fat targets for today and the coming days into your MacrosFirst Nutritional Plan whenever you Sync, and on the nightly auto-sync. MacrosFirst keeps one set of targets per weekday, so each push rewrites the next 7 days. Turning this on switches an Autopilot or Copilot plan to Manual. Saved as ", /* @__PURE__ */ React.createElement("code", null, "macrosfirst_push_targets"), " in ", /* @__PURE__ */ React.createElement("code", null, "config.json"), "."), macrosfirstStatus.pushTargets && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 8, marginLeft: 24, fontSize: 11.5, color: dim, fontFamily: mono } }, macrosfirstPushing ? "Pushing targets\u2026" : macrosfirstStatus.lastTargetPush ? `Last push: ${new Date(macrosfirstStatus.lastTargetPush.at).toLocaleString()} \xB7 ${Object.keys(macrosfirstStatus.lastTargetPush.pushed || {}).length} day(s)` + (macrosfirstStatus.lastTargetPush.changed ? "" : " \xB7 already up to date") : "No push yet \u2014 happens on the next Sync."), macrosfirstStatus.pushTargets && ((_b = macrosfirstStatus.lastTargetPush) == null ? void 0 : _b.previousMode) && macrosfirstStatus.lastTargetPush.previousMode !== "Manual" && macrosfirstStatus.lastTargetPush.changed && /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Your MacrosFirst plan was on ", macrosfirstStatus.lastTargetPush.previousMode, "; it's now Manual, with targets from this app.")), macrosfirstError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, macrosfirstError), macrosfirstPushError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, macrosfirstPushError)) : macrosfirstError ? /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, macrosfirstError) : null
+            }
           }
-        ), "Push my daily targets to MacrosFirst on every sync"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 } }, "Writes this app's calorie, protein, carb and fat targets for today and the coming days into your MacrosFirst Nutritional Plan whenever you Sync, and on the nightly auto-sync. MacrosFirst keeps one set of targets per weekday, so each push rewrites the next 7 days. Turning this on switches an Autopilot or Copilot plan to Manual. Saved as ", /* @__PURE__ */ React.createElement("code", null, "macrosfirst_push_targets"), " in ", /* @__PURE__ */ React.createElement("code", null, "config.json"), "."), macrosfirstStatus.pushTargets && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 8, marginLeft: 24, fontSize: 11.5, color: dim, fontFamily: mono } }, macrosfirstPushing ? "Pushing targets\u2026" : macrosfirstStatus.lastTargetPush ? `Last push: ${new Date(macrosfirstStatus.lastTargetPush.at).toLocaleString()} \xB7 ${Object.keys(macrosfirstStatus.lastTargetPush.pushed || {}).length} day(s)` + (macrosfirstStatus.lastTargetPush.changed ? "" : " \xB7 already up to date") : "No push yet \u2014 happens on the next Sync."), macrosfirstStatus.pushTargets && ((_b = macrosfirstStatus.lastTargetPush) == null ? void 0 : _b.previousMode) && macrosfirstStatus.lastTargetPush.previousMode !== "Manual" && macrosfirstStatus.lastTargetPush.changed && /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Your MacrosFirst plan was on ", macrosfirstStatus.lastTargetPush.previousMode, "; it's now Manual, with targets from this app.")), macrosfirstError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, macrosfirstError), macrosfirstPushError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, macrosfirstPushError))
+        )
       },
       {
         id: "tuning",
