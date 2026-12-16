@@ -675,42 +675,70 @@ function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePc
   }
   return out;
 }
-// Day limits: a max total duration per weekday, in minutes, keyed by weekday
-// (0 = Sun); a day missing from it has no limit. On a day whose items add up
-// to more than its limit, every item is scaled down by the same factor so
-// the day fits, rounded down (to quantStep when that leaves something, else
-// to the minute, never below 1) so the limit is never overshot by rounding.
-// Only the items passed in count toward a day. items: [{ date, durationMin }];
-// returns the new durations, in order.
-function capDayDurations(items, dayMaxMin, quantStep = 0) {
+// Day limits, per weekday (0 = Sun) and per workout type, in minutes:
+// { [weekday]: { all?: min, Run?: min, Ride?: min, ... } } — `all` is the
+// day's total; a missing key has no limit. On each day, every type over its
+// own limit has its sessions scaled down by the same factor so it fits, then
+// if the whole day is still over `all`, every session is scaled down by the
+// same factor. Scaled durations are rounded down (to quantStep when that
+// leaves something, else to the minute, never below 1) so a limit is never
+// overshot by rounding. Only the items passed in count toward a day.
+// items: [{ date, durationMin, activityType }] (or with activityType on
+// `occ`, as plan items have); returns the new durations, in order.
+function capDayDurations(items, limits, quantStep = 0) {
   const out = items.map((it) => it.durationMin);
-  if (!dayMaxMin) return out;
-  const byDate = new Map();
-  items.forEach((it, i) => (byDate.get(it.date) || byDate.set(it.date, []).get(it.date)).push(i));
-  for (const [date, idxs] of byDate) {
-    const max = dayMaxMin[weekdayOfKey(date)];
-    if (!(max > 0)) continue;
+  if (!limits) return out;
+  const typeOf = (it) => normalizeActivityType(it.activityType ?? (it.occ && it.occ.activityType));
+  const shrink = (idxs, max) => {
     const total = idxs.reduce((s, i) => s + out[i], 0);
-    if (total <= max) continue;
+    if (!(max > 0) || total <= max) return;
     const f = max / total;
     for (const i of idxs) {
       const d = out[i] * f;
       const q = quantStep ? Math.floor(d / quantStep) * quantStep : 0;
       out[i] = q > 0 ? q : Math.max(1, Math.floor(d));
     }
+  };
+  const byDate = new Map();
+  items.forEach((it, i) => (byDate.get(it.date) || byDate.set(it.date, []).get(it.date)).push(i));
+  for (const [date, idxs] of byDate) {
+    const lim = limits[weekdayOfKey(date)];
+    if (!lim) continue;
+    for (const t of ACTIVITY_TYPES) if (lim[t]) shrink(idxs.filter((i) => typeOf(items[i]) === t), lim[t]);
+    if (lim.all) shrink(idxs, lim.all);
   }
   return out;
 }
-// profile.designerDayLimits ({ [weekday]: "1.5" } — hours, as typed) ->
-// { [weekday]: minutes } for capDayDurations; null when no day has a limit.
+const DAY_LIMIT_KEYS = ["all", ...ACTIVITY_TYPES];
+// profile.designerDayLimits ({ [weekday]: { all: "1.5", Run: "1" } } — hours,
+// as typed; an older plain "1.5" per weekday is that day's total) -> minutes
+// for capDayDurations; null when nothing has a limit.
+function dayLimitsRawFor(raw, d) {
+  const v = raw && raw[d];
+  return v && typeof v === "object" ? v : (v != null && v !== "" ? { all: v } : {});
+}
 function getDayLimitsMin(profile) {
   const raw = (profile && profile.designerDayLimits) || {};
   const out = {};
   for (let d = 0; d < 7; d++) {
-    const h = parseFloat(raw[d]);
-    if (h > 0) out[d] = Math.round(h * 60);
+    const day = dayLimitsRawFor(raw, d);
+    const lim = {};
+    for (const k of DAY_LIMIT_KEYS) {
+      const h = parseFloat(day[k]);
+      if (h > 0) lim[k] = Math.round(h * 60);
+    }
+    if (Object.keys(lim).length) out[d] = lim;
   }
   return Object.keys(out).length ? out : null;
+}
+// "Mon 1h 30m (Run 1h) · Sat Ride 4h" — the limits in week order.
+function fmtDayLimits(limits, weekStart = 0) {
+  if (!limits) return "";
+  return weekdayOrder(weekStart).filter((d) => limits[d]).map((d) => {
+    const lim = limits[d];
+    const types = ACTIVITY_TYPES.filter((t) => lim[t]).map((t) => `${t} ${fmtHours(lim[t])}`).join(", ");
+    return `${WEEKDAY_LABELS[d]} ${lim.all ? fmtHours(lim.all) : ""}${lim.all && types ? ` (${types})` : types}`;
+  }).join(" · ");
 }
 // The finishing every generated plan goes through (Copy forward and the
 // templates): quantize, then cap each day at its day limit. Items the cap
@@ -6748,6 +6776,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   const [adjPerSport, setAdjPerSport] = useState(false);
   const [adjSportScale, setAdjSportScale] = useState(defaultSportScale);
   const [adjustCap, setAdjustCap] = useState(true);
+  const [capScope, setCapScope] = useState("plan"); // Day limits tab: "plan" | "selection"
   const [copyTarget, setCopyTarget] = useState(""); // "" = the week right after the block
   const [copyReps, setCopyReps] = useState("1");
   const [copyScale, setCopyScale] = useState("100");
@@ -6884,13 +6913,16 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   };
   const srcBySport = sportMinutes(selected, (o) => o.activityType, (o) => o.durationMin);
 
-  // ----- day limits (max hours per weekday, on the profile) -----
+  // ----- day limits (max hours per weekday and workout type, on the profile) -----
   const dayLimitsRaw = (profile && profile.designerDayLimits) || {};
   const dayLimits = getDayLimitsMin(profile);
-  const setDayLimit = (d, v) => setProfile((p) => ({ ...p, designerDayLimits: { ...((p && p.designerDayLimits) || {}), [d]: v } }));
-  // Selected durations capped at the day limits, by occurrence key.
+  const setDayLimit = (d, key, v) => setProfile((p) => {
+    const all = (p && p.designerDayLimits) || {};
+    return { ...p, designerDayLimits: { ...all, [d]: { ...dayLimitsRawFor(all, d), [key]: v } } };
+  });
+  // Durations capped at the day limits, by occurrence key.
   const capByKey = (list, durOf, step) => {
-    const capped = capDayDurations(list.map((o) => ({ date: o.date, durationMin: durOf(o) })), dayLimits, step);
+    const capped = capDayDurations(list.map((o) => ({ date: o.date, durationMin: durOf(o), activityType: o.activityType })), dayLimits, step);
     return new Map(list.map((o, i) => [o.key, capped[i]]));
   };
 
@@ -6921,14 +6953,30 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   }
 
   // ----- cap only (the Day limits tab) -----
-  const capOnlyByKey = dayLimits ? capByKey(selected, (o) => o.durationMin, 0) : null;
-  const capOnlyChanged = capOnlyByKey ? selected.filter((o) => capOnlyByKey.get(o.key) !== o.durationMin) : [];
-  const capOnlyAfterMin = capOnlyByKey ? sumMinutes(selected, (o) => capOnlyByKey.get(o.key)) : selectedMin;
+  // Scope "plan": every planned session from today on, whatever the chart
+  // shows or selects (so limits can be applied to a plan after it's made);
+  // "selection": the selected sessions only. Through the last dated session
+  // (a single's date or a series' end date), and at least 12 weeks out so
+  // open-ended series are covered too.
+  const planTo = useMemo(() => {
+    let last = shiftDateKey(todayKey, 7 * 12 - 1);
+    for (const s of schedule) {
+      const d = s.kind === "single" ? s.date : s.kind === "race" ? null : s.endDate;
+      if (d && d > last) last = d;
+    }
+    return last;
+  }, [schedule, todayKey]);
+  const planOccs = useMemo(() => expandPlannedOccurrences(schedule, todayKey, planTo), [schedule, todayKey, planTo]);
+  const capScopeOccs = capScope === "plan" ? planOccs : (source === "actual" ? [] : selected);
+  const capScopeMin = sumMinutes(capScopeOccs);
+  const capOnlyByKey = dayLimits ? capByKey(capScopeOccs, (o) => o.durationMin, 0) : null;
+  const capOnlyChanged = capOnlyByKey ? capScopeOccs.filter((o) => capOnlyByKey.get(o.key) !== o.durationMin) : [];
+  const capOnlyAfterMin = capOnlyByKey ? sumMinutes(capScopeOccs, (o) => capOnlyByKey.get(o.key)) : capScopeMin;
   const capOnlyDays = new Set(capOnlyChanged.map((o) => o.date)).size;
   function applyCapOnly() {
     if (!capOnlyChanged.length) return;
     const { schedule: next, changed } = designerAdjust(schedule, capOnlyChanged, (d, o) => capOnlyByKey.get(o.key));
-    if (changed) commit(next, `${changed} session${changed === 1 ? "" : "s"} on ${capOnlyDays} day${capOnlyDays === 1 ? "" : "s"} capped at the day limits`);
+    if (changed) commit(next, `${changed} session${changed === 1 ? "" : "s"} on ${capOnlyDays} day${capOnlyDays === 1 ? "" : "s"} capped at the day limits${capScope === "plan" ? " (whole plan from today)" : ""}`);
   }
 
   // ----- copy -----
@@ -7207,7 +7255,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 10, opacity: dayLimits ? 1 : 0.55 }}>
               <input type="checkbox" checked={adjustCap && !!dayLimits} disabled={!dayLimits} onChange={(e) => setAdjustCap(e.target.checked)} />
               <span>Then cap each day at its day limit {dayLimits
-                ? <span style={{ color: dim }}>({weekdayOrder(ws).filter((d) => dayLimits[d]).map((d) => `${WEEKDAY_LABELS[d]} ${fmtHours(dayLimits[d])}`).join(" · ")})</span>
+                ? <span style={{ color: dim }}>({fmtDayLimits(dayLimits, ws)})</span>
                 : <span style={{ color: dim }}>(none set — see <button type="button" className="btn-ghost" onClick={() => setOp("limits")} style={{ padding: "1px 6px", fontSize: 11.5 }}>Day limits</button>)</span>}</span>
             </label>
             <div style={{ fontSize: 11.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
@@ -7260,7 +7308,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 10, opacity: dayLimits ? 1 : 0.55 }}>
               <input type="checkbox" checked={copyCap && !!dayLimits} disabled={!dayLimits} onChange={(e) => setCopyCap(e.target.checked)} />
               <span>Cap each pasted day at its day limit {dayLimits
-                ? <span style={{ color: dim }}>({weekdayOrder(ws).filter((d) => dayLimits[d]).map((d) => `${WEEKDAY_LABELS[d]} ${fmtHours(dayLimits[d])}`).join(" · ")})</span>
+                ? <span style={{ color: dim }}>({fmtDayLimits(dayLimits, ws)})</span>
                 : <span style={{ color: dim }}>(none set — see <button type="button" className="btn-ghost" onClick={() => setOp("limits")} style={{ padding: "1px 6px", fontSize: 11.5 }}>Day limits</button>)</span>}</span>
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
@@ -7290,33 +7338,73 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
         {op === "limits" && (
           <>
             <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
-              The most training time you want on each weekday (hours; blank = no limit). Saved with your profile, and
-              applied by Scale / quantize and Copy forward when their cap box is ticked, or to the selection with the button below.
-              A day over its limit has all its sessions scaled down by the same share so the day fits.
+              The most training time you want on each weekday, in total and per workout type (hours; blank = no limit). Saved with your profile.
+              On a day over a limit, each workout type over its own limit is scaled down to fit first, then the whole day to fit its total —
+              all sessions in a group by the same share. Applied by Scale / quantize, Copy forward and the templates when their cap box is ticked,
+              or to an existing plan with the button below.
             </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginBottom: 12 }}>
-              {weekdayOrder(ws).map((d) => (
-                <Field key={d} label={WEEKDAY_LABELS[d]}>
-                  <input className="inp" type="number" min="0" step="0.25" value={dayLimitsRaw[d] ?? ""} placeholder="—"
-                    aria-label={`${WEEKDAY_LABELS[d]} max hours`} onChange={(e) => setDayLimit(d, e.target.value)} style={{ ...smallInp, width: 62 }} />
-                </Field>
+            <div style={{ overflowX: "auto", marginBottom: 12 }}>
+              <table style={{ borderCollapse: "collapse", fontSize: 11.5 }}>
+                <thead>
+                  <tr>
+                    <th />
+                    {DAY_LIMIT_KEYS.map((k) => (
+                      <th key={k} style={{ padding: "0 3px 4px", fontWeight: 600, color: dim, textAlign: "left", whiteSpace: "nowrap" }}>
+                        {k === "all" ? "Total" : <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <span style={{ width: 8, height: 8, borderRadius: 2, background: ACTIVITY_COLORS[k], display: "inline-block" }} />{k}</span>}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {weekdayOrder(ws).map((d) => {
+                    const day = dayLimitsRawFor(dayLimitsRaw, d);
+                    return (
+                      <tr key={d}>
+                        <td style={{ padding: "2px 8px 2px 0", fontWeight: 600 }}>{WEEKDAY_LABELS[d]}</td>
+                        {DAY_LIMIT_KEYS.map((k) => (
+                          <td key={k} style={{ padding: 2 }}>
+                            <input className="inp" type="number" min="0" step="0.25" value={day[k] ?? ""} placeholder="—"
+                              aria-label={`${WEEKDAY_LABELS[d]} ${k === "all" ? "total" : k} max hours`} onChange={(e) => setDayLimit(d, k, e.target.value)}
+                              style={{ padding: "5px 6px", fontSize: 12.5, width: k === "all" ? 62 : 56, fontWeight: k === "all" ? 700 : 400 }} />
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {dayLimits && (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 11.5, color: dim }}>{fmtDayLimits(dayLimits, ws)}</span>
+                <button type="button" className="btn-ghost" onClick={() => setProfile((p) => ({ ...p, designerDayLimits: {} }))}
+                  style={{ padding: "5px 10px", fontSize: 12 }}>Clear all</button>
+              </div>
+            )}
+            <div role="radiogroup" aria-label="Apply limits to" style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", marginBottom: 10 }}>
+              <span style={{ fontSize: 11.5, color: dim, marginRight: 4 }}>Apply to:</span>
+              {[["plan", `Whole plan from today (to ${fmtWeekKey(planTo, true)})`], ["selection", "Selected sessions"]].map(([id, label]) => (
+                <button key={id} role="radio" aria-checked={capScope === id} className={`subtab ${capScope === id ? "active" : ""}`}
+                  onClick={() => setCapScope(id)} style={{ padding: "5px 10px", fontSize: 12 }}>{label}</button>
               ))}
-              {dayLimits && <button type="button" className="btn-ghost" onClick={() => setProfile((p) => ({ ...p, designerDayLimits: {} }))}
-                style={{ padding: "7px 10px", fontSize: 12 }}>Clear</button>}
             </div>
-            {isActual ? <Banner kind="info">Synced activities are read-only. Switch the chart to <b>Planned</b> to cap sessions, or tick the cap box in <b>Copy forward</b>.</Banner>
-              : !dayLimits ? <div style={{ fontSize: 12.5, color: dim }}>Set a limit for at least one weekday.</div>
-              : needSel ? <div style={{ fontSize: 12.5, color: dim }}>{needSel}</div> : (
+            {!dayLimits ? <div style={{ fontSize: 12.5, color: dim }}>Set at least one limit.</div>
+              : capScope === "selection" && isActual ? <Banner kind="info">Synced activities are read-only. Switch the chart to <b>Planned</b> to cap selected sessions, or apply to the whole plan.</Banner>
+              : capScope === "selection" && needSel ? <div style={{ fontSize: 12.5, color: dim }}>{needSel}</div> : (
                 <>
                   <div style={{ fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 }}>
-                    Only selected sessions count toward a day's total. A changed day of a recurring series becomes its own single session.
+                    {capScope === "plan"
+                      ? `Every planned session from today through ${fmtWeekKey(planTo, true)} (${capScopeOccs.length}), whatever the chart shows or selects. Races are never changed.`
+                      : "Only selected sessions count toward a day's totals."}
+                    {" "}A changed day of a recurring series becomes its own single session.
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
                     <button className="btn-primary" disabled={!capOnlyChanged.length} onClick={applyCapOnly}>
                       Cap {capOnlyChanged.length} session{capOnlyChanged.length === 1 ? "" : "s"}{capOnlyDays ? ` on ${capOnlyDays} day${capOnlyDays === 1 ? "" : "s"}` : ""}
                     </button>
-                    <span style={{ fontSize: 12.5, fontFamily: mono }}>{fmtHours(selectedMin)} → <b>{fmtHours(capOnlyAfterMin)}</b></span>
-                    {!capOnlyChanged.length && <span style={{ fontSize: 12, color: dim }}>Every selected day is within its limit.</span>}
+                    <span style={{ fontSize: 12.5, fontFamily: mono }}>{fmtHours(capScopeMin)} → <b>{fmtHours(capOnlyAfterMin)}</b></span>
+                    {!capOnlyChanged.length && <span style={{ fontSize: 12, color: dim }}>Every day is within its limits.</span>}
                   </div>
                 </>
               )}
