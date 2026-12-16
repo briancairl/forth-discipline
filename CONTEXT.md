@@ -242,15 +242,20 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   Click a week to select it, shift-click to extend to a range, ctrl/⌘-click to add/drop single weeks (the
   selection is a list of date ranges, `sel.ranges`), or type From/To dates; refine by type
   (legend chips), zone, weekday, min/max duration and per-session checkboxes. Operations: scale + quantize
-  durations, copy the block forward (selected weeks pasted back to back, gaps closed; default start is the week
+  durations (optional per-sport scale % on top of the overall one, shared `SportScaleFields` UI), copy the block forward (selected weeks pasted back to back, gaps closed; default start is the week
   after the block or next week, whichever is later; N times, scale %, +% per repeat, quantize, optionally
   replacing planned sessions in the target weeks — on by default when copying Actual; optional per-sport
   scale % on top of the overall scale, `typeScalePct`, and per-sport +% per repeat that replaces the overall one
-  when filled in, `typeProgressPct`; weekdays kept), add repeating sessions between two dates (expanded into single
+  when filled in, `typeProgressPct`; weekdays kept), day limits (a max hours per weekday, saved on the profile as
+  `profile.designerDayLimits` = { weekday: "hours as typed" }, read by `getDayLimitsMin`; a day over its limit has
+  all its sessions scaled down by the same factor, rounded down — to the quantize step when that leaves something —
+  by `capDayDurations`; only the sessions being changed or pasted count toward a day. Applied by Scale / quantize
+  and Copy forward when their "cap" box is ticked (on by default, after scaling and quantizing), or alone from the
+  Day limits tab), add repeating sessions between two dates (expanded into single
   sessions — `expandRepeatingToSingles`), delete. One-level Undo, only while the schedule is still exactly the
   result of that operation. A single-week selection renders `ScheduleTab` embedded (`embedWeekStart`,
-  `highlightKeys`) below. Pure helpers (`expandPlannedOccurrences`, `designerAdjust`, `designerDelete`,
-  `designerCopyPlan`, `designerCopy`) sit next to `getRaces`. Rules: races are never selected, edited, copied
+  `highlightKeys`) below. Pure helpers (`expandPlannedOccurrences`, `designerAdjust` — its fn gets `(durationMin, occ)`, `designerDelete`,
+  `designerCopyPlan`, `designerCopy`, `capDayDurations`) sit next to `getRaces`. Rules: races are never selected, edited, copied
   or deleted; a changed day of a recurring series is split out as a single (series gets a `skipDates` entry);
   an edited plan-imported single loses `source` (kept as `editedFrom`) so a re-import doesn't undo it — the
   importer then skips that date via `covered_by_existing`.
