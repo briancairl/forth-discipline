@@ -3440,6 +3440,9 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     }
     const stale = waitingOnHost && (info == null ? void 0 : info.pending) && Date.now() - requestedAt > UPDATE_STALE_MS;
     const st = info == null ? void 0 : info.status;
+    if ((info == null ? void 0 : info.mode) === "windows") {
+      return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, info.version ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Installed version ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, info.version), ". ") : null, "To update, download the latest ", /* @__PURE__ */ React.createElement("code", null, "FourthDiscipline-Setup.exe"), " from the", " ", /* @__PURE__ */ React.createElement("a", { href: info.releasesUrl, target: "_blank", rel: "noreferrer", style: { color: cyan } }, "releases page"), " ", "and run it. It replaces the app and keeps your data, login and connections.");
+    }
     if ((info == null ? void 0 : info.mode) === "remote") {
       return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, "This install was deployed from another machine. To update it, run", /* @__PURE__ */ React.createElement("code", null, " deploy/deploy.sh <user@this-host>"), " from that machine's checkout \u2014 only the app is replaced; this host's data (config, secrets, caches, logs) is kept.");
     }

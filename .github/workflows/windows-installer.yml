@@ -1,0 +1,170 @@
+name: Windows installer
+
+# Builds FourthDiscipline-Setup.exe (windows/installer/FourthDiscipline.iss),
+# then installs, runs, updates and uninstalls it on a real Windows machine
+# (windows/ci/smoke-test.ps1). Only a build that passed is published.
+#
+# Publishing (the "release" job), so the newest installer is always at
+#   https://github.com/<owner>/<repo>/releases/latest/download/FourthDiscipline-Setup.exe
+# - every push to main that changes the app: a new release, tagged
+#   vYYYY.MM.DD.N (N = this workflow's run number);
+# - a pushed tag vX.Y.Z: a release for that tag;
+# - "Run workflow" on main with "publish" ticked: a new release, as for a push.
+# Branches and pull requests only build and test; the installer is kept as a
+# downloadable artifact of the run.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+    # (Path filters don't apply to tag pushes: a tag always builds.)
+    paths:
+      - 'windows/**'
+      - 'src/**'
+      - 'index.html'
+      - 'signin.html'
+      - 'assets/**'
+      - 'configs/manifest.json'
+      - '.github/workflows/windows-installer.yml'
+  pull_request:
+    paths:
+      - 'windows/**'
+      - 'src/**'
+      - 'index.html'
+      - 'signin.html'
+      - 'assets/**'
+      - 'configs/manifest.json'
+      - '.github/workflows/windows-installer.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the tested installer as a new release (main only)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One build per branch/PR at a time; a newer push cancels an older branch
+# build, but never a main or tag build that may be publishing.
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    name: Build and test the setup wizard
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        shell: pwsh
+        env:
+          # Via env, never interpolated into the script.
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          $onMain = $env:REF -eq 'refs/heads/main'
+          if ($env:REF_TYPE -eq 'tag') {
+            $tag = $env:REF_NAME; $v = $tag -replace '^v', ''; $publish = $true
+          } elseif ($onMain -and ($env:EVENT -eq 'push' -or ($env:EVENT -eq 'workflow_dispatch' -and $env:PUBLISH_INPUT -eq 'true'))) {
+            $v = (Get-Date).ToUniversalTime().ToString('yyyy.MM.dd') + ".$env:RUN_NUMBER"; $tag = "v$v"; $publish = $true
+          } else {
+            $v = '0.0.0-dev.' + $env:SHA.Substring(0, 7); $tag = ''; $publish = $false
+          }
+          if ($v -notmatch '^[0-9A-Za-z.+-]+$') { throw "unexpected version '$v'" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "publish=$($publish.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "version $v; publish: $publish $tag"
+
+      - name: Stage files (pinned Python and tzdata, SHA-256 checked)
+        run: python windows/stage.py --out build/windows
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Host }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup (ISCC.exe) not found' }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build the installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          & $env:ISCC "/DAppVersion=$env:APP_VERSION" "/DStageDir=$PWD\build\windows" "/O$PWD\dist" windows\installer\FourthDiscipline.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          $exe = Get-Item dist\FourthDiscipline-Setup.exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  FourthDiscipline-Setup.exe" | Set-Content -NoNewline dist\FourthDiscipline-Setup.exe.sha256
+          Write-Host ("{0} ({1:N1} MB), SHA-256 {2}" -f $exe.Name, ($exe.Length / 1MB), $hash)
+
+      - name: Smoke test (install, run, update, uninstall)
+        shell: pwsh
+        timeout-minutes: 15
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: windows/ci/smoke-test.ps1 -Installer dist\FourthDiscipline-Setup.exe -Version $env:APP_VERSION
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FourthDiscipline-Setup
+          path: |
+            dist/FourthDiscipline-Setup.exe
+            dist/FourthDiscipline-Setup.exe.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish to GitHub Releases
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: FourthDiscipline-Setup
+          path: dist
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          hash="$(cut -d' ' -f1 dist/FourthDiscipline-Setup.exe.sha256)"
+          {
+            echo "## Install on Windows"
+            echo
+            echo "Download **FourthDiscipline-Setup.exe** below and run it. No admin rights, Docker or Python needed."
+            echo "Windows may say \"Windows protected your PC\" (the installer isn't code-signed): click **More info**, then **Run anyway**."
+            echo "To update, run a newer installer: your data, sign-in and connections are kept."
+            echo
+            echo "SHA-256 of the installer: \`$hash\`"
+            echo
+            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" -f target_commitish="$SHA" --jq .body || true
+          } > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --target "$SHA" --title "Fourth Discipline $VERSION" --notes-file notes.md --latest
+          fi
+          gh release upload "$TAG" dist/FourthDiscipline-Setup.exe dist/FourthDiscipline-Setup.exe.sha256 --clobber
+          echo "Published $TAG: https://github.com/$GH_REPO/releases/tag/$TAG"

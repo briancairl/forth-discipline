@@ -8,6 +8,50 @@ image/compose/volume names (`energy-balance`, `energy-balance-data`) and the
 systemd units (`energy-balance.service`, `energy-balance-update.*`) keep the old
 name on purpose, so existing installs and their data carry over untouched.
 
+## Windows: setup wizard
+
+No Docker, Python or admin rights needed. Download
+[**`FourthDiscipline-Setup.exe`**](https://github.com/briancairl/forth-discipline/releases/latest/download/FourthDiscipline-Setup.exe)
+(always the newest; also on the
+[latest release](https://github.com/briancairl/forth-discipline/releases/latest)
+page) and run it.
+
+- Windows may say "Windows protected your PC" (the installer isn't
+  code-signed): click **More info**, then **Run anyway**. Each release also
+  has a `.sha256` file to check the download against.
+- The wizard asks who can open the app (**only this computer**, the default,
+  or also your phone on the same network), a username, and the port. It
+  creates your sign-in with a generated password and shows it at the end
+  (only a hash of it is stored). Change it in Setup → Account; forgot it?
+  Start menu → **Reset Fourth Discipline password** sets a new one.
+- It installs to `%LOCALAPPDATA%\Programs\FourthDiscipline`, with your data
+  kept separately in `%LOCALAPPDATA%\FourthDiscipline\data`. It adds Start
+  menu shortcuts (open, stop, data folder) and, if you leave it ticked,
+  starts the app when you sign in. The app opens in your browser at
+  `http://localhost:8081/`.
+- Connect Strava, intervals.icu and MacrosFirst in Setup → Connected Apps.
+  For Strava, create your own API application with **localhost** as its
+  Authorization Callback Domain.
+- **Updating**: run a newer `FourthDiscipline-Setup.exe`. It replaces the
+  app and keeps your data, sign-in and connections.
+- **Uninstalling** (Settings → Apps) asks whether to delete your data too;
+  the default keeps it.
+- Logs: `%LOCALAPPDATA%\FourthDiscipline\data\logs\server.log`.
+
+The installer bundles Python from python.org's official Windows build, so it
+doesn't touch any Python you have installed. It's built and tested on a real
+Windows machine by `.github/workflows/windows-installer.yml`: install, sign
+in, run, update and uninstall.
+
+**Publishing** is automatic: every push to `main` that changes the app (or
+the installer) builds and tests it, then publishes a new GitHub release
+tagged `vYYYY.MM.DD.N`, with the installer and its `.sha256`. Only a build
+that passed is published. Pushing a tag like `v1.0.0` publishes a release
+under that name, and Actions → Windows installer → **Run workflow** (with
+"publish" ticked) publishes from `main` on demand. Branches and pull
+requests only build and test; their installer is a downloadable artifact of
+the run.
+
 ## Running with Docker
 
 Works the same on Windows or Linux:
@@ -237,4 +281,5 @@ secrets/      app_store.json (data store), connections.json, google_tokens.json 
 src/js/       Frontend source (app-source.jsx) and compiled output (app.js)
 src/python/   Backend: server.py and its helper scripts
 deploy/       deploy.sh (push to a remote over ssh) and its helpers
+windows/      Windows setup wizard: launcher.py, stage.py, installer/ (Inno Setup), ci/
 ```

@@ -89,6 +89,44 @@ side by side, status/backup/config-set/rollback per instance, data and login iso
 `deploy/tailscale-policy.example.hujson`: the tailnet rules that limit shared users
 (`autogroup:shared`) to one instance's ports on the host, replacing the default allow-all.
 
+## Windows setup wizard (`windows/`)
+
+For running the app natively on Windows, no Docker. Released as `FourthDiscipline-Setup.exe` on GitHub
+Releases (stable link: `releases/latest/download/FourthDiscipline-Setup.exe`).
+`.github/workflows/windows-installer.yml` builds it on `windows-latest` for pushes and PRs touching the app
+or `windows/`, smoke-tests it, and only then publishes (job `release`, the only one with `contents: write`):
+every push to `main` → a new release `vYYYY.MM.DD.<run number>`; a `v*` tag → that release; Run workflow on
+main with `publish` → a new release. Notes carry install steps, the SHA-256 and GitHub's generated notes.
+Releases are created with the workflow token, which doesn't trigger another run.
+
+- `windows/stage.py`: stages what the installer packs. Python **3.14.x** for Windows from the official
+  `python` NuGet package (pip, tests, Tk, headers stripped), `tzdata` from PyPI into `app/vendor/`
+  (Windows has no tz database; zoneinfo needs it), and the app's shipped files. Every download is pinned by
+  version and SHA-256; to bump Python, change `PYTHON_VERSION` and the hash.
+- `windows/installer/FourthDiscipline.iss` (Inno Setup 6.3+, needs `ExecAndCaptureOutput` and
+  `x64compatible`): per-user install, no admin (`PrivilegesRequired=lowest`). App in
+  `%LOCALAPPDATA%\Programs\FourthDiscipline` (replaced wholesale on update via `[InstallDelete]`), data in
+  `%LOCALAPPDATA%\FourthDiscipline\data` (`EB_DATA_DIR`, never touched by an update). Wizard pages for a new
+  install only: who can connect (`bind_address` 127.0.0.1 or 0.0.0.0), username, port. `launcher.py
+  init-config` writes config.json and creates the in-app sign-in account directly
+  (`auth.Auth.set_password_locally`, no setup code: pythonw has no terminal to show one) with a generated
+  password, printed once and shown on the last page; only its hash is stored. Start menu "Reset Fourth
+  Discipline password" runs `launcher.py reset-password` (new generated password, every device signed out,
+  shown in a dialog). Updates stop the running server first
+  (`PrepareToInstall`) and restart it if it was running. Silent install takes `/PORT= /NETWORK= /USERNAME=`.
+  Uninstall asks before deleting data (a silent uninstall keeps it). Keep the file ASCII-only (no BOM).
+- `windows/launcher.py` (stdlib; also runs on Linux for testing): `open` / `start` / `stop` / `status` /
+  `serve` / `init-config` / `reset-password`. `serve` sets `EB_DATA_DIR`, `EB_UPDATE_MODE=windows`, `EB_APP_VERSION`, logs to
+  `data/logs/server.log` (pythonw has no console) and writes `server.pid`; `start` spawns it detached with
+  `pythonw.exe` and waits for the port; `stop` kills the pid only after checking it's this install's
+  pythonw (a stale pid can't kill another program). Dialogs only under pythonw, never under python.exe.
+- Server bits for it: `bind_address` in config.json (`get_bind_address()`), and `EB_UPDATE_MODE=windows`
+  (Update card links to the latest release; `/api/update` answers 409; `/api/update/status` has `version`).
+- `windows/ci/smoke-test.ps1`: silent install, files/config/shortcuts, the account exists (hash only, no
+  plain text anywhere), signed out → redirect to /signin and 401 on the API, reset-password + cookie sign-in,
+  loopback only, update keeps data and account (and the session) and restarts the server, stop, uninstall
+  keeps data.
+
 ## Build process
 
 Frontend source is `src/js/app-source.jsx`. After editing it, recompile with (from the project root):
@@ -668,6 +706,7 @@ looking for the longest valid-JSON prefix) — keep it around.
 | `intervals_client_id` / `intervals_client_secret` / `intervals_oauth_scope` | — / — / `ACTIVITY:READ,WELLNESS:READ` | Optional intervals.icu OAuth client: enables "Sign in with intervals.icu" |
 | `public_base_url` | from the request | Base URL for OAuth redirect URIs (behind a reverse proxy) |
 | `port` | 8081 | Main HTTP port |
+| `bind_address` | `0.0.0.0` | Address the listeners bind to; `127.0.0.1` = only this computer (Windows wizard default) |
 | `access_username` / `access_password` | — | Pre-in-app-sign-in Basic Auth login; imported into `secrets/auth.json` once, then removed |
 | `intervals_api_key` / `intervals_athlete_id` | — | Pre-connector; imported into connections.json once, then ignored |
 | `tls_enabled` / `tls_hostname` / `tls_port` | false / auto-detect / `port+1` | Tailscale HTTPS |

@@ -18,3 +18,7 @@ caches/update_*.json
 
 # Remote data backups (deploy/deploy.sh --backup) — contain secrets
 backups/
+
+# Windows installer build output (windows/stage.py, ISCC)
+build/
+dist/

@@ -1,5 +1,6 @@
 {
   "port": 8081,
+  "bind_address": "0.0.0.0",
   "client_id": "",
   "client_secret": "",
   "intervals_client_id": "",

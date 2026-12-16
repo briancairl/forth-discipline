@@ -561,7 +561,8 @@ else
 fi
 if [ -n "$NEW_LOGIN" ]; then
   echo
-  echo "  Login for instance '$INSTANCE' (shown once; it's in that instance's config.json):"
+  echo "  Sign-in for instance '$INSTANCE' (shown once; the app keeps only a hash of the password, and"
+  echo "  they can change it in Setup → Account):"
   echo "    username: ${NEW_LOGIN% *}"
   echo "    password: ${NEW_LOGIN#* }"
   echo "  It starts with no data and no connected apps: they set those up in Setup → Connected Apps."
