@@ -9,7 +9,7 @@ energy-balance only ever consults `training-schedule` for two things:
   1. Estimating kcal demand for TODAY through FORWARD_DAYS (4) days ahead,
      whenever Strava/intervals.icu hasn't synced real activity data yet for
      that date (see getScheduledSessionsForDate / dailyRows in app-source.jsx).
-  2. Auto-taper and carb-loading, which look at the *nearest upcoming race*
+  2. Carb-loading, which looks at the *nearest upcoming race*
      regardless of how far out it is (getUpcomingRace).
 So importing a plan does two different things on two different time horizons
 — see schedule_sync.sync_plan_into_store for the full logic (shared with the

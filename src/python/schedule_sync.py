@@ -64,13 +64,13 @@ def sanitize_source_filename(name):
 DISC_TO_ACTIVITY = {"swim": "Swim", "bike": "Ride", "run": "Run", "strength": "Strength"}
 SKIP_DISC = {"rest", "walk"}
 
-RACE_TUNING = {
-    # plan race id -> (taperDays, zone)
-    "oly2026": (7, 2),
-    "half2026": (4, 3),
-    "marathon2026": (10, 3),
-    "lp2027": (14, 3),
-    "li703_2027": (7, 3),
+RACE_ZONE = {
+    # plan race id -> zone (default 3)
+    "oly2026": 2,
+    "half2026": 3,
+    "marathon2026": 3,
+    "lp2027": 3,
+    "li703_2027": 3,
 }
 
 RACE_DURATION_LOOKUP = {
@@ -215,10 +215,10 @@ def sync_plan_into_store(store, plan, source_tag, weeks_ahead=8):
             continue
         # A race whose date was corrected in the plan after it was first
         # imported (or hand-entered): races are never rebuilt, so without
-        # this the old entry would keep driving taper/carb-load math on the
+        # this the old entry would keep driving carb-load math on the
         # wrong date AND a duplicate would be added on the new one. Match by
         # name (case-insensitive notes == plan race name) and move the
-        # existing entry instead — keeping its id, taperDays, carbLoadDays
+        # existing entry instead — keeping its id, carbLoadDays
         # and anything else hand-tuned on it. An entry already sitting on
         # another of this plan's race dates is never stolen.
         name = (race.get("name") or "").strip().lower()
@@ -236,7 +236,7 @@ def sync_plan_into_store(store, plan, source_tag, weeks_ahead=8):
             existing_race_dates.add(race["date"])
             moved_log.append((match.get("id"), match.get("notes"), old_date, race["date"]))
             continue
-        taper_days, zone = RACE_TUNING.get(race["id"], (7, 3))
+        zone = RACE_ZONE.get(race["id"], 3)
         new_entries.append({
             "id": gen_id(len(new_entries)),
             "kind": "race",
@@ -244,7 +244,6 @@ def sync_plan_into_store(store, plan, source_tag, weeks_ahead=8):
             "zone": zone,
             "durationMin": RACE_DURATION_LOOKUP.get(race["id"], 120),
             "raceDate": race["date"],
-            "taperDays": taper_days,
             "notes": race["name"],
             "source": source_tag,
         })
@@ -305,7 +304,7 @@ def sync_plan_into_store(store, plan, source_tag, weeks_ahead=8):
              f"[{source_tag}] kept {len(kept)} existing entries (not from this source)."]
     for eid, label, old_date, new_date in moved_log:
         lines.append(f"[{source_tag}]   moved race entry {eid!r} ({label!r}) {old_date} -> {new_date} "
-                     f"to match the plan (kept its id/taper/carb-load settings)")
+                     f"to match the plan (kept its id/carb-load settings)")
     for eid, label, new_end in capped_log:
         lines.append(f"[{source_tag}]   capped open-ended entry {eid!r} ({label!r}) -> endDate {new_end}")
     n_races_added = sum(1 for e in new_entries if e.get("kind") == "race")

@@ -403,7 +403,8 @@ class LiveScheduleProjection(unittest.TestCase):
         self.assertIsNone(info["liveThrough"])
         self.assertEqual([w["source"] for w in weeks], ["p", "p", "p"])
 
-    def test_race_entry_skips_day_and_tapers(self):
+    def test_race_entry_skips_day_no_auto_taper(self):
+        # Old races may still carry taperDays; durations are used as stored.
         schedule = [
             {"id": "r", "kind": "race", "activityType": "Other", "raceDate": "2027-01-10", "taperDays": 7,
              "durationMin": 300, "notes": "Thing 70.3"},
@@ -412,8 +413,8 @@ class LiveScheduleProjection(unittest.TestCase):
         ]
         weeks, _ = ic.live_plan_weeks(schedule, [], "2027-01-04")
         mins = {s["day"]: s["mins"] for s in weeks[0]["sessions"] if s["disc"]}
-        self.assertEqual(mins["Mon"], round(100 * (0.4 + 0.6 * 5 / 6)))  # 6 days out
-        self.assertEqual(mins["Sat"], 40)                               # race eve: volume floor
+        self.assertEqual(mins["Mon"], 100)
+        self.assertEqual(mins["Sat"], 100)  # race eve: unchanged
         proj = ic.project_plan([{"weeks": weeks}], self.CAL, self.ATH)[0]
         self.assertEqual(len(proj["raceDays"]), 1)
         self.assertEqual(proj["daysCounted"], 6)

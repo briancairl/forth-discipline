@@ -1551,7 +1551,7 @@ class Handler(BaseHTTPRequestHandler):
             athlete = race_training.athlete_inputs(store, plan_dicts)
             weeks = race_training.project_plan([{"weeks": live_weeks}], calibration, athlete, start, end, today=today)
             # Races: the live schedule's race entries first (they're what
-            # taper/carb-load use), then any plan-file race the schedule
+            # carb-load uses), then any plan-file race the schedule
             # doesn't already have, by date or by name (schedule_sync moves
             # a renamed-date race rather than duplicating it, so a stale
             # plan date for the same race must not reappear here).

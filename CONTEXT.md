@@ -237,7 +237,7 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   The calendar's Add offers only Single session and Race: repeating sessions are added from the Designer
   (existing recurring entries can still be edited/deleted here).
 - Designer (`TrainingDesignerTab`): bulk editing of planned sessions. A stacked bar chart of weekly volume
-  (hours per activity type, `ACTIVITY_COLORS`, Sun–Sat weeks, stored durations before taper) over 8–52 weeks,
+  (hours per activity type, `ACTIVITY_COLORS`, Sun–Sat weeks, stored durations) over 8–52 weeks,
   source switchable between Planned and Actual (synced activities, read-only, from `getActivityLibrary`).
   Click a week to select it, shift-click to extend to a range, ctrl/⌘-click to add/drop single weeks (the
   selection is a list of date ranges, `sel.ranges`), or type From/To dates; refine by type
@@ -251,11 +251,24 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   all its sessions scaled down by the same factor, rounded down — to the quantize step when that leaves something —
   by `capDayDurations`; only the sessions being changed or pasted count toward a day. Applied by Scale / quantize
   and Copy forward when their "cap" box is ticked (on by default, after scaling and quantizing), or alone from the
-  Day limits tab), add repeating sessions between two dates (expanded into single
+  Day limits tab), templates (below), add repeating sessions between two dates (expanded into single
   sessions — `expandRepeatingToSingles`), delete. One-level Undo, only while the schedule is still exactly the
   result of that operation. A single-week selection renders `ScheduleTab` embedded (`embedWeekStart`,
   `highlightKeys`) below. Pure helpers (`expandPlannedOccurrences`, `designerAdjust` — its fn gets `(durationMin, occ)`, `designerDelete`,
-  `designerCopyPlan`, `designerCopy`, `capDayDurations`) sit next to `getRaces`. Rules: races are never selected, edited, copied
+  `designerCopyPlan`, `designerCopy`, `capDayDurations`, `finishPlan`, `periodizedWeeks`, `periodizedPlan`) sit next to
+  `getRaces`. Copy forward and templates share one pipeline: a generator builds a dated plan
+  (`[{ occ, date, durationMin, rep, phase }]`), `finishPlan` quantizes it and caps it at the day limits (flagging
+  `capped`), and `designerCopy` pastes it (optionally replacing planned sessions in the range).
+  Templates tab (`TemplatesPanel`, registry `DESIGNER_TEMPLATES`: `{ id, label, blurb, Component }`; each Component
+  gets the base week = the selection, which must be a single week, plus schedule/races/ws/dayLimits/commit, and
+  shares `PlanFinishFields` and `PlanPreviewChart`). The one template so far, `PeriodizedTemplate` ("Build cycles →
+  peak → taper"): from a start week to a chosen race, lead-in weeks at the base level (whatever doesn't fill a
+  whole cycle), full X:Y cycles (default 3 build : 1 recovery), one peak week, then an N-week taper (default 3,
+  the last being race week; nothing placed on or after race day). Every session grows +%/cycle (per-sport
+  override available); the ticked "builds within a cycle" sessions (default: the longest Run, Ride and Swim of the
+  base week) also grow +%/build week; recovery weeks are a % of their cycle's base; the peak is a % of what the
+  next build would be; the taper steps linearly from the peak to a race-week %. Default quantize 5 min.
+  Rules: races are never selected, edited, copied
   or deleted; a changed day of a recurring series is split out as a single (series gets a `skipDates` entry);
   an edited plan-imported single loses `source` (kept as `editedFrom`) so a re-import doesn't undo it — the
   importer then skips that date via `covered_by_existing`.
@@ -365,16 +378,16 @@ history and just persist as entered.
   `ScheduleTab` — it deliberately never appears under "Recurring sessions", which used to be
   faked by giving a recurring entry `startDate === endDate` (the `road_to_placid` sync script
   did exactly that before it was switched to emit real `kind: "single"` entries).
-- **Races + auto-taper**: races are a third `schedule` entry kind (`kind: "race"` — a single
-  `raceDate` + `taperDays` instead of a weekly recurrence) rather than a separate store key, so
-  taper/carb-load math can look at the same array as recurring sessions. Inside the taper
-  window, recurring sessions get duration scaled down to as low as 40% on race-eve while
-  intensity is only mildly trimmed (floor 90%) — standard taper guidance (Mujika & Padilla,
-  2003) is to shed volume, not intensity. The final `carbLoadDays` (per race, 0 = off; `CARB_LOAD_DAYS` = 3 if unset) before a race
+- **Races**: races are a third `schedule` entry kind (`kind: "race"` — a single
+  `raceDate` instead of a weekly recurrence) rather than a separate store key, so
+  carb-load math can look at the same array as recurring sessions. There is **no automatic taper**
+  (an earlier auto-taper scaled sessions in a `taperDays` window at read time; it was removed — a taper is
+  planned explicitly as shorter sessions, e.g. by the Designer's periodized template, so what's stored is what's
+  shown and costed). Old race entries may still carry `taperDays`; it's ignored. The final `carbLoadDays` (per race, 0 = off; `CARB_LOAD_DAYS` = 3 if unset) before a race
   ≥`CARB_LOAD_MIN_DURATION` (90 min) pin carb targets to the top tier's top end regardless of
-  that day's own (tapered) training, and — unlike ordinary pre-loading — that surplus is *not*
+  that day's own (usually tapered) training, and — unlike ordinary pre-loading — that surplus is *not*
   funded by debiting a later day; it's a deliberate short-term glycogen-loading overshoot, not
-  a swap. See `getTaperState` / `getCarbLoadState` / `getEffectiveSessionsForDate` in
+  a swap. See `getCarbLoadState` in
   `app-source.jsx`.
 
 ## Expenditure audit (Setup → Model tuning → "Estimate NEAT + EPOC from my data")
@@ -493,8 +506,8 @@ activities by id after each re-fit (never replacing them).
 **Whole-plan projection**: `GET /api/race-training/projection` follows the live `training-schedule`
 store key (what the Schedule tab and Training designer edit), not the plan files.
 `race_training.live_plan_weeks()` expands it into Monday-start plan-shaped weeks, mirroring
-`getScheduledSessionsForDate` (singles, recurring `daysOfWeek`/date range/`skipDates`) and
-`getTaperState`'s volume scaling; race entries drop their day from the averages; "Other" sessions are
+`getScheduledSessionsForDate` (singles, recurring `daysOfWeek`/date range/`skipDates`), durations as
+stored; race entries drop their day from the averages; "Other" sessions are
 costed like any other type. Every week from the start through the last week holding a live session comes
 from the schedule (an empty week in that span is a rest week, not a gap). Weeks after that fall back to the
 plan-shaped `configs/schedule_sources/*.json` files (newest by mtime wins a week), tagged `source: <file>` and
@@ -510,7 +523,7 @@ read-only and fits on the fly if no calibration is saved yet. Rendered by `RaceT
 `classify_zone`. An optional `fuel` ({carbGPerH, fluidMlPerH, sodiumMgPerH}) and `key: true` are carried
 onto the single-session entry. Plan races are reconciled with existing race entries: a race whose name
 matches an existing entry's `notes` (case-insensitive) on a different date *moves* that entry (id,
-taperDays, carbLoadDays kept) instead of adding a duplicate. An entry already sitting on another of
+carbLoadDays and anything else hand-tuned kept) instead of adding a duplicate. An entry already sitting on another of
 the plan's race dates is never moved.
 
 ## Server concurrency (fixed after a real corruption incident — don't regress this)
@@ -601,7 +614,7 @@ CLI below) lives in `schedule_sync.py`, `sync_plan_into_store()`. For each file 
 `training-schedule`:
 
 - **Race entries** (`kind: "race"`) for every race in the plan — added once, covering the
-  whole calendar (e.g. out to Lake Placid and the Long Island 70.3), since taper/carb-load math
+  whole calendar (e.g. out to Lake Placid and the Long Island 70.3), since carb-load math
   looks at the nearest upcoming race regardless of distance. Skipped if a race entry with the
   same `raceDate` already exists (so it never clobbers a race added by hand — e.g. the Olympic
   tri entry was hand-entered before this ever existed and is left alone). Once added, a source's
@@ -609,7 +622,7 @@ CLI below) lives in `schedule_sync.py`, `sync_plan_into_store()`. For each file 
   missing — since races are meant to persist even as the file's near-term sessions keep churning.
 - **Single-session entries** (`kind: "single"`), one per planned session, but only for the next
   `--weeks-ahead` weeks (default 8) — the app only ever consults the schedule for
-  `FORWARD_DAYS` (4) days of lookahead plus taper-window scaling, so encoding a full year of
+  `FORWARD_DAYS` (4) days of lookahead, so encoding a full year of
   sessions up front would be pure clutter. These are genuinely non-recurring (a `date`, not a
   weekly pattern), so they show up under "Single sessions" in the app, not "Recurring sessions".
   Every sync fully regenerates a source's own single-session entries against the current window
