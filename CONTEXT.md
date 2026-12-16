@@ -251,6 +251,9 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   weekday is that day's total, read by `dayLimitsRawFor` / `getDayLimitsMin`; summarized by `fmtDayLimits`. Per-date
   overrides live in `profile.designerDateLimits` = { "YYYY-MM-DD": { all, Run, ..., note } }: a date listed there uses
   its own limits instead of its weekday's (all blank = no limits that day); new ones start from that weekday's limits.
+  The Schedule calendar marks override days in the day header (lavender gauge icon + "≤ 30m" / "no limit", plus the
+  note in Week view; tooltip has the full text; text hidden in narrow month cells; "limit override" in the legend
+  only when any exist).
   `getDayLimitsMin` returns `{ weekly: { weekday: lim }, dates: { date: lim } }` (minutes) for `capDayDurations`. On a day
   over a limit, `capDayDurations` first scales each workout type over its own limit down to fit, then the whole day
   to fit its total, all sessions in a group by the same factor, rounded down — to the quantize step when that leaves
