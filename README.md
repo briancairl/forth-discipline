@@ -8,6 +8,39 @@ image/compose/volume names (`energy-balance`, `energy-balance-data`) and the
 systemd units (`energy-balance.service`, `energy-balance-update.*`) keep the old
 name on purpose, so existing installs and their data carry over untouched.
 
+## Windows: setup wizard
+
+No Docker, Python or admin rights needed. Download
+**`FourthDiscipline-Setup.exe`** from the
+[latest release](https://github.com/briancairl/forth-discipline/releases/latest)
+and run it.
+
+- Windows may say "Windows protected your PC" (the installer isn't
+  code-signed): click **More info**, then **Run anyway**. Each release also
+  has a `.sha256` file to check the download against.
+- The wizard asks who can open the app (**only this computer**, the default,
+  or also your phone on the same network), a username, and the port. It
+  generates a password and shows it at the end.
+- It installs to `%LOCALAPPDATA%\Programs\FourthDiscipline`, with your data
+  kept separately in `%LOCALAPPDATA%\FourthDiscipline\data`. It adds Start
+  menu shortcuts (open, stop, data folder) and, if you leave it ticked,
+  starts the app when you sign in. The app opens in your browser at
+  `http://localhost:8081/`.
+- Connect Strava, intervals.icu and MacrosFirst in Setup → Connected Apps.
+  For Strava, create your own API application with **localhost** as its
+  Authorization Callback Domain.
+- **Updating**: run a newer `FourthDiscipline-Setup.exe`. It replaces the
+  app and keeps your data, login and connections.
+- **Uninstalling** (Settings → Apps) asks whether to delete your data too;
+  the default keeps it.
+- Logs: `%LOCALAPPDATA%\FourthDiscipline\data\logs\server.log`.
+
+The installer bundles Python from python.org's official Windows build, so it
+doesn't touch any Python you have installed. It's built and tested on a real
+Windows machine by `.github/workflows/windows-installer.yml`: install, run,
+update and uninstall. **Releasing**: push a tag such as `v1.0.0`, and the
+workflow attaches the tested installer to that release.
+
 ## Running with Docker
 
 Works the same on Windows or Linux:
@@ -214,4 +247,5 @@ secrets/      app_store.json (data store), connections.json, google_tokens.json 
 src/js/       Frontend source (app-source.jsx) and compiled output (app.js)
 src/python/   Backend: server.py and its helper scripts
 deploy/       deploy.sh (push to a remote over ssh) and its helpers
+windows/      Windows setup wizard: launcher.py, stage.py, installer/ (Inno Setup), ci/
 ```

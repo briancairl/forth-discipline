@@ -1,0 +1,115 @@
+name: Windows installer
+
+# Builds FourthDiscipline-Setup.exe (windows/installer/FourthDiscipline.iss),
+# then installs, runs, updates and uninstalls it on a real Windows machine
+# (windows/ci/smoke-test.ps1). Pushing a tag vX.Y.Z also attaches the tested
+# installer to the GitHub release for that tag, creating the release if needed.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+    # (Path filters don't apply to tag pushes: a tag always builds.)
+    paths:
+      - 'windows/**'
+      - 'src/**'
+      - 'index.html'
+      - 'assets/**'
+      - 'configs/manifest.json'
+      - '.github/workflows/windows-installer.yml'
+  pull_request:
+    paths:
+      - 'windows/**'
+      - 'src/**'
+      - 'index.html'
+      - 'assets/**'
+      - 'configs/manifest.json'
+      - '.github/workflows/windows-installer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test the setup wizard
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        shell: pwsh
+        env:
+          # Via env, never interpolated into the script.
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if ($env:REF_TYPE -eq 'tag') { $v = $env:REF_NAME -replace '^v', '' }
+          else { $v = '0.0.0-dev.' + $env:SHA.Substring(0, 7) }
+          if ($v -notmatch '^[0-9A-Za-z.+-]+$') { throw "unexpected version '$v'" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "version $v"
+
+      - name: Stage files (pinned Python and tzdata, SHA-256 checked)
+        run: python windows/stage.py --out build/windows
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Host }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup (ISCC.exe) not found' }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build the installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          & $env:ISCC "/DAppVersion=$env:APP_VERSION" "/DStageDir=$PWD\build\windows" "/O$PWD\dist" windows\installer\FourthDiscipline.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          $exe = Get-Item dist\FourthDiscipline-Setup.exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  FourthDiscipline-Setup.exe" | Set-Content -NoNewline dist\FourthDiscipline-Setup.exe.sha256
+          Write-Host ("{0} ({1:N1} MB), SHA-256 {2}" -f $exe.Name, ($exe.Length / 1MB), $hash)
+
+      - name: Smoke test (install, run, update, uninstall)
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: windows/ci/smoke-test.ps1 -Installer dist\FourthDiscipline-Setup.exe -Version $env:APP_VERSION
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FourthDiscipline-Setup
+          path: |
+            dist/FourthDiscipline-Setup.exe
+            dist/FourthDiscipline-Setup.exe.sha256
+          if-no-files-found: error
+
+  release:
+    name: Attach to the GitHub release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: FourthDiscipline-Setup
+          path: dist
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Fourth Discipline $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" dist/FourthDiscipline-Setup.exe dist/FourthDiscipline-Setup.exe.sha256 --clobber

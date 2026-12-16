@@ -182,6 +182,9 @@ SECRETS_DIR = os.path.join(DATA_DIR, "secrets")
 # machine: there's no git checkout or update watcher on this host, so the
 # in-app Update button is replaced by a note to run deploy.sh instead.
 UPDATE_MODE = os.environ.get("EB_UPDATE_MODE") or "local"
+# Set by the Windows launcher (windows/launcher.py) to the installed release.
+APP_VERSION = os.environ.get("EB_APP_VERSION") or None
+RELEASES_URL = "https://github.com/briancairl/forth-discipline/releases/latest"
 
 CONFIG_PATH = os.path.join(DATA_CONFIGS_DIR, "config.json")
 TOKENS_PATH = os.path.join(SECRETS_DIR, "tokens.json")
@@ -305,6 +308,17 @@ def update_store(mutate_fn):
         return result if result is not None else store
 
 
+def get_bind_address():
+    """Address the listeners bind to: config.json's bind_address, else every
+    interface (0.0.0.0, reachable from the LAN/Tailscale). The Windows
+    installer sets 127.0.0.1 for "only this computer"."""
+    return str((load_json(CONFIG_PATH, {}) or {}).get("bind_address") or "0.0.0.0")
+
+
+def is_loopback(address):
+    return address in ("127.0.0.1", "localhost", "::1")
+
+
 def get_lan_ip():
     """Best-effort local network IP (doesn't actually send anything to 8.8.8.8,
     just uses a UDP socket to ask the OS which interface would be used)."""
@@ -391,7 +405,7 @@ def run_https_server(port, cert_path, key_path, ready_box):
     HTTP server (rather than replacing it) specifically so the Strava OAuth
     callback — which is hardcoded to plain http://localhost by Strava's own
     Authorization Callback Domain rules — keeps working unmodified."""
-    https_server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    https_server = ThreadingHTTPServer((get_bind_address(), port), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert_path, key_path)
     https_server.socket = context.wrap_socket(https_server.socket, server_side=True)
@@ -1516,6 +1530,8 @@ class Handler(BaseHTTPRequestHandler):
             request = load_json(UPDATE_REQUEST_PATH) if os.path.exists(UPDATE_REQUEST_PATH) else None
             return self._send_json({
                 "mode": UPDATE_MODE,
+                "version": APP_VERSION,
+                "releasesUrl": RELEASES_URL,
                 "pending": request is not None,
                 "requested_at": (request or {}).get("requested_at"),
                 "status": load_json(UPDATE_STATUS_PATH),
@@ -1824,6 +1840,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/update":
             if UPDATE_MODE == "remote":
                 return self._send_json({"error": "This install is deployed from another machine — run deploy/deploy.sh there to update it."}, 409)
+            if UPDATE_MODE == "windows":
+                return self._send_json({"error": f"To update, run the latest installer from {RELEASES_URL}"}, 409)
             requested_at = datetime.now().astimezone().isoformat(timespec="seconds")
             save_json(UPDATE_REQUEST_PATH, {"requested_at": requested_at})
             return self._send_json({"ok": True, "requested_at": requested_at})
@@ -2288,10 +2306,13 @@ def main():
               f"(the old copy is left in place, no longer read).")
     lan_ip = get_lan_ip()
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print("Fourth Discipline server running.")
+    bind = get_bind_address()
+    server = ThreadingHTTPServer((bind, port), Handler)
+    print("Fourth Discipline server running." + (f" (version {APP_VERSION})" if APP_VERSION else ""))
     print(f"  This machine: http://localhost:{port}/")
-    if lan_ip:
+    if is_loopback(bind):
+        print(f"  Only this computer can connect (bind_address is {bind} in config.json).")
+    elif lan_ip:
         print(f"  Other devices on your network: http://{lan_ip}:{port}/")
     else:
         print("  Could not detect a LAN IP — check your network connection if you need other devices to connect.")

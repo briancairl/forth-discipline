@@ -1,5 +1,6 @@
 {
   "port": 8081,
+  "bind_address": "0.0.0.0",
   "access_username": "athlete",
   "access_password": "",
   "client_id": "",

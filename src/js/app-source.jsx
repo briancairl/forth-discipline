@@ -4155,6 +4155,18 @@ function UpdateCard() {
   const st = info?.status;
   // Pushed from another machine by deploy/deploy.sh: no checkout or update
   // watcher here, so updates have to be started from that machine.
+  // Installed with the Windows setup wizard: updating = running the newer
+  // installer, which replaces the app and keeps the data.
+  if (info?.mode === "windows") {
+    return (
+      <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.5 }}>
+        {info.version ? <>Installed version <b style={{ color: paper }}>{info.version}</b>. </> : null}
+        To update, download the latest <code>FourthDiscipline-Setup.exe</code> from the{" "}
+        <a href={info.releasesUrl} target="_blank" rel="noreferrer" style={{ color: cyan }}>releases page</a>{" "}
+        and run it. It replaces the app and keeps your data, login and connections.
+      </div>
+    );
+  }
   if (info?.mode === "remote") {
     return (
       <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.5 }}>
