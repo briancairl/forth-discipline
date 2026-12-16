@@ -19,10 +19,20 @@ stored server-side now (app_store.json), not in the browser — so every
 device pointed at this server (desktop, phone, tablet, on the same network)
 sees and edits the same data, instead of each browser having its own copy.
 
-A login is always required (HTTP Basic Auth) since this server is reachable
-from your whole network, not just localhost. If config.json doesn't have
-access_username/access_password set, one is generated automatically on first
-run and saved there — check the terminal output after starting the server.
+A sign-in is always required since this server is reachable from your whole
+network, not just localhost. It's the app's own sign-in page (auth.py), not a
+browser pop-up. On first run there's no account yet: the terminal prints a
+one-time setup code, and you create the account in the app with it. Forgot
+the password: python3 src/python/server.py --reset-login, then create it
+again with the new setup code (your data is kept).
+    GET  /signin                               sign-in / create-account page
+    GET  /api/auth/state                       {mode: "setup"|"signin", signedIn}
+    POST /api/auth/setup   {code, username, password}
+    POST /api/auth/signin  {username, password}
+    GET  /api/auth/account                     username + signed-in devices
+    POST /api/auth/signout, /api/auth/signout-others
+    POST /api/auth/revoke  {id}                sign out one other device
+    POST /api/auth/password {current, new}     signs out every other device
 
 Optional real HTTPS via Tailscale: if you're on a tailnet, this server can get
 a genuine, browser-trusted certificate (via Tailscale's built-in Let's Encrypt
@@ -65,8 +75,9 @@ Expenditure audit (Setup -> Model tuning -> "Estimate from my data"):
 
 Setup:
   1. Run (from the project root):  python3 src/python/server.py
-     It prints your login credentials (first run only) and two URLs: one for
-     this machine, one for other devices on your network. (config.json is
+     It prints a setup code (first run only) and two URLs: one for this
+     machine, one for other devices on your network. Open either, and create
+     your account with the setup code. (config.json is
      created for you; configs/config.example.json lists every field.)
   2. Open the app, then Setup -> Connected Apps:
      - Strava: a one-time app setup (create an API application at
@@ -137,7 +148,6 @@ Calendar export (optional, Setup -> Calendar export):
                                                send one)
 """
 
-import base64
 import json
 import os
 import re
@@ -145,6 +155,7 @@ import secrets
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -160,6 +171,7 @@ import macrosfirst_targets
 import calendar_export
 import google_calendar
 import connectors
+import auth
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -228,6 +240,9 @@ OUTBOUND_HEADERS = {
 }
 
 # Icon/manifest assets served as static files — see logo-master.svg for the source.
+AUTH_PATH = os.path.join(SECRETS_DIR, "auth.json")
+SIGNIN_PAGE = os.path.join(ROOT, "signin.html")
+
 STATIC_ASSETS = {
     "/favicon.ico": (ASSETS_DIR, "favicon.ico", "image/x-icon"),
     "/favicon-16x16.png": (ASSETS_DIR, "favicon-16x16.png", "image/png"),
@@ -531,7 +546,7 @@ def get_macrosfirst_config():
 
 def set_macrosfirst_push_targets(enabled):
     """Persists the push-targets flag into config.json (the same file the
-    server already writes for generated login credentials), so the UI toggle
+    server writes for other settings), so the UI toggle
     and a hand edit of config.json are the same setting."""
     with _json_lock:
         cfg = load_json(CONFIG_PATH, {})
@@ -1170,23 +1185,34 @@ def calendar_ics_for(settings, from_date=None, to_date=None):
     return calendar_export.to_ics(events), lo, hi
 
 
-def ensure_auth_config():
-    """Guarantees a username/password exist — generating and saving one on
-    first run if config.json doesn't have them — so the server never runs
-    open to the network. Returns (username, password, was_just_generated)."""
-    cfg = load_json(CONFIG_PATH, {})
-    changed = False
-    generated = False
-    if not cfg.get("access_username"):
-        cfg["access_username"] = "athlete"
-        changed = True
-    if not cfg.get("access_password"):
-        cfg["access_password"] = secrets.token_urlsafe(9)
-        changed = True
-        generated = True
-    if changed:
+def announce_setup_code(code):
+    print("  🔑 Login required — no account yet. Open the app and create one with")
+    print(f"     setup code: {code}")
+    print("     (shown only here; a restart makes a new one)")
+
+
+AUTH = auth.Auth(AUTH_PATH, announce=announce_setup_code)
+
+
+def migrate_legacy_login():
+    """Before the in-app sign-in, the login was HTTP Basic Auth with a
+    plain-text access_username/access_password in config.json. With no
+    account yet, that login becomes the account (hashed), so it keeps
+    working; either way the plain-text copy is removed from config.json.
+    Returns a message to print, or None."""
+    with _json_lock:
+        cfg = load_json(CONFIG_PATH, {}) or {}
+        if "access_password" not in cfg and "access_username" not in cfg:
+            return None
+        imported = AUTH.import_legacy(cfg.get("access_username"), cfg.get("access_password"))
+        cfg.pop("access_username", None)
+        cfg.pop("access_password", None)
         save_json(CONFIG_PATH, cfg)
-    return cfg["access_username"], cfg["access_password"], generated
+    if imported:
+        return ("Moved your existing login into the app's sign-in (password now stored hashed in "
+                f"{AUTH_PATH}); removed it from config.json.")
+    return ("Removed access_username/access_password from config.json: they're no longer used. "
+            "To reset the login, run server.py --reset-login.")
 
 
 def http_get_json(url, token):
@@ -1212,32 +1238,87 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print("[server]", fmt % args)
 
-    def _check_auth(self):
-        """HTTP Basic Auth, always required — this server is reachable from
-        every device on your network, not just localhost, so there's no
-        "off" mode. Credentials come from config.json (auto-generated on
-        first run if not set — see the terminal output at startup)."""
-        user, pw, _ = ensure_auth_config()
-        header = self.headers.get("Authorization", "")
-        if header.startswith("Basic "):
-            try:
-                decoded = base64.b64decode(header[6:]).decode()
-                got_user, got_pw = decoded.split(":", 1)
-                if got_user == user and got_pw == pw:
-                    return True
-            except Exception:
-                pass
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="Fourth Discipline"')
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+    def _session_token(self):
+        return auth.read_cookie(self.headers.get("Cookie"))
+
+    def _client_address(self):
+        return self.client_address[0] if self.client_address else ""
+
+    def _secure_cookie(self):
+        return self._origin().startswith("https://")
+
+    def _check_auth(self, path, query=""):
+        """The app's own sign-in (auth.py), always required — this server is
+        reachable from every device on your network, not just localhost.
+        Without a valid session cookie, API calls get a 401 (no
+        WWW-Authenticate header, so the browser shows no pop-up; the app
+        sends you to /signin) and page loads are redirected to /signin."""
+        if AUTH.session(self._session_token()):
+            return True
+        if path.startswith("/api/"):
+            self._send_json({"error": "Sign in required.", "signin": True}, 401)
+        else:
+            target = path + (f"?{query}" if query else "")
+            self._redirect("/signin" + ("" if target == "/" else "?" + urllib.parse.urlencode({"next": target})))
         return False
 
-    def _send_json(self, obj, status=200):
+    def _same_origin(self):
+        """Refuses cross-site POSTs (CSRF). Browsers send Origin on every
+        POST; a request without one (curl, scripts) isn't from a web page."""
+        origin = self.headers.get("Origin")
+        if not origin or origin == "null":
+            return origin is None
+        got = urllib.parse.urlparse(origin).netloc.lower()
+        allowed = {(self.headers.get("Host") or "").lower(), urllib.parse.urlparse(self._origin()).netloc.lower()}
+        return got in allowed
+
+    def _auth_post(self, path):
+        """POST /api/auth/*: setup and signin need no session; the rest do."""
+        try:
+            body = self._read_json_body() or {}
+        except json.JSONDecodeError:
+            return self._send_json({"error": "invalid JSON body"}, 400)
+        if not isinstance(body, dict):
+            return self._send_json({"error": "expected a JSON object"}, 400)
+        ua, addr = self.headers.get("User-Agent", ""), self._client_address()
+        secure = self._secure_cookie()
+        try:
+            if path in ("/api/auth/setup", "/api/auth/signin"):
+                if path == "/api/auth/setup":
+                    token = AUTH.create_account(body.get("code"), body.get("username"), body.get("password"), ua, addr)
+                    print(f"[auth] Account created ({AUTH.username()}) from {addr}")
+                else:
+                    token = AUTH.sign_in(body.get("username"), body.get("password"), ua, addr)
+                    print(f"[auth] Signed in from {addr} ({auth.describe_user_agent(ua)})")
+                return self._send_json({"ok": True}, headers={"Set-Cookie": auth.session_cookie(token, secure)})
+            token = self._session_token()
+            if not AUTH.session(token):
+                return self._send_json({"error": "Sign in required.", "signin": True}, 401)
+            if path == "/api/auth/signout":
+                AUTH.sign_out(token)
+                return self._send_json({"ok": True}, headers={"Set-Cookie": auth.clear_cookie(secure)})
+            if path == "/api/auth/signout-others":
+                return self._send_json({"ok": True, "signedOut": AUTH.sign_out_others(token)})
+            if path == "/api/auth/revoke":
+                AUTH.revoke(token, str(body.get("id") or ""))
+                return self._send_json({"ok": True})
+            if path == "/api/auth/password":
+                AUTH.change_password(token, body.get("current"), body.get("new"), addr)
+                print(f"[auth] Password changed from {addr}; other devices signed out")
+                return self._send_json({"ok": True})
+        except auth.AuthError as e:
+            return self._send_json({"error": str(e)}, e.status)
+        self.send_response(404)
+        self.end_headers()
+
+    def _send_json(self, obj, status=200, headers=None):
         body = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1388,19 +1469,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        # Open without a session: the calendar feed (its own token), icons and
+        # the manifest (the sign-in page and home-screen install use them),
+        # and the sign-in page itself.
         if path.startswith("/calendar/feed/"):
             return self._serve_calendar_feed(path)
-        if not self._check_auth():
+        if path in STATIC_ASSETS:
+            fdir, fname, ctype = STATIC_ASSETS[path]
+            return self._send_file(os.path.join(fdir, fname), ctype)
+        if path == "/signin":
+            if AUTH.session(self._session_token()):
+                return self._redirect(auth.safe_next(qs.get("next", ["/"])[0]))
+            return self._send_file(SIGNIN_PAGE, "text/html; charset=utf-8", no_cache=True)
+        if path == "/api/auth/state":
+            AUTH.setup_code()  # with no account: make (and print) the code now
+            return self._send_json({"mode": "signin" if AUTH.has_account() else "setup",
+                                    "signedIn": bool(AUTH.session(self._session_token()))})
+        if not self._check_auth(path, parsed.query):
             return
-        qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/":
             return self._send_file(os.path.join(ROOT, "index.html"), "text/html; charset=utf-8", no_cache=True)
         if path == "/app.js":
             return self._send_file(os.path.join(JS_DIR, "app.js"), "application/javascript", no_cache=True)
-        if path in STATIC_ASSETS:
-            fdir, fname, ctype = STATIC_ASSETS[path]
-            return self._send_file(os.path.join(fdir, fname), ctype)
+        if path == "/api/auth/account":
+            token = self._session_token()
+            return self._send_json({"username": AUTH.username(), "sessions": AUTH.list_sessions(token),
+                                    "minPasswordLength": auth.MIN_PASSWORD_LENGTH})
 
         # Pre-connector Strava routes, kept so old bookmarks still work.
         if path == "/login":
@@ -1810,10 +1906,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        if not self._check_auth():
-            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if not self._same_origin():
+            return self._send_json({"error": "Cross-site request refused."}, 403)
+        if path.startswith("/api/auth/"):
+            return self._auth_post(path)
+        if not self._check_auth(path, parsed.query):
+            return
         qs = urllib.parse.parse_qs(parsed.query)
 
         m = re.match(r"^/api/connectors/([a-z0-9_-]+)/(connect|disconnect|app)$", path)
@@ -2295,8 +2395,13 @@ automatically shares that same connection — they never need to do this step th
 
 
 def main():
+    if "--reset-login" in sys.argv[1:]:
+        AUTH.reset()
+        print(f"Removed the login and signed out every device ({AUTH_PATH}).")
+        print("A running server prints a new setup code on the next visit; create the account again in the app.")
+        return
     port = int((load_json(CONFIG_PATH, {}) or {}).get("port") or 8081)
-    user, pw, generated = ensure_auth_config()
+    migrated = migrate_legacy_login()
 
     # One-time move of pre-connector credentials (secrets/tokens.json, the
     # intervals/MacrosFirst keys in config.json) into connections.json.
@@ -2339,13 +2444,13 @@ def main():
     n_sources = len(schedule_sync.discover_schedule_sources(SCHEDULE_SOURCES_DIR))
     print(f"  Watching schedule_sources/ for training-plan changes ({n_sources} file(s) found).")
 
-    if generated:
-        print("  🔑 Generated login credentials (saved to config.json):")
-        print(f"     username: {user}")
-        print(f"     password: {pw}")
-        print("     Use these to log in from every device — change them any time in config.json.")
+    if migrated:
+        print(f"  {migrated}")
+    if AUTH.has_account():
+        print(f"  🔑 Login required — sign in as {AUTH.username()} "
+              "(change the password in Setup → Account; forgot it: server.py --reset-login)")
     else:
-        print(f"  🔑 Login required — username: {user} (password set in config.json)")
+        AUTH.setup_code()  # prints it
     try:
         server.serve_forever()
     except KeyboardInterrupt:

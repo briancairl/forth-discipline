@@ -13,6 +13,26 @@
     ResponsiveContainer
   } = Recharts;
   const Papa = window.Papa;
+  (function() {
+    const realFetch = window.fetch.bind(window);
+    let leaving = false;
+    window.fetch = async (...args) => {
+      const res = await realFetch(...args);
+      if (res.status !== 401) return res;
+      let flagged = false;
+      try {
+        flagged = !!(await res.clone().json()).signin;
+      } catch {
+      }
+      if (!flagged) return res;
+      if (!leaving) {
+        leaving = true;
+        window.location.assign("/signin?next=" + encodeURIComponent(window.location.pathname + window.location.search + window.location.hash));
+      }
+      return new Promise(() => {
+      });
+    };
+  })();
   const ink = "var(--ink)";
   const panel = "var(--panel)";
   const panel2 = "var(--panel2)";
@@ -3067,6 +3087,13 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         content: /* @__PURE__ */ React.createElement(CalendarExportCard, null)
       },
       {
+        id: "account",
+        title: "Account",
+        icon: ICONS.user,
+        keywords: "account sign in sign out log out login logout password change devices sessions username",
+        content: /* @__PURE__ */ React.createElement(AccountCard, null)
+      },
+      {
         id: "update",
         title: "App update",
         icon: ICONS.download,
@@ -3249,6 +3276,118 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     ), /* @__PURE__ */ React.createElement("a", { className: "btn-ghost", href: feedUrl.replace(/^https?:/, "webcal:"), style: { padding: "6px 12px", fontSize: 12, textDecoration: "none" } }, "Open in calendar app"))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 6, lineHeight: 1.5 } }, "Anyone with this link can read your training schedule (nothing else), without logging in \u2014 calendar apps can't. It only works for devices that can reach this server (same network or tailnet). Google Calendar's \u201CFrom URL\u201D fetches from Google's servers, so use the Google export above instead."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, marginTop: 10 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setFeed(true), disabled: !!busy, style: { padding: "6px 12px", fontSize: 12 } }, "New link (old one stops working)"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setFeed(false), disabled: !!busy, style: { padding: "6px 12px", fontSize: 12, color: coral, borderColor: coral } }, "Turn off"))));
   }
   const UPDATE_STALE_MS = 2 * 60 * 1e3;
+  function fmtAgo(sec) {
+    if (!sec) return "";
+    const mins = Math.round((Date.now() / 1e3 - sec) / 60);
+    if (mins < 15) return "active now";
+    if (mins < 60) return `${mins} min ago`;
+    const hours = Math.round(mins / 60);
+    if (hours < 24) return `${hours} h ago`;
+    const days = Math.round(hours / 24);
+    return days < 45 ? `${days} day${days === 1 ? "" : "s"} ago` : new Date(sec * 1e3).toLocaleDateString();
+  }
+  function AccountCard() {
+    const [info, setInfo] = useState(null);
+    const [error, setError] = useState(null);
+    const [notice, setNotice] = useState(null);
+    const [busy, setBusy] = useState(null);
+    const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
+    const [showPw, setShowPw] = useState(false);
+    async function load() {
+      try {
+        const res = await fetch("/api/auth/account");
+        if (!res.ok) throw new Error();
+        setInfo(await res.json());
+      } catch {
+        setError("Could not load the account from the local server.");
+      }
+    }
+    useEffect(() => {
+      load();
+      const onVisible = () => {
+        if (document.visibilityState === "visible") load();
+      };
+      document.addEventListener("visibilitychange", onVisible);
+      return () => document.removeEventListener("visibilitychange", onVisible);
+    }, []);
+    async function act(kind, url, body2, after) {
+      setBusy(kind);
+      setError(null);
+      setNotice(null);
+      try {
+        const data = await postJson(url, body2);
+        if (after) after(data);
+        await load();
+      } catch (e) {
+        setError(e.message);
+      } finally {
+        setBusy(null);
+      }
+    }
+    function signOut() {
+      setBusy("signout");
+      postJson("/api/auth/signout").finally(() => window.location.assign("/signin"));
+    }
+    function changePassword(e) {
+      e.preventDefault();
+      const min = (info == null ? void 0 : info.minPasswordLength) || 8;
+      if (pw.next.length < min) return setError(`Use at least ${min} characters for the new password.`);
+      if (pw.next !== pw.confirm) return setError("The two new passwords don't match.");
+      act("password", "/api/auth/password", { current: pw.current, new: pw.next }, () => {
+        setPw({ current: "", next: "", confirm: "" });
+        setNotice("Password changed. Every other device was signed out and needs the new password.");
+      });
+    }
+    if (!info) return error ? /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error) : /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Loading\u2026");
+    const others = info.sessions.filter((s) => !s.current).length;
+    const pwType = showPw ? "text" : "password";
+    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 13 } }, "Signed in as ", /* @__PURE__ */ React.createElement("b", { style: { fontFamily: mono } }, info.username)), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: signOut, disabled: !!busy }, busy === "signout" ? "Signing out\u2026" : "Sign out")), /* @__PURE__ */ React.createElement("div", { className: "fieldlabel", style: { marginTop: 20 } }, "Signed-in devices"), /* @__PURE__ */ React.createElement("div", { style: { border: `1px solid ${line}`, borderRadius: 4 } }, info.sessions.map((s, i) => /* @__PURE__ */ React.createElement("div", { key: s.id, style: { display: "flex", alignItems: "center", gap: 10, padding: "9px 12px", borderTop: i ? `1px solid ${line}` : "none", fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1, minWidth: 0 } }, /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 600 } }, s.device, s.current && /* @__PURE__ */ React.createElement("span", { style: { marginLeft: 8, fontSize: 10.5, fontWeight: 700, color: cyan, letterSpacing: "0.06em", textTransform: "uppercase" } }, "This device")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, fontFamily: mono, marginTop: 2 } }, [s.address, s.current ? "active now" : fmtAgo(s.last_seen), s.created_at && `since ${new Date(s.created_at * 1e3).toLocaleDateString()}`].filter(Boolean).join(" \xB7 "))), !s.current && /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        style: { padding: "5px 10px", fontSize: 12 },
+        disabled: !!busy,
+        onClick: () => act(s.id, "/api/auth/revoke", { id: s.id })
+      },
+      busy === s.id ? "\u2026" : "Sign out"
+    )))), others > 0 && /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        style: { marginTop: 10 },
+        disabled: !!busy,
+        onClick: () => act("others", "/api/auth/signout-others", {}, (d) => setNotice(`Signed out ${d.signedOut} other device${d.signedOut === 1 ? "" : "s"}.`))
+      },
+      busy === "others" ? "Signing out\u2026" : `Sign out ${others} other device${others === 1 ? "" : "s"}`
+    ), /* @__PURE__ */ React.createElement("form", { onSubmit: changePassword, style: { marginTop: 24, paddingTop: 18, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 10 } }, "Change password"), /* @__PURE__ */ React.createElement("input", { type: "text", autoComplete: "username", value: info.username, readOnly: true, hidden: true }), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 } }, /* @__PURE__ */ React.createElement(Field, { label: "Current password" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: pwType,
+        autoComplete: "current-password",
+        value: pw.current,
+        onChange: (e) => setPw((p) => ({ ...p, current: e.target.value }))
+      }
+    )), /* @__PURE__ */ React.createElement(Field, { label: "New password" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: pwType,
+        autoComplete: "new-password",
+        value: pw.next,
+        onChange: (e) => setPw((p) => ({ ...p, next: e.target.value }))
+      }
+    )), /* @__PURE__ */ React.createElement(Field, { label: "Confirm new password" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: pwType,
+        autoComplete: "new-password",
+        value: pw.confirm,
+        onChange: (e) => setPw((p) => ({ ...p, confirm: e.target.value }))
+      }
+    ))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, marginTop: 14, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", type: "submit", disabled: !!busy || !pw.current || !pw.next }, busy === "password" ? "Saving\u2026" : "Change password"), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: dim, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: showPw, onChange: (e) => setShowPw(e.target.checked) }), " Show passwords")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 10, lineHeight: 1.5 } }, "Changing it signs out every other device. Forgot it? On the server, run", /* @__PURE__ */ React.createElement("code", null, " python3 src/python/server.py --reset-login"), " and create the account again from the sign-in page with the new setup code. Your data is kept.")), notice && /* @__PURE__ */ React.createElement(Banner, { kind: "success" }, notice), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error));
+  }
   function UpdateCard() {
     var _a, _b;
     const [info, setInfo] = useState(null);

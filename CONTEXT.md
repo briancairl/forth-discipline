@@ -31,6 +31,7 @@ index.html    Served as-is from the project root
 | `src/js/app-source.jsx` | **The real frontend source** (React/JSX). Edit this, not `app.js`. |
 | `src/js/app.js` | Compiled output of `app-source.jsx` (esbuild, IIFE, unminified). Never hand-edit — see Build Process. |
 | `index.html` | Thin shell: loads React/ReactDOM/Recharts/PapaParse from CDN as globals, then `/app.js`. |
+| `signin.html` | Sign-in / create-account page, served at `/signin` without a session. Plain HTML + JS (no app.js, no CDN React); colors copied from `index.html`'s theme variables. |
 | `configs/config.json` | Secrets and settings. **Not delivered/committed** — copy from `configs/config.example.json`. |
 | `configs/config.example.json` | Template with every recognized config field. |
 | `src/python/expenditure_audit.py` | Measures non-exercise expenditure from intake + weight trend and suggests NEAT settings (Model tuning). CLI + imported by `server.py`. |
@@ -38,6 +39,7 @@ index.html    Served as-is from the project root
 | `src/python/test_*.py` | Unit tests (synthetic fixtures only): `python3 -m unittest discover -s src/python -p 'test_*.py'`. |
 | `src/python/calendar_export.py` | Calendar export logic (stdlib, no I/O): schedule → events, `.ics` text, Google event bodies and the replace diff. |
 | `src/python/google_calendar.py` | Google Calendar API client + OAuth helpers used by `server.py`. |
+| `src/python/auth.py` | The app's own sign-in: one account (hashed password), cookie sessions, setup code, rate limiting. See Auth below. Tests: `test_auth.py` (unit + the real Handler on a throwaway data dir). |
 | `src/python/connectors/` | Connected apps: one `Connector` per provider (`strava.py`, `intervals.py`, `macrosfirst.py`) on a shared `base.py` (credential store, app config, HTTP client, OAuth state). See Connected apps below. Tests: `test_connectors.py`. |
 | `src/python/repair_store.py` | One-off recovery tool for a corrupted `secrets/app_store.json` (see Concurrency below). Keep around. |
 | `assets/favicon.ico`, `assets/icon-*.png`, `assets/apple-touch-icon.png`, `assets/logo-header.png`, `configs/manifest.json`, `assets/logo-master.svg` | App icon set + PWA manifest. `logo-master.svg` (rounded icon), `logo-maskable.svg` (full-bleed, mark inside the safe zone) and `logo-small.svg` (favicon: heavier bars) are the editable sources. The mark is four bars leaning forward: three teal (swim, bike, run) and the fourth in amber (fuel). Re-render every PNG with `node assets/render_icons.js` (uses the preinstalled Playwright/Chromium), then rebuild the .ico with `convert assets/favicon-16x16.png assets/favicon-32x32.png assets/favicon.ico`. |
@@ -646,9 +648,34 @@ looking for the longest valid-JSON prefix) — keep it around.
 
 ## Auth / multi-device / networking
 
-- HTTP Basic Auth is **always** required — `ensure_auth_config()` auto-generates
-  `access_username`/`access_password` into `configs/config.json` on first run if not already set.
-  There's no "off" mode; this was a deliberate choice once the server became LAN-reachable.
+- A sign-in is **always** required, with no "off" mode, since the server is LAN-reachable. It's
+  the app's own sign-in page (`auth.py`, `signin.html`). It replaced HTTP Basic Auth in December 2026
+  because the browser pop-up couldn't be styled, had no sign-out, and home-screen PWAs (iOS above
+  all) kept re-prompting.
+- One account in `secrets/auth.json` (mode 600): username + scrypt hash (PBKDF2 where this
+  Python's OpenSSL lacks scrypt), plus sessions keyed by the SHA-256 of the cookie token. A copy
+  of the file can't be used to sign in. Cookie `fd_session`: HttpOnly, `SameSite=Lax`, `Secure` when
+  the origin is https, 1 year. **Must stay Lax**: provider sign-ins come back to
+  `/connect/<id>/callback` as cross-site navigations, and a Strict cookie would be dropped there.
+- No account yet = setup mode: `/signin` shows "Create your account", which needs the setup
+  code printed in the server's log (held in memory; a restart makes a new one). That stops
+  anyone else on the network from claiming the server first. `deploy.sh` repeats the code
+  when a deploy finishes with no account.
+- Without a session: `/api/*` gets 401 `{"signin": true}` with **no** `WWW-Authenticate`
+  (which would bring the pop-up back), and page loads 302 to `/signin?next=<path>`
+  (`auth.safe_next` keeps `next` on this server). A `window.fetch` wrapper at the top of
+  `app-source.jsx` sends the page to `/signin` on that 401. Open without a session: `/signin`,
+  `/api/auth/state`, `POST /api/auth/setup|signin`, `STATIC_ASSETS`, `/calendar/feed/<token>`.
+- Every POST with a cross-site `Origin` gets a 403 (`_same_origin`; a POST without Origin, such
+  as from curl, is allowed). Failed sign-ins and setup-code guesses: 10 per 15 min per client address.
+- Setup → Account (`AccountCard`): the signed-in devices (sign out one or all others) and
+  changing the password, which signs out every other device.
+- Forgot the password: `server.py --reset-login` deletes `auth.json`. A running server notices
+  (it re-reads the file when its mtime changes), prints a new setup code on the next request, and
+  the account is created again. App data is untouched.
+- Migration: an install with `access_username`/`access_password` in `config.json` (the Basic Auth
+  login) gets them imported as the account on first start (`migrate_legacy_login`). The plain-text
+  keys are then removed from `config.json`; they're also removed, unused, when an account already exists.
 - Server binds `0.0.0.0` (LAN/Tailscale-reachable). Connected-app sign-ins use the browser's own
   address as the redirect (see Connected apps); Google Calendar's is still localhost-only.
 - Optional real HTTPS via Tailscale: `tls_enabled` / `tls_hostname` (auto-detected from
@@ -670,7 +697,7 @@ looking for the longest valid-JSON prefix) — keep it around.
 | `public_base_url` | from the request | Base URL for OAuth redirect URIs (behind a reverse proxy) |
 | `port` | 8081 | Main HTTP port |
 | `bind_address` | `0.0.0.0` | Address the listeners bind to; `127.0.0.1` = only this computer (Windows wizard default) |
-| `access_username` / `access_password` | auto-generated | Basic Auth login |
+| `access_username` / `access_password` | — | Pre-in-app-sign-in Basic Auth login; imported into `secrets/auth.json` once, then removed |
 | `intervals_api_key` / `intervals_athlete_id` | — | Pre-connector; imported into connections.json once, then ignored |
 | `tls_enabled` / `tls_hostname` / `tls_port` | false / auto-detect / `port+1` | Tailscale HTTPS |
 | `macrosfirst_api_token` | — | Pre-connector; imported into connections.json once, then ignored |
