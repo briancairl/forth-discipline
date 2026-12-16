@@ -255,19 +255,28 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   sessions — `expandRepeatingToSingles`), delete. One-level Undo, only while the schedule is still exactly the
   result of that operation. A single-week selection renders `ScheduleTab` embedded (`embedWeekStart`,
   `highlightKeys`) below. Pure helpers (`expandPlannedOccurrences`, `designerAdjust` — its fn gets `(durationMin, occ)`, `designerDelete`,
-  `designerCopyPlan`, `designerCopy`, `capDayDurations`, `finishPlan`, `periodizedWeeks`, `periodizedPlan`) sit next to
+  `designerCopyPlan`, `designerCopy`, `capDayDurations`, `finishPlan`, `periodizedWeeks`, `baseCycleWeeks`,
+  `raceBuildPlan`) sit next to
   `getRaces`. Copy forward and templates share one pipeline: a generator builds a dated plan
   (`[{ occ, date, durationMin, rep, phase }]`), `finishPlan` quantizes it and caps it at the day limits (flagging
   `capped`), and `designerCopy` pastes it (optionally replacing planned sessions in the range).
-  Templates tab (`TemplatesPanel`, registry `DESIGNER_TEMPLATES`: `{ id, label, blurb, Component }`; each Component
-  gets the base week = the selection, which must be a single week, plus schedule/races/ws/dayLimits/commit, and
-  shares `PlanFinishFields` and `PlanPreviewChart`). The one template so far, `PeriodizedTemplate` ("Build cycles →
-  peak → taper"): from a start week to a chosen race, lead-in weeks at the base level (whatever doesn't fill a
-  whole cycle), full X:Y cycles (default 3 build : 1 recovery), one peak week, then an N-week taper (default 3,
-  the last being race week; nothing placed on or after race day). Every session grows +%/cycle (per-sport
-  override available); the ticked "builds within a cycle" sessions (default: the longest Run, Ride and Swim of the
-  base week) also grow +%/build week; recovery weeks are a % of their cycle's base; the peak is a % of what the
-  next build would be; the taper steps linearly from the peak to a race-week %. Default quantize 5 min.
+  Templates tab (`TemplatesPanel`, registry `DESIGNER_TEMPLATES`: `{ id, label, blurb, weeks: "one" | "many",
+  Component, props }`; each Component gets `base` = the selected occurrences and `baseWeeks` = the selected weeks
+  in order, plus schedule/races/ws/dayLimits/commit, and shares `PlanFinishFields` and `PlanPreviewChart`). Both
+  current templates are `RaceBuildTemplate` (`mode`), building from a start week to a chosen race: lead-in weeks
+  (whatever doesn't fill a whole cycle), full cycles, one peak week, then an N-week taper (default 3, the last
+  being race week; nothing placed on or after race day). Layouts come from `periodizedWeeks` / `baseCycleWeeks`
+  (shared frame `raceBuildFrame`; each laid-out week names its base week, `src`), durations from `raceBuildPlan`.
+  Every session grows +%/cycle (per-sport override available); the taper steps linearly from the peak to a
+  race-week %. Default quantize 5 min.
+  - `mode: "week"` ("Base week → build cycles → peak → taper", one base week): X:Y cycles (default 3 build :
+    1 recovery); the ticked "builds within a cycle" sessions (default: the longest Run, Ride and Swim) also grow
+    +%/build week; recovery weeks are a % of their cycle's level; the peak is a % of what the next build would
+    be; lead-in weeks are the base week unscaled.
+  - `mode: "cycle"` ("Base cycle → repeat & grow → peak → taper", any number of weeks): the selected weeks are a
+    hand-designed cycle, repeated in order and grown each time round (its own build/recovery shape is kept);
+    lead-in weeks are the cycle's last weeks, unscaled; the peak and taper are built from one base week ("Peak
+    from", default the biggest) at Peak % of the next cycle's level.
   Rules: races are never selected, edited, copied
   or deleted; a changed day of a recurring series is split out as a single (series gets a `skipDates` entry);
   an edited plan-imported single loses `source` (kept as `editedFrom`) so a re-import doesn't undo it — the

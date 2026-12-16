@@ -698,53 +698,86 @@ function finishPlan(plan, { quantStep = 0, quantMode = "nearest", dayLimits = nu
 }
 
 // ---------- designer templates ----------
-// A template turns a base week (the designer selection) into a dated plan of
+// A template turns base weeks (the designer selection) into a dated plan of
 // single sessions — [{ occ, date, durationMin, rep, phase }], the same shape
 // Copy forward builds — which goes through finishPlan and designerCopy.
 // The UI for each lives in DESIGNER_TEMPLATES (next to TrainingDesignerTab).
-
-// The week layout of a periodized build to a race, from startWeek: lead-in
-// weeks at the base level (whatever is left over that doesn't fill a whole
-// cycle, at the start), full cycles of `up` build weeks + `down` recovery
-// weeks, one peak week, then `taperWeeks` taper weeks, the last of which is
-// race week. null when the race is too close for the peak + taper.
-function periodizedWeeks({ startWeek, raceDate, weekStart = 0, up = 3, down = 1, taperWeeks = 3 }) {
+//
+// Both race-build templates lay weeks out from startWeek to the race:
+// lead-in weeks first (whatever is left over that doesn't fill a whole
+// cycle), full cycles, one peak week, then `taperWeeks` taper weeks, the
+// last of which is race week. Each laid-out week names the base week it's
+// built from (`src`, an index into the base weeks; 0 when there's one).
+// Both return null when the race is too close for the peak + taper.
+function raceBuildFrame(startWeek, raceDate, weekStart, cycleLen, taperWeeks) {
   const raceWeek = weekStartKey(raceDate, weekStart);
-  const peakWeek = shiftDateKey(raceWeek, -7 * taperWeeks);
-  const avail = Math.round(daysBetweenKeys(startWeek, peakWeek) / 7);
+  const avail = Math.round(daysBetweenKeys(startWeek, shiftDateKey(raceWeek, -7 * taperWeeks)) / 7);
   if (avail < 0) return null;
-  const cycleLen = Math.max(1, up + down);
   const cycles = Math.floor(avail / cycleLen);
-  const lead = avail - cycles * cycleLen;
+  return { raceWeek, cycles, lead: avail - cycles * cycleLen };
+}
+function raceBuildPush(weeks, startWeek) {
+  return (w) => weeks.push({ wk: shiftDateKey(startWeek, 7 * weeks.length), src: 0, ...w });
+}
+function pushTaper(push, taperWeeks, src) {
+  for (let i = 1; i <= taperWeeks; i++) push({ phase: "taper", taper: i, src, label: i === taperWeeks ? "Race week" : `Taper ${i}` });
+}
+// From one base week: cycles of `up` build weeks + `down` recovery weeks;
+// lead-in weeks sit at the base week's level.
+function periodizedWeeks({ startWeek, raceDate, weekStart = 0, up = 3, down = 1, taperWeeks = 3 }) {
+  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, up + down), taperWeeks);
+  if (!frame) return null;
   const weeks = [];
-  let wk = startWeek;
-  const push = (w) => { weeks.push({ wk, ...w }); wk = shiftDateKey(wk, 7); };
-  for (let i = 0; i < lead; i++) push({ phase: "lead", label: `Lead-in ${i + 1}` });
-  for (let c = 0; c < cycles; c++) {
+  const push = raceBuildPush(weeks, startWeek);
+  for (let i = 0; i < frame.lead; i++) push({ phase: "lead", label: `Lead-in ${i + 1}` });
+  for (let c = 0; c < frame.cycles; c++) {
     for (let k = 0; k < up; k++) push({ phase: "build", cycle: c, step: k, label: `Cycle ${c + 1} · build ${k + 1}` });
     for (let k = 0; k < down; k++) push({ phase: "recovery", cycle: c, label: `Cycle ${c + 1} · recovery${down > 1 ? ` ${k + 1}` : ""}` });
   }
   // The peak builds on the last cycle: the next cycle's level, top build step.
-  push({ phase: "peak", cycle: cycles, step: Math.max(0, up - 1), label: "Peak week" });
-  for (let i = 1; i <= taperWeeks; i++) push({ phase: "taper", taper: i, label: i === taperWeeks ? "Race week" : `Taper ${i}` });
-  return { weeks, cycles, lead, raceWeek };
+  push({ phase: "peak", cycle: frame.cycles, step: Math.max(0, up - 1), label: "Peak week" });
+  pushTaper(push, taperWeeks, 0);
+  return { weeks, ...frame };
 }
-// Durations for each week of periodizedWeeks, from the base week's sessions.
-// A session's level in cycle c is (1 + growth)^c — growth per sport from
-// typeGrowthPct, else growthPct — times (1 + buildPct)^step during build weeks
-// if it's one of the progressing sessions (progressKeys). Recovery weeks are
-// downPct of the cycle's base level; the peak is peakPct of its level; taper
-// weeks step linearly from the peak down to raceWeekPct in race week, and
-// nothing is placed on or after race day. typeScalePct scales the base week
-// per sport first. placeOf(occ) = the session's day offset in the base week.
-function periodizedPlan(occs, { weeks, placeOf, raceDate, progressKeys, buildPct = 10, growthPct = 5, typeGrowthPct = null,
-  typeScalePct = null, downPct = 65, peakPct = 100, raceWeekPct = 50 }) {
+// From a base cycle of `cycleLen` weeks, repeated as is (its own build and
+// recovery weeks). Lead-in weeks are the base cycle's last weeks, unscaled,
+// so the first full cycle follows on naturally. The peak and taper weeks are
+// built from base week `peakSrc` (default: the biggest one).
+function baseCycleWeeks({ startWeek, raceDate, weekStart = 0, cycleLen, peakSrc = 0, taperWeeks = 3 }) {
+  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, cycleLen), taperWeeks);
+  if (!frame) return null;
+  const weeks = [];
+  const push = raceBuildPush(weeks, startWeek);
+  for (let i = 0; i < frame.lead; i++) {
+    const src = cycleLen - frame.lead + i;
+    push({ phase: "lead", src, tick: String(src + 1), label: `Lead-in (base week ${src + 1})` });
+  }
+  for (let c = 0; c < frame.cycles; c++) {
+    for (let k = 0; k < cycleLen; k++) push({ phase: "cycle", cycle: c, src: k, tick: String(k + 1), label: `Cycle ${c + 1} · week ${k + 1}` });
+  }
+  push({ phase: "peak", cycle: frame.cycles, step: 0, src: peakSrc, label: `Peak week (base week ${peakSrc + 1})` });
+  pushTaper(push, taperWeeks, peakSrc);
+  return { weeks, ...frame };
+}
+// Durations for each laid-out week from the base sessions: week w pastes the
+// sessions of base week w.src (weekOf(occ) = a session's base-week index,
+// dayOf(occ) = its day offset in that week). A session's level in cycle c is
+// (1 + growth)^c — growth per sport from typeGrowthPct, else growthPct —
+// times (1 + buildPct)^step during build weeks if it's one of the
+// progressing sessions (progressKeys). Recovery weeks are downPct of the
+// cycle's level; base-cycle weeks are just the cycle's level; the peak is
+// peakPct of its level; taper weeks step linearly from the peak down to
+// raceWeekPct in race week, and nothing is placed on or after race day.
+// typeScalePct scales the base sessions per sport first.
+function raceBuildPlan(occs, { weeks, weekOf = () => 0, dayOf, raceDate, progressKeys = new Set(), buildPct = 10, growthPct = 5,
+  typeGrowthPct = null, typeScalePct = null, downPct = 65, peakPct = 100, raceWeekPct = 50 }) {
   const taperWeeks = weeks.filter((w) => w.phase === "taper").length;
   const peakWeek = weeks.find((w) => w.phase === "peak");
   const out = [];
   weeks.forEach((w, i) => {
     for (const o of occs) {
-      const date = shiftDateKey(w.wk, placeOf(o));
+      if (weekOf(o) !== w.src) continue;
+      const date = shiftDateKey(w.wk, dayOf(o));
       if (date >= raceDate) continue;
       const t = normalizeActivityType(o.activityType);
       const g = 1 + (typeGrowthPct && typeGrowthPct[t] != null ? typeGrowthPct[t] : growthPct) / 100;
@@ -753,6 +786,7 @@ function periodizedPlan(occs, { weeks, placeOf, raceDate, progressKeys, buildPct
       let f;
       if (w.phase === "lead") f = 1;
       else if (w.phase === "build") f = Math.pow(g, w.cycle) * build(w.step);
+      else if (w.phase === "cycle") f = Math.pow(g, w.cycle);
       else if (w.phase === "recovery") f = Math.pow(g, w.cycle) * downPct / 100;
       else {
         const peak = Math.pow(g, peakWeek.cycle) * build(peakWeek.step) * peakPct / 100;
@@ -6326,7 +6360,7 @@ function PlanPreviewTick({ x, y, payload, rows }) {
   return (
     <g transform={`translate(${x},${y})`}>
       <text dy={12} textAnchor="middle" fill={row.phase === "peak" ? paper : dim} fontSize={10.5} fontFamily={mono} fontWeight={row.phase === "peak" ? 700 : 400}>
-        {race ? "🏆" : PHASE_TICK[row.phase]}
+        {race ? "🏆" : (row.tick || PHASE_TICK[row.phase])}
       </text>
     </g>
   );
@@ -6391,12 +6425,17 @@ function defaultProgressKeys(occs) {
   return new Set(Object.values(best).map((o) => o.key));
 }
 
-// X:Y build/recovery cycles → peak week → N-week taper, ending on a race.
-function PeriodizedTemplate({ base, baseWeek, schedule, races, ws, thisWeek, dayLimits, commit, onShowRange, isActual, smallInp }) {
+// A build to a race, from the selection. mode "week": one base week, built
+// into X:Y cycles here (periodizedWeeks). mode "cycle": the selected weeks
+// are a whole base cycle, repeated as is and grown each time
+// (baseCycleWeeks). Both end with a peak week and an N-week taper.
+function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWeek, dayLimits, commit, onShowRange, isActual, smallInp }) {
+  const isCycle = mode === "cycle";
   const [start, setStart] = useState("");
   const [raceId, setRaceId] = useState("");
   const [up, setUp] = useState("3");
   const [down, setDown] = useState("1");
+  const [peakSrcSel, setPeakSrcSel] = useState(""); // "" = the biggest base week
   const [taperN, setTaperN] = useState("3");
   const [buildPct, setBuildPct] = useState("10");
   const [growthPct, setGrowthPct] = useState("5");
@@ -6412,23 +6451,35 @@ function PeriodizedTemplate({ base, baseWeek, schedule, races, ws, thisWeek, day
   const [cap, setCap] = useState(true);
   const [replace, setReplace] = useState(true);
   const baseSig = base.map((o) => o.key).join("|");
-  useEffect(() => { setProgressSel(null); }, [baseSig]);
-  const progressKeys = progressSel || defaultProgressKeys(base);
+  useEffect(() => { setProgressSel(null); setPeakSrcSel(""); }, [baseSig]);
+  const progressKeys = isCycle ? new Set() : (progressSel || defaultProgressKeys(base));
   const toggleProgress = (key) => setProgressSel(() => { const n = new Set(progressKeys); if (n.has(key)) n.delete(key); else n.add(key); return n; });
+
+  // Base sessions by base week (the selected weeks, back to back).
+  const baseIndex = new Map(baseWeeks.map((wk, i) => [wk, i]));
+  const weekOf = (o) => baseIndex.get(weekStartKey(o.date, ws));
+  const dayOf = (o) => daysBetweenKeys(weekStartKey(o.date, ws), o.date);
+  const baseWeekMin = baseWeeks.map((_, i) => sumMinutes(base.filter((o) => weekOf(o) === i)));
+  const biggest = baseWeekMin.indexOf(Math.max(...baseWeekMin));
+  const peakSrc = peakSrcSel !== "" && parseInt(peakSrcSel) < baseWeeks.length ? parseInt(peakSrcSel) : Math.max(0, biggest);
 
   const num = (v, d, min = -Infinity, max = Infinity) => { const n = parseFloat(v); return isNaN(n) ? d : Math.min(max, Math.max(min, n)); };
   const X = Math.round(num(up, 3, 1, 12)), Y = Math.round(num(down, 1, 0, 4)), N = Math.round(num(taperN, 3, 1, 8));
+  const cycleLen = isCycle ? baseWeeks.length : X + Y;
   const nextWeek = shiftDateKey(thisWeek, 7);
-  const afterBase = baseWeek ? shiftDateKey(baseWeek, 7) : nextWeek;
+  const lastBase = baseWeeks[baseWeeks.length - 1];
+  const afterBase = lastBase ? shiftDateKey(lastBase, 7) : nextWeek;
   const startWeek = start ? weekStartKey(start, ws) : (afterBase > nextWeek ? afterBase : nextWeek);
+  const layoutFor = (raceDate) => (isCycle
+    ? baseCycleWeeks({ startWeek, raceDate, weekStart: ws, cycleLen, peakSrc, taperWeeks: N })
+    : periodizedWeeks({ startWeek, raceDate, weekStart: ws, up: X, down: Y, taperWeeks: N }));
   const upcoming = races.filter((r) => r.raceDate > startWeek).sort((a, b) => (a.raceDate < b.raceDate ? -1 : 1));
-  const fits = (r) => !!periodizedWeeks({ startWeek, raceDate: r.raceDate, weekStart: ws, up: X, down: Y, taperWeeks: N });
-  const race = upcoming.find((r) => r.id === raceId) || upcoming.find(fits) || upcoming[0] || null;
-  const layout = race ? periodizedWeeks({ startWeek, raceDate: race.raceDate, weekStart: ws, up: X, down: Y, taperWeeks: N }) : null;
+  const race = upcoming.find((r) => r.id === raceId) || upcoming.find((r) => !!layoutFor(r.raceDate)) || upcoming[0] || null;
+  const layout = race ? layoutFor(race.raceDate) : null;
   const dayBeforeRace = race ? shiftDateKey(race.raceDate, -1) : null;
-  const overlaps = !!(baseWeek && race && baseWeek >= startWeek && baseWeek <= race.raceDate);
-  const raw = layout && baseWeek ? periodizedPlan(base, {
-    weeks: layout.weeks, placeOf: (o) => daysBetweenKeys(baseWeek, o.date), raceDate: race.raceDate, progressKeys,
+  const overlaps = !!(race && baseWeeks.some((wk) => wk >= startWeek && wk <= race.raceDate));
+  const raw = layout && baseWeeks.length ? raceBuildPlan(base, {
+    weeks: layout.weeks, weekOf, dayOf, raceDate: race.raceDate, progressKeys,
     buildPct: num(buildPct, 10), growthPct: num(growthPct, 0), downPct: num(downPct, 65, 0), peakPct: num(peakPct, 100, 0),
     raceWeekPct: num(raceWeekPct, 50, 0),
     typeScalePct: perSport ? parseSportPct(sportScale, 100) : null,
@@ -6437,7 +6488,7 @@ function PeriodizedTemplate({ base, baseWeek, schedule, races, ws, thisWeek, day
   const plan = finishPlan(raw, { quantStep: quant, quantMode, dayLimits: cap ? dayLimits : null });
   const cappedCount = plan.filter((p) => p.capped).length;
   const rows = layout ? layout.weeks.map((w, i) => {
-    const row = { wk: w.wk, label: w.label, phase: w.phase, last: i === layout.weeks.length - 1, total: 0 };
+    const row = { wk: w.wk, label: w.label, phase: w.phase, tick: w.tick, last: i === layout.weeks.length - 1, total: 0 };
     for (const t of ACTIVITY_TYPES) row[t] = 0;
     for (const p of plan) {
       if (p.rep !== i) continue;
@@ -6451,15 +6502,17 @@ function PeriodizedTemplate({ base, baseWeek, schedule, races, ws, thisWeek, day
   const baseMin = sumMinutes(base);
   const peakRow = rows.find((r) => r.phase === "peak");
   const srcBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, sumMinutes(base.filter((o) => normalizeActivityType(o.activityType) === t))]));
-  const firstBuild = rows.findIndex((r) => r.phase === "build" || r.phase === "peak");
-  const afterBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, (rows[firstBuild] ? rows[firstBuild][t] : 0) * 60]));
+  // Per-sport "after": the first full cycle (or week), then the peak.
+  const firstCycle = rows.filter((r) => r.phase !== "lead").slice(0, isCycle ? cycleLen : 1);
+  const afterBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, firstCycle.reduce((s, r) => s + r[t], 0) * 60]));
   const peakBySport = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, (peakRow ? peakRow[t] : 0) * 60]));
   const raceName = race ? (race.notes || `${race.activityType} race`) : "";
+  const cycleDesc = isCycle ? `${cycleLen}-week` : `${X}:${Y}`;
 
   function apply() {
     if (!plan.length || overlaps) return;
     const next = designerCopy(schedule, plan, startWeek, dayBeforeRace, replace);
-    commit(next, `Periodized build → ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}× ${X}:${Y}, peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
+    commit(next, `${isCycle ? "Base-cycle" : "Periodized"} build → ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}× ${cycleDesc}${isCycle ? " cycle" : ""}, peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
     onShowRange(startWeek, layout.raceWeek);
   }
 
@@ -6479,41 +6532,70 @@ function PeriodizedTemplate({ base, baseWeek, schedule, races, ws, thisWeek, day
           </Field>
         </div>
       </div>
+      {isCycle && (
+        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10, alignItems: "center" }}>
+          <span style={{ fontSize: 11, color: dim, marginRight: 4 }}>Base cycle:</span>
+          {baseWeeks.map((wk, i) => (
+            <span key={wk} title={`Week of ${fmtWeekKey(wk, true)}`}
+              style={{ fontSize: 11.5, fontFamily: mono, padding: "3px 7px", border: `1px solid ${i === peakSrc ? cyan : line}`, borderRadius: 4 }}>
+              {i + 1} · {fmtWeekKey(wk)} · {fmtHours(baseWeekMin[i])}
+            </span>
+          ))}
+        </div>
+      )}
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end", marginBottom: 12 }}>
-        <Field label="Build wks"><input className="inp" type="number" min="1" max="12" value={up} onChange={(e) => setUp(e.target.value)} style={{ ...smallInp, width: 62 }} /></Field>
-        <Field label="Recovery wks"><input className="inp" type="number" min="0" max="4" value={down} onChange={(e) => setDown(e.target.value)} style={{ ...smallInp, width: 62 }} /></Field>
-        <Field label="+% / build wk"><input className="inp" type="number" step="1" value={buildPct} onChange={(e) => setBuildPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
+        {!isCycle && <>
+          <Field label="Build wks"><input className="inp" type="number" min="1" max="12" value={up} onChange={(e) => setUp(e.target.value)} style={{ ...smallInp, width: 62 }} /></Field>
+          <Field label="Recovery wks"><input className="inp" type="number" min="0" max="4" value={down} onChange={(e) => setDown(e.target.value)} style={{ ...smallInp, width: 62 }} /></Field>
+          <Field label="+% / build wk"><input className="inp" type="number" step="1" value={buildPct} onChange={(e) => setBuildPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
+        </>}
         <Field label="+% / cycle"><input className="inp" type="number" step="1" value={growthPct} onChange={(e) => setGrowthPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
-        <Field label="Recovery %"><input className="inp" type="number" min="0" step="5" value={downPct} onChange={(e) => setDownPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
+        {!isCycle && <Field label="Recovery %"><input className="inp" type="number" min="0" step="5" value={downPct} onChange={(e) => setDownPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>}
+        {isCycle && (
+          <Field label="Peak from">
+            <select className="inp" value={peakSrc} onChange={(e) => setPeakSrcSel(e.target.value)} style={{ ...smallInp, width: 150 }}>
+              {baseWeeks.map((wk, i) => <option key={wk} value={i}>week {i + 1}{i === biggest ? " (biggest)" : ""}</option>)}
+            </select>
+          </Field>
+        )}
         <Field label="Peak %"><input className="inp" type="number" min="0" step="5" value={peakPct} onChange={(e) => setPeakPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
         <Field label="Taper wks"><input className="inp" type="number" min="1" max="8" value={taperN} onChange={(e) => setTaperN(e.target.value)} style={{ ...smallInp, width: 62 }} /></Field>
         <Field label="Race wk %"><input className="inp" type="number" min="0" step="5" value={raceWeekPct} onChange={(e) => setRaceWeekPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
       </div>
       <div style={{ fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 }}>
-        Every session grows <b>+% / cycle</b>; the ticked sessions below also grow <b>+% / build wk</b> within each cycle's build weeks.
-        Recovery weeks run at <b>Recovery %</b> of their cycle's base; the peak week is <b>Peak %</b> of what the next build would be;
-        the taper steps down from the peak to <b>Race wk %</b> in race week (nothing is placed on or after race day).
-        Weeks left over that don't make a whole cycle come first, at the base week's level.
+        {isCycle ? <>
+          The selected weeks are repeated as one cycle, in order, with every session growing <b>+% / cycle</b> each time round.
+          The peak week is base week <b>Peak from</b> at <b>Peak %</b> of the next cycle's level; the taper steps down from the peak to <b>Race wk %</b> in race week
+          (nothing is placed on or after race day). Weeks left over that don't make a whole cycle come first: the base cycle's last weeks, unscaled.
+        </> : <>
+          Every session grows <b>+% / cycle</b>; the ticked sessions below also grow <b>+% / build wk</b> within each cycle's build weeks.
+          Recovery weeks run at <b>Recovery %</b> of their cycle's base; the peak week is <b>Peak %</b> of what the next build would be;
+          the taper steps down from the peak to <b>Race wk %</b> in race week (nothing is placed on or after race day).
+          Weeks left over that don't make a whole cycle come first, at the base week's level.
+        </>}
       </div>
-      <span className="fieldlabel">Sessions that build within a cycle</span>
-      <div style={{ border: `1px solid ${line}`, borderRadius: 5, marginBottom: 10 }}>
-        {base.map((o) => (
-          <label key={o.key} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 10px", fontSize: 12, borderBottom: `1px solid ${line}`, cursor: "pointer" }}>
-            <input type="checkbox" checked={progressKeys.has(o.key)} onChange={() => toggleProgress(o.key)} />
-            <span style={{ fontFamily: mono, color: dim, minWidth: 34 }}>{WEEKDAY_LABELS[weekdayOfKey(o.date)]}</span>
-            <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[o.activityType] || dim, display: "inline-block", flexShrink: 0 }} />
-            <span style={{ fontWeight: 600 }}>{o.activityType} Z{o.zone} · {o.durationMin}m</span>
-            <span style={{ color: dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>{o.notes}</span>
-          </label>
-        ))}
-      </div>
+      {!isCycle && <>
+        <span className="fieldlabel">Sessions that build within a cycle</span>
+        <div style={{ border: `1px solid ${line}`, borderRadius: 5, marginBottom: 10 }}>
+          {base.map((o) => (
+            <label key={o.key} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 10px", fontSize: 12, borderBottom: `1px solid ${line}`, cursor: "pointer" }}>
+              <input type="checkbox" checked={progressKeys.has(o.key)} onChange={() => toggleProgress(o.key)} />
+              <span style={{ fontFamily: mono, color: dim, minWidth: 34 }}>{WEEKDAY_LABELS[weekdayOfKey(o.date)]}</span>
+              <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[o.activityType] || dim, display: "inline-block", flexShrink: 0 }} />
+              <span style={{ fontWeight: 600 }}>{o.activityType} Z{o.zone} · {o.durationMin}m</span>
+              <span style={{ color: dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>{o.notes}</span>
+            </label>
+          ))}
+        </div>
+      </>}
       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
         <input type="checkbox" checked={perSport} onChange={(e) => setPerSport(e.target.checked)} />
-        Per sport (scale the base week; +% / cycle replaces the overall one when filled in)
+        Per sport (scale the base {isCycle ? "cycle" : "week"}; +% / cycle replaces the overall one when filled in)
       </label>
       {perSport && (
         <SportScaleFields scale={sportScale} setScale={setSportScale} progress={sportGrowth} setProgress={setSportGrowth}
-          overallProgress={growthPct} progressWord="cycle" srcBySport={srcBySport} afterBySport={afterBySport} lastBySport={peakBySport} lastLabel="peak"
+          overallProgress={growthPct} progressWord="cycle" srcBySport={srcBySport} afterBySport={afterBySport} lastBySport={peakBySport}
+          lastLabel={isCycle ? "peak wk" : "peak"}
           onReset={() => { setSportScale(defaultSportScale()); setSportGrowth(defaultSportProgress()); }} />
       )}
       <PlanFinishFields quant={quant} setQuant={setQuant} quantMode={quantMode} setQuantMode={setQuantMode} cap={cap} setCap={setCap}
@@ -6525,13 +6607,14 @@ function PeriodizedTemplate({ base, baseWeek, schedule, races, ws, thisWeek, day
           <>
             <div style={{ fontSize: 12, color: dim, marginBottom: 6, lineHeight: 1.6 }}>
               {fmtWeekKey(startWeek, true)} → 🏆 {raceName} ({race.raceDate}): {layout.weeks.length} weeks ·{" "}
-              {layout.lead ? `${layout.lead} lead-in · ` : ""}{layout.cycles} × {X}:{Y} cycle{layout.cycles === 1 ? "" : "s"} · peak · {N}-week taper.
-              <div style={{ fontFamily: mono, color: paper }}>base {fmtHours(baseMin)} · peak {peakRow ? fmtHours(peakRow.total * 60) : "—"} · race week {fmtHours(rows[rows.length - 1].total * 60)}</div>
+              {layout.lead ? `${layout.lead} lead-in · ` : ""}{layout.cycles} × {cycleDesc} cycle{layout.cycles === 1 ? "" : "s"} · peak · {N}-week taper.
+              {layout.cycles === 0 && <div style={{ color: amber }}>Not enough weeks for a whole cycle before the peak — start earlier{isCycle ? " or use a shorter base cycle" : ""}.</div>}
+              <div style={{ fontFamily: mono, color: paper }}>base {fmtHours(isCycle ? baseMin / cycleLen : baseMin)}{isCycle ? "/wk" : ""} · peak {peakRow ? fmtHours(peakRow.total * 60) : "—"} · race week {fmtHours(rows[rows.length - 1].total * 60)}</div>
               {cappedCount > 0 && <div>{cappedCount} session{cappedCount === 1 ? "" : "s"} capped at day limits.</div>}
-              <div style={{ fontSize: 10.5 }}>L lead-in · B build · R recovery · P peak · T taper</div>
+              <div style={{ fontSize: 10.5 }}>{isCycle ? "1–" + cycleLen + " base-cycle week" : "L lead-in · B build · R recovery"} · P peak · T taper</div>
             </div>
             <PlanPreviewChart rows={rows} />
-            {overlaps && <Banner kind="warning">The base week ({fmtWeekKey(baseWeek, true)}) is inside the block being built — pick a start week after it.</Banner>}
+            {overlaps && <Banner kind="warning">The base {isCycle ? "cycle is" : "week is"} inside the block being built — pick a start week after {fmtWeekKey(lastBase, true)}.</Banner>}
             <button className="btn-primary" disabled={overlaps || !plan.length} onClick={apply} style={{ marginTop: 10 }}>
               <Icon path={ICONS.copy} size={13} color={ink} /> Build {plan.length} session{plan.length === 1 ? "" : "s"}
             </button>
@@ -6541,9 +6624,13 @@ function PeriodizedTemplate({ base, baseWeek, schedule, races, ws, thisWeek, day
   );
 }
 
+// weeks: "one" = the selection must be a single week; "many" = any number
+// of weeks (taken in order, back to back).
 const DESIGNER_TEMPLATES = [
-  { id: "periodized", label: "Build cycles → peak → taper", Component: PeriodizedTemplate,
-    blurb: "Repeating build/recovery cycles that grow over time, a peak week, then a taper into a race. The selected week is the base week." },
+  { id: "periodized", label: "Base week → build cycles → peak → taper", weeks: "one", Component: RaceBuildTemplate, props: { mode: "week" },
+    blurb: "Repeating build/recovery cycles made from one base week (the selected week), growing over time, then a peak week and a taper into a race." },
+  { id: "base-cycle", label: "Base cycle → repeat & grow → peak → taper", weeks: "many", Component: RaceBuildTemplate, props: { mode: "cycle" },
+    blurb: "Select a whole cycle you've already designed (e.g. 3 build weeks + 1 recovery week). It's repeated up to a race, growing each time round, then a peak week and a taper." },
 ];
 // The Templates tab: pick a template, which then works off the selection.
 function TemplatesPanel({ selected, selWeeks, needSel, ...rest }) {
@@ -6563,8 +6650,8 @@ function TemplatesPanel({ selected, selWeeks, needSel, ...rest }) {
       </div>
       <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>{tpl.blurb}</div>
       {needSel ? <div style={{ fontSize: 12.5, color: dim }}>{needSel}</div>
-        : selWeeks.length !== 1 ? <div style={{ fontSize: 12.5, color: dim }}>Select a single week as the base week (it's {selWeeks.length} weeks now).</div>
-        : <Tpl base={selected} baseWeek={selWeeks[0]} {...rest} />}
+        : tpl.weeks === "one" && selWeeks.length !== 1 ? <div style={{ fontSize: 12.5, color: dim }}>Select a single week as the base week (it's {selWeeks.length} weeks now).</div>
+        : <Tpl key={tpl.id} {...tpl.props} base={selected} baseWeeks={selWeeks} {...rest} />}
     </>
   );
 }
