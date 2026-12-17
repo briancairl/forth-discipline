@@ -353,7 +353,11 @@ tooltips skip, and the view bar says so when the view is longer; Body weight rea
 covers the whole axis. Series animation is off on these charts (a re-layout would slide them across). Any new
 daily dashboard chart: `DashChartScroll` + `dashXAxis(axis)` + `dashYAxis()` + `dashMargin()` (+ `dashBandAnchor()`
 if it has no Bar) + `floatingTooltip(<X />, axis.pxPerDay / 2)`, so the tooltip stays clear of the whole hovered day. The weekly Plan
-projection is not on this axis. Order: Race Training panel, Plan projection (collapsible,
+projection is not on this axis. **Chart visibility**: the View bar's "Charts" chips show/hide each daily chart
+(`DASH_CHARTS`; default on: Target vs. intake and Body weight), saved per browser in `localStorage`
+`dashboard-charts` (`{id: bool}`; a chart missing from it uses its default, so a new chart only needs an entry in
+`DASH_CHARTS` + `chartAvailability`). A chart with no data yet (no weigh-ins, intervals.icu not connected, no
+HRV) has a disabled chip that says why. Order: Race Training panel, Plan projection (collapsible,
 `localStorage` `rt-projection-open`), banners, stat cards, view bar, Target, gap, Body weight, rate, Fitness,
 HRV, Daily breakdown.
 

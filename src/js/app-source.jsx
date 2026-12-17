@@ -8943,6 +8943,12 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
   const wUnit = weightUnitLabel(units);
   const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
   const [visibleWeightSeries, setVisibleWeightSeries] = useState({ actual: true, rollingAvg: true, target: true });
+  const [shownCharts, setShownCharts] = useState(readDashCharts);
+  const toggleChart = useCallback((id) => setShownCharts((prev) => {
+    const next = { ...prev, [id]: !prev[id] };
+    localStorage.setItem("dashboard-charts", JSON.stringify(next));
+    return next;
+  }), []);
   const [showFuelingRef, setShowFuelingRef] = useState(false);
   const [showInfoPopout, setShowInfoPopout] = useState(false);
 
@@ -9054,6 +9060,19 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
   const rateToday = [...rateRows].reverse().find((r) => r.actualRate !== null && r.actualRate !== undefined) || null;
   const trendToday = [...weightRows].reverse().find((r) => r.weightTrend !== null) || null;
   const gramsAxis = visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat;
+  const hasRecovery = !!recovery && (Object.keys(recovery.log || {}).length > 0
+    || (recovery.intervalsDays || []).some((d) => d.hrv != null || d.restingHR != null));
+  const chartAvailability = {
+    target: [true], gap: [true],
+    weight: [hasWeight, "No weigh-ins logged yet (Log → Log weight)."],
+    rate: [hasRate, "Needs a few weigh-ins first."],
+    fitness: [!!fitness, "Connect intervals.icu in Setup → Connected Apps."],
+    recovery: [hasRecovery, "No HRV or resting heart rate yet (Log → Log HRV & resting heart rate)."],
+  };
+  const chartToggles = DASH_CHARTS.map((c) => ({
+    ...c, on: shownCharts[c.id], available: chartAvailability[c.id][0], why: chartAvailability[c.id][1],
+  }));
+  const show = (id) => shownCharts[id] && chartAvailability[id][0];
   const currentRate = rateToday ? {
     actual: rateToday.actualRate, goal: rateToday.goalRate ?? 0,
     pct: trendToday ? (rateToday.actualRate / trendToday.weightTrend) * 100 : null,
@@ -9111,8 +9130,12 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </div>
       )}
 
-      <DashViewBar view={view} onViewChange={onViewChange} rangeDays={rangeDays} />
+      <DashViewBar view={view} onViewChange={onViewChange} rangeDays={rangeDays} charts={chartToggles} onToggleChart={toggleChart} />
+      {!DASH_CHARTS.some((c) => show(c.id)) && (
+        <div style={{ fontSize: 12.5, color: dim, padding: "4px 4px" }}>All charts are hidden. Turn them on under Charts above.</div>
+      )}
 
+      {show("target") && (
       <div className="card" style={{ padding: "20px 20px 16px" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, position: "relative" }}>
@@ -9162,7 +9185,9 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </DashChartScroll>
         {showFuelingRef && <FuelingReferencePanel fuelingByTier={fuelingByTier} recreational={recreationalCarbs} />}
       </div>
+      )}
 
+      {show("gap") && (
       <div className="card" style={{ padding: "20px 20px 8px" }}>
         <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" }}>Daily gap (intake − target)</div>
         <DashChartScroll axis={axis}>
@@ -9180,10 +9205,9 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
           </ComposedChart>
         </DashChartScroll>
       </div>
+      )}
 
-
-
-      {hasWeight && (
+      {show("weight") && (
         <div className="card" style={{ padding: "20px 20px 8px" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
             <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>Body weight</div>
@@ -9213,7 +9237,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </div>
       )}
 
-      {hasRate && (
+      {show("rate") && (
         <div className="card" style={{ padding: "20px 20px 8px" }}>
           <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
             <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>Weight-change rate</div>
@@ -9243,8 +9267,8 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </div>
       )}
 
-      {fitness && <FitnessFatigueCard {...fitness} axis={axis} />}
-      {recovery && <RecoveryCard {...recovery} axis={axis} viewDays={view} />}
+      {show("fitness") && <FitnessFatigueCard {...fitness} axis={axis} />}
+      {show("recovery") && <RecoveryCard {...recovery} axis={axis} viewDays={view} />}
 
       <div className="card" style={{ padding: 20 }}>
         <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12 }}>Daily breakdown</div>
@@ -9793,9 +9817,30 @@ function dashBandAnchor() {
 function dashYAxis(props = {}) {
   return <YAxis width={DASH_Y_AXIS_W} tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} {...props} />;
 }
-// Sticky (stays at the top while scrolling the dashboard), so the view can be
-// changed from beside any chart.
-function DashViewBar({ view, onViewChange, rangeDays }) {
+// Which dashboard charts are shown: toggled from the View bar, saved per
+// browser (localStorage "dashboard-charts", { id: bool }). A chart missing
+// from the saved object (new, or never toggled) uses its default.
+const DASH_CHARTS = [
+  { id: "target", label: "Target vs. intake", on: true },
+  { id: "gap", label: "Daily gap", on: false },
+  { id: "weight", label: "Body weight", on: true },
+  { id: "rate", label: "Weight-change rate", on: false },
+  { id: "fitness", label: "Fitness & fatigue", on: false },
+  { id: "recovery", label: "HRV & resting HR", on: false },
+];
+function readDashCharts() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("dashboard-charts") || "{}") || {}; } catch (e) { saved = {}; }
+  const out = {};
+  for (const c of DASH_CHARTS) out[c.id] = typeof saved[c.id] === "boolean" ? saved[c.id] : c.on;
+  return out;
+}
+
+// Sticky (stays at the top while scrolling the dashboard), so the view and
+// the shown charts can be changed from beside any chart.
+// charts: [{ id, label, on, available, why }] (available false = no data yet:
+// the chip is disabled and says why).
+function DashViewBar({ view, onViewChange, rangeDays, charts, onToggleChart }) {
   const chip = (on) => on
     ? { padding: "5px 12px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink }
     : { padding: "5px 12px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
@@ -9811,6 +9856,20 @@ function DashViewBar({ view, onViewChange, rangeDays }) {
         <div style={{ fontSize: 11, color: dim, flex: "1 1 260px", lineHeight: 1.45 }}>
           Every chart shares this timeline and scrolls together.
           {view > rangeDays && <> Target, gap and weight-change rate cover the last {rangeDays} days of training data (Setup → Training data).</>}
+        </div>
+        <div style={{ flexBasis: "100%", height: 0 }} />
+        <div style={{ fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.06em", color: dim, fontWeight: 600 }}>Charts</div>
+        <div role="group" aria-label="Dashboard charts shown" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {charts.map((c) => {
+            const on = c.on && c.available;
+            return (
+              <button key={c.id} aria-pressed={on} disabled={!c.available} onClick={() => onToggleChart(c.id)}
+                title={!c.available ? c.why : on ? `Hide ${c.label}` : `Show ${c.label}`}
+                style={{ ...chip(on), ...(c.available ? null : { opacity: 0.45, cursor: "not-allowed" }) }}>
+                {c.label}
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>
