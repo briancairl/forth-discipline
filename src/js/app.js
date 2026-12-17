@@ -342,6 +342,52 @@
   function intensityBlend(avgIF) {
     return Math.min(1, Math.max(0, (avgIF - 0.5) / (1.3 - 0.5)));
   }
+  const RECREATIONAL_MIN_CARB_G_PER_KG = 3;
+  const RECREATIONAL_REFERENCE_IF = 0.65;
+  const RECREATIONAL_CARB_ANCHORS = [
+    [0, 3],
+    [15, 3.25],
+    [30, 3.5],
+    [45, 4],
+    [60, 4.5],
+    [75, 5],
+    [90, 5.5],
+    [120, 6.25],
+    [180, 7.5],
+    [240, 8.5],
+    [300, 9.5],
+    [360, 10]
+  ];
+  const RECREATIONAL_TIERS = [
+    { tier: "rest", label: "Rest / very light", maxMin: 15, carbLo: 3, carbHi: 3.25 },
+    { tier: "light", label: "Light (15\u201360 min)", maxMin: 60, carbLo: 3.25, carbHi: 4.5 },
+    { tier: "moderate", label: "Moderate (1\u20132h)", maxMin: 120, carbLo: 4.5, carbHi: 6.25 },
+    { tier: "long", label: "Long (2h+)", maxMin: Infinity, carbLo: 6.25, carbHi: 10 }
+  ];
+  function isRecreationalCarbs(profile) {
+    return !!profile && profile.carbProfile === "recreational" && !profile.raceTrainingMode;
+  }
+  function recreationalLoadMin(durationMin, avgIF) {
+    if (!(durationMin > 0)) return 0;
+    return durationMin * (avgIF > 0 ? avgIF : RECREATIONAL_REFERENCE_IF) / RECREATIONAL_REFERENCE_IF;
+  }
+  function recreationalCarbGPerKg(loadMin) {
+    const a = RECREATIONAL_CARB_ANCHORS;
+    if (!(loadMin > 0)) return a[0][1];
+    for (let i = 1; i < a.length; i++) {
+      if (loadMin <= a[i][0]) {
+        const [x0, y0] = a[i - 1], [x1, y1] = a[i];
+        return y0 + (y1 - y0) * (loadMin - x0) / (x1 - x0);
+      }
+    }
+    return a[a.length - 1][1];
+  }
+  function classifyRecreationalTier(loadMin) {
+    return RECREATIONAL_TIERS.find((t) => loadMin < t.maxMin) || RECREATIONAL_TIERS[RECREATIONAL_TIERS.length - 1];
+  }
+  function carbTiersFor(profile) {
+    return isRecreationalCarbs(profile) ? RECREATIONAL_TIERS : FUEL_TIERS;
+  }
   const ZONES = [
     { n: 1, label: "Zone 1 \xB7 Recovery", hrPct: "<60% HRmax", met: 4, if: 0.55 },
     { n: 2, label: "Zone 2 \xB7 Aerobic", hrPct: "60\u201370% HRmax", met: 7, if: 0.65 },
@@ -443,8 +489,8 @@
     out.sort((a, b) => a.date < b.date ? 1 : -1);
     return out;
   }
-  function isPreloadWorthy(session) {
-    return session.durationMin >= 90 || session.zone >= 4;
+  function isPreloadWorthy(session, recreational = false) {
+    return session.durationMin >= 90 || !recreational && session.zone >= 4;
   }
   function getScheduledSessionsForDate(schedule, dateStr) {
     const weekday = (/* @__PURE__ */ new Date(dateStr + "T00:00:00")).getDay();
@@ -1480,6 +1526,7 @@
       maxPreloadCarbGPerKg: 12,
       preloadBorrowRatio: 1,
       preloadDebtStrategy: "absorb",
+      carbProfile: "athlete",
       units: "metric"
     });
     const units = profile.units || "metric";
@@ -2113,24 +2160,32 @@
         const dayTrendCorrection = profile.trendCalibration ? dayTrend : null;
         const calibrationKcal = dayTrendCorrection && !dayTrendCorrection.insufficient ? dayTrendCorrection.correctionKcal : 0;
         const baseTarget = demand + goalAdjustmentKcal + calibrationKcal;
-        const fuelTier = classifyTrainingTier(durationMin);
+        const recreational = isRecreationalCarbs(profile);
+        const recLoadMin = recreational ? recreationalLoadMin(durationMin, avgIF) : 0;
+        const recCarbGPerKg = recreational ? recreationalCarbGPerKg(recLoadMin) : null;
+        const fuelTier = recreational ? classifyRecreationalTier(recLoadMin) : classifyTrainingTier(durationMin);
         const tomorrowKey = toLocalISODate(daysAgo(i - 1));
         const tomorrowSessions = getScheduledSessionsForDate(schedule, tomorrowKey);
-        const preloadSession = tomorrowSessions.filter(isPreloadWorthy).sort((a, b) => b.durationMin - a.durationMin)[0];
-        const preloadTier = preloadSession ? classifyTrainingTier(preloadSession.durationMin) : null;
-        const preloading = !!(preloadTier && FUEL_TIERS.indexOf(preloadTier) > FUEL_TIERS.indexOf(fuelTier));
+        const preloadSession = tomorrowSessions.filter((s) => isPreloadWorthy(s, recreational)).sort((a, b) => b.durationMin - a.durationMin)[0];
+        const preloadTier = preloadSession && !recreational ? classifyTrainingTier(preloadSession.durationMin) : null;
+        const recPreloadGPerKg = preloadSession && recreational ? recreationalCarbGPerKg(recreationalLoadMin(
+          preloadSession.durationMin,
+          preloadSession.sourceActivity ? preloadSession.sourceActivity.intensityFactor : ZONES[preloadSession.zone - 1].if
+        )) : null;
+        const preloading = recreational ? recPreloadGPerKg !== null && recPreloadGPerKg > recCarbGPerKg : !!(preloadTier && FUEL_TIERS.indexOf(preloadTier) > FUEL_TIERS.indexOf(fuelTier));
         const raceLoading = !!carbLoad;
-        const effectiveTier = raceLoading ? FUEL_TIERS[FUEL_TIERS.length - 1] : preloading ? preloadTier : fuelTier;
+        const effectiveTier = raceLoading ? FUEL_TIERS[FUEL_TIERS.length - 1] : preloading && preloadTier ? preloadTier : fuelTier;
         const blend = intensityBlend(avgIF);
         const effectiveBlend = raceLoading ? 1 : blend;
-        const iocCarbGPerKg = fuelTier.carbLo + (fuelTier.carbHi - fuelTier.carbLo) * blend;
+        const iocCarbGPerKg = recreational ? recCarbGPerKg : fuelTier.carbLo + (fuelTier.carbHi - fuelTier.carbLo) * blend;
         const rtCarbGPerKg = rtActive ? Math.max(iocCarbGPerKg, rtCarbGPerKgForLoad(exerciseKcal + epocKcal)) : null;
         const normalCarbTargetG = weightForDay ? weightForDay * (rtActive ? rtCarbGPerKg : iocCarbGPerKg) : null;
         const preloadCapGPerKg = parseFloat(profile.maxPreloadCarbGPerKg) || 12;
         let effectiveCarbGPerKg = effectiveTier.carbLo + (effectiveTier.carbHi - effectiveTier.carbLo) * effectiveBlend;
+        if (recreational && !raceLoading) effectiveCarbGPerKg = preloading ? recPreloadGPerKg : recCarbGPerKg;
         if (preloading || raceLoading) effectiveCarbGPerKg = Math.min(effectiveCarbGPerKg, preloadCapGPerKg);
         if (rtActive) effectiveCarbGPerKg = preloading || raceLoading ? Math.max(rtCarbGPerKg, effectiveCarbGPerKg) : rtCarbGPerKg;
-        const carbTargetG = weightForDay ? weightForDay * effectiveCarbGPerKg : null;
+        let carbTargetG = weightForDay ? weightForDay * effectiveCarbGPerKg : null;
         const extraCarbKcal = (preloading || raceLoading) && carbTargetG !== null && normalCarbTargetG !== null && carbTargetG > normalCarbTargetG ? (carbTargetG - normalCarbTargetG) * 4 : 0;
         const borrowRatio = Math.min(1, Math.max(0, parseFloat(profile.preloadBorrowRatio)));
         const borrowedKcal = raceLoading ? extraCarbKcal : extraCarbKcal * (isNaN(borrowRatio) ? 1 : borrowRatio);
@@ -2142,7 +2197,11 @@
         const proteinWeightKg = parseFloat(profile.targetWeightKg) || weightForDay;
         const proteinTargetG = proteinWeightKg ? proteinWeightKg * (parseFloat(profile.proteinGPerKg) || 1) : null;
         const carbLoadFatFloorPct = parseFloat(profile.carbLoadFatFloorPct);
-        const fatFloorG = raceLoading ? carbDrivenTarget * (isNaN(carbLoadFatFloorPct) ? 10 : carbLoadFatFloorPct) / 100 / 9 : preloading ? Math.max(carbDrivenTarget * 0.2 / 9, parseFloat(profile.minFatG) || 100) : carbDrivenTarget * 0.2 / 9;
+        const fatFloorG = raceLoading ? carbDrivenTarget * (isNaN(carbLoadFatFloorPct) ? 10 : carbLoadFatFloorPct) / 100 / 9 : preloading && !recreational ? Math.max(carbDrivenTarget * 0.2 / 9, parseFloat(profile.minFatG) || 100) : carbDrivenTarget * 0.2 / 9;
+        if (recreational && !preloading && !raceLoading && carbTargetG !== null) {
+          const roomCarbG = (carbDrivenTarget - (proteinTargetG || 0) * 4 - fatFloorG * 9) / 4;
+          carbTargetG = Math.max(weightForDay * RECREATIONAL_MIN_CARB_G_PER_KG, Math.min(carbTargetG, roomCarbG));
+        }
         const fatRemainderG = (carbDrivenTarget - (carbTargetG || 0) * 4 - (proteinTargetG || 0) * 4) / 9;
         const fatTargetG = weightForDay ? Math.max(fatFloorG, fatRemainderG) : null;
         const macroFloorKcal = (carbTargetG || 0) * 4 + (proteinTargetG || 0) * 4 + (fatTargetG || 0) * 9;
@@ -2152,7 +2211,7 @@
         let fatTargetGDisplay = fatTargetG;
         let targetDisplay = target;
         if (debtStrategy === "flexCarbs" && !preloading && !raceLoading && carbTargetG !== null && target > carbDrivenTarget) {
-          const carbFlexFloorG = weightForDay * fuelTier.carbLo;
+          const carbFlexFloorG = Math.min(carbTargetG, weightForDay * (recreational ? RECREATIONAL_MIN_CARB_G_PER_KG : fuelTier.carbLo));
           const neededCarbTargetG = (carbDrivenTarget - (proteinTargetG || 0) * 4 - fatFloorG * 9) / 4;
           carbTargetGDisplay = Math.max(carbFlexFloorG, Math.min(carbTargetG, neededCarbTargetG));
           const fatRemainderGDisplay = (carbDrivenTarget - carbTargetGDisplay * 4 - (proteinTargetG || 0) * 4) / 9;
@@ -2244,7 +2303,7 @@
             borrowed: borrowedKcal,
             rtFloor: carbDrivenTarget - carbDrivenTargetRaw,
             macroFloor: targetDisplay - carbDrivenTarget,
-            macroFloorWhy: macroFloorReason(targetDisplay - carbDrivenTarget, carbDrivenTarget, carbTargetGDisplay, proteinTargetG, fatTargetGDisplay, weightForDay, raceLoading, preloading, parseFloat(profile.minFatG) || 100),
+            macroFloorWhy: macroFloorReason(targetDisplay - carbDrivenTarget, carbDrivenTarget, carbTargetGDisplay, proteinTargetG, fatTargetGDisplay, weightForDay, raceLoading, preloading && !recreational, parseFloat(profile.minFatG) || 100),
             target: targetDisplay,
             rt: rtActive
           },
@@ -2373,7 +2432,7 @@
         if (!groups[key]) groups[key] = { tier: key, label: d.fuelTier.label, days: [] };
         groups[key].days.push(d);
       }
-      return FUEL_TIERS.map((t) => groups[t.tier]).filter(Boolean).map((g) => {
+      return carbTiersFor(profile).map((t) => groups[t.tier]).filter(Boolean).map((g) => {
         const n = g.days.length;
         const avgCarb = g.days.reduce((s, d) => {
           var _a;
@@ -2395,7 +2454,7 @@
         }, 0) / n;
         return { ...g, n, avgCarb, avgCarbTarget, avgProtein, avgProteinTarget, avgFat, avgFatTarget };
       });
-    }, [dailyRows]);
+    }, [dailyRows, profile]);
     return /* @__PURE__ */ React.createElement("div", { style: { background: ink, minHeight: "100vh", color: paper, fontFamily: body } }, /* @__PURE__ */ React.createElement("style", null, `
         * { box-sizing: border-box; }
         input, select, button { font-family: ${body}; }
@@ -2602,6 +2661,7 @@
         summary,
         bmr,
         fuelingByTier,
+        recreationalCarbs: isRecreationalCarbs(profile),
         goalParams,
         trendCorrection,
         trendCalibration: profile.trendCalibration,
@@ -3058,7 +3118,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         title: "Model tuning",
         icon: ICONS.gauge,
         iconColor: amber,
-        keywords: "neat epoc protein carb preload fat floor debt fatigue buffer tsb sliders",
+        keywords: "neat epoc protein carb recreational athlete preload fat floor debt fatigue buffer tsb sliders",
         content: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 20 } }, /* @__PURE__ */ React.createElement(Field, { label: "Non-training activity (NEAT)" }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 10 } }, [["multiplier", "Multiplier"], ["offset", "Fixed offset"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
           "button",
           {
@@ -3098,7 +3158,16 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
             format: (v) => `${v}\xD7`,
             onCommit: (v) => setProfile((p) => ({ ...p, epocSensitivity: v }))
           }
-        ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Scales the post-exercise afterburn estimate (5\u201312% of session kcal by intensity).")), /* @__PURE__ */ React.createElement(Field, { label: `Protein target \u2014 ${fmt(gPerKgToDisplay(parseFloat(profile.proteinGPerKg) || 0, units), 2)} g/${weightUnitLabel(units)}/day` }, /* @__PURE__ */ React.createElement(
+        ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Scales the post-exercise afterburn estimate (5\u201312% of session kcal by intensity).")), /* @__PURE__ */ React.createElement(Field, { label: "Carb targets" }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 10 } }, [["athlete", "Athlete"], ["recreational", "Recreational"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
+          "button",
+          {
+            key: id,
+            onClick: () => setProfile((p) => ({ ...p, carbProfile: id })),
+            className: id === (profile.carbProfile || "athlete") ? "" : "btn-ghost",
+            style: id === (profile.carbProfile || "athlete") ? { flex: 1, padding: "7px 10px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer", border: "none", background: cyan, color: ink } : { flex: 1, padding: "7px 10px", fontSize: 12 }
+          },
+          label
+        ))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, (profile.carbProfile || "athlete") === "recreational" ? `For lighter training. Carbs rise smoothly with intensity-weighted training minutes (3 g/kg resting, ~3.5 at 30 min, ~4.5 at 60 min of Zone 2, 10 g/kg at 6h) and fit inside the calorie Target instead of raising it, down to no less than ${RECREATIONAL_MIN_CARB_G_PER_KG} g/kg. Pre-loads only before 90+ min sessions. Race carb-loading is unchanged.` : "IOC/Burke tiers for structured endurance training: 3\u20135 g/kg rest, 5\u20137 for ~1h, 6\u201310 for 1\u20133h, 8\u201312 for 3h+. Carbs take priority, so on a low-calorie day they can raise the calorie Target.", profile.raceTrainingMode && " Race Training Mode is on, so the athlete targets apply until it's turned off.")), /* @__PURE__ */ React.createElement(Field, { label: `Protein target \u2014 ${fmt(gPerKgToDisplay(parseFloat(profile.proteinGPerKg) || 0, units), 2)} g/${weightUnitLabel(units)}/day` }, /* @__PURE__ */ React.createElement(
           ConfirmRange,
           {
             min: units === "imperial" ? 0.3 : 0.6,
@@ -3138,7 +3207,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
             format: (v) => `${v}g`,
             onCommit: (v) => setProfile((p) => ({ ...p, minFatG: v }))
           }
-        ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Fat is normally floored at 20% of Target (ISSN's usual minimum), but a big carb pre-load day can still price it down near nothing \u2014 this flat gram floor backstops that for essential-fatty-acid and fat-soluble-vitamin intake. 100g defaults comfortably inside the ~100\u2013150g/day typical range for an athlete's calorie load. Doesn't apply on race carb-loading days (see below).")), /* @__PURE__ */ React.createElement(Field, { label: `Carb-loading fat floor \u2014 ${(_c = profile.carbLoadFatFloorPct) != null ? _c : 10}% of Target` }, /* @__PURE__ */ React.createElement(
+        ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Fat is normally floored at 20% of Target (ISSN's usual minimum), but a big carb pre-load day can still price it down near nothing \u2014 this flat gram floor backstops that for essential-fatty-acid and fat-soluble-vitamin intake. 100g defaults comfortably inside the ~100\u2013150g/day typical range for an athlete's calorie load. Doesn't apply on race carb-loading days (see below), or with Recreational carb targets.")), /* @__PURE__ */ React.createElement(Field, { label: `Carb-loading fat floor \u2014 ${(_c = profile.carbLoadFatFloorPct) != null ? _c : 10}% of Target` }, /* @__PURE__ */ React.createElement(
           ConfirmRange,
           {
             min: "0",
@@ -5071,7 +5140,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
             },
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.after && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, "\u21B3 "), planned.startTime && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, planned.startTime, " "), planned.activityType, " Z", planned.zone, " \xB7 ", planned.durationMin, "m"),
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-emoji" }, ACTIVITY_EMOJI[planned.activityType] || "\u{1F3AF}"),
-            isPreloadWorthy(planned) && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: ink }),
+            isPreloadWorthy(planned, isRecreationalCarbs(profile)) && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: ink }),
             planned.stackOnActuals && /* @__PURE__ */ React.createElement("span", { title: "Counted on the dashboard before it syncs, on top of the day's other workouts", style: { display: "flex" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 9, color: ink })),
             isGroup && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 8, color: ink }),
             (() => {
@@ -6406,7 +6475,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       running ? "Syncing\u2026" : "Sync now"
     ), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11.5, fontFamily: mono, color: dim } }, connected.map((s) => /* @__PURE__ */ React.createElement("span", { key: s.name, style: { display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: s.error ? ICONS.warn : ICONS.check, size: 11, color: s.error ? coral : mint }), s.name, " \xB7 ", fmtTime(s.lastSynced)))), !running && finishedAt && errors.length === 0 && connected.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: mint, display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 12, color: mint }), " Synced"), missing.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim, marginLeft: "auto" } }, "Not connected: ", missing.map((s) => s.name).join(", "), " \xB7", " ", /* @__PURE__ */ React.createElement("button", { onClick: onOpenSetup, style: { background: "none", border: "none", padding: 0, color: cyan, cursor: "pointer", fontSize: 11.5 } }, "Setup"))), errors.map((s) => /* @__PURE__ */ React.createElement(Banner, { key: s.name, kind: "error" }, s.name, ": ", s.error)));
   }
-  function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate }) {
+  function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate }) {
     var _a;
     const wUnit = weightUnitLabel(units);
     const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
@@ -6475,7 +6544,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           style: { width: 17, height: 17, borderRadius: "50%", border: `1px solid ${dim}`, background: "transparent", color: dim, fontSize: 10.5, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, lineHeight: 1, fontStyle: "italic", fontFamily: "serif" }
         },
         "i"
-      ), showInfoPopout && /* @__PURE__ */ React.createElement(FuelingInfoPopout, { proteinGPerKg, onClose: () => setShowInfoPopout(false) })), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["carbs", "Carbs", mint], ["protein", "Protein", lavender], ["fat", "Fat", gold]].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
+      ), showInfoPopout && /* @__PURE__ */ React.createElement(FuelingInfoPopout, { proteinGPerKg, recreational: recreationalCarbs, onClose: () => setShowInfoPopout(false) })), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["carbs", "Carbs", mint], ["protein", "Protein", lavender], ["fat", "Fat", gold]].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
         "button",
         {
           key,
@@ -6490,7 +6559,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           style: showFuelingRef ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: amber, color: ink } : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim }
         },
         "Fueling ref"
-      ))), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 280, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), (visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "grams", orientation: "right", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, label: { value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 } }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(TargetStackTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "demand", name: "Modeled TDEE (kcal)", fill: panel2, stroke: line, strokeWidth: 1, radius: [2, 2, 0, 0] }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "target", name: "Target (kcal)", stroke: cyan, strokeWidth: 2, dot: false, strokeDasharray: goalParams.sign !== 0 ? "5 3" : void 0, connectNulls: true }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "intake", name: "Intake (kcal)", stroke: amber, strokeWidth: 2.2, dot: { r: 2.5, fill: amber }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbs", name: "Carbs actual (g)", stroke: mint, strokeWidth: 2, dot: { r: 2, fill: mint }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbTargetG", name: "Carbs target (g)", stroke: mint, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "protein", name: "Protein actual (g)", stroke: lavender, strokeWidth: 2, dot: { r: 2, fill: lavender }, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "proteinTargetG", name: "Protein target (g)", stroke: lavender, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fat", name: "Fat actual (g)", stroke: gold, strokeWidth: 2, dot: { r: 2, fill: gold }, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fatTargetG", name: "Fat target (g)", stroke: gold, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true })))), showFuelingRef && /* @__PURE__ */ React.createElement(FuelingReferencePanel, { fuelingByTier })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" } }, "Daily gap (intake \u2212 target)"), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 200, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(CustomTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "gap", name: "Gap (kcal)", radius: [2, 2, 2, 2] }, rows.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint }))))))), (rtProjection || rtProjectionError) && /* @__PURE__ */ React.createElement(RaceTrainingProjection, { projection: rtProjection, error: rtProjectionError }), hasWeight && /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Body weight"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["actual", "Actual", dim], ["rollingAvg", "7-day avg", cyan], ...targetWeightKg !== null ? [["target", "Target", gold]] : []].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
+      ))), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 280, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), (visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "grams", orientation: "right", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, label: { value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 } }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(TargetStackTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "demand", name: "Modeled TDEE (kcal)", fill: panel2, stroke: line, strokeWidth: 1, radius: [2, 2, 0, 0] }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "target", name: "Target (kcal)", stroke: cyan, strokeWidth: 2, dot: false, strokeDasharray: goalParams.sign !== 0 ? "5 3" : void 0, connectNulls: true }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "intake", name: "Intake (kcal)", stroke: amber, strokeWidth: 2.2, dot: { r: 2.5, fill: amber }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbs", name: "Carbs actual (g)", stroke: mint, strokeWidth: 2, dot: { r: 2, fill: mint }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbTargetG", name: "Carbs target (g)", stroke: mint, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "protein", name: "Protein actual (g)", stroke: lavender, strokeWidth: 2, dot: { r: 2, fill: lavender }, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "proteinTargetG", name: "Protein target (g)", stroke: lavender, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fat", name: "Fat actual (g)", stroke: gold, strokeWidth: 2, dot: { r: 2, fill: gold }, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fatTargetG", name: "Fat target (g)", stroke: gold, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true })))), showFuelingRef && /* @__PURE__ */ React.createElement(FuelingReferencePanel, { fuelingByTier, recreational: recreationalCarbs })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" } }, "Daily gap (intake \u2212 target)"), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 200, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(CustomTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "gap", name: "Gap (kcal)", radius: [2, 2, 2, 2] }, rows.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint }))))))), (rtProjection || rtProjectionError) && /* @__PURE__ */ React.createElement(RaceTrainingProjection, { projection: rtProjection, error: rtProjectionError }), hasWeight && /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Body weight"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["actual", "Actual", dim], ["rollingAvg", "7-day avg", cyan], ...targetWeightKg !== null ? [["target", "Target", gold]] : []].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
         "button",
         {
           key,
@@ -6587,11 +6656,11 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const color = pct === null ? dim : pct < 0.7 ? coral : pct > 1.3 ? amber : mint;
     return /* @__PURE__ */ React.createElement("span", { style: { color, fontWeight: 600 } }, actual !== null ? fmt(actual) : "?", /* @__PURE__ */ React.createElement("span", { style: { color: dim, fontWeight: 400 } }, " / ", fmt(target)));
   }
-  function FuelingInfoPopout({ proteinGPerKg, onClose }) {
-    return /* @__PURE__ */ React.createElement("div", { style: { position: "absolute", top: 26, left: 0, zIndex: 20, width: 340, maxWidth: "80vw", background: panel2, border: `1px solid ${line}`, borderRadius: 6, padding: 16, boxShadow: "0 10px 28px rgba(0,0,0,0.45)" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 8 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 700, fontSize: 12.5 } }, "About these targets"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: { background: "none", border: "none", color: dim, cursor: "pointer", fontSize: 16, lineHeight: 1, padding: 0 } }, "\xD7")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, lineHeight: 1.6 } }, "Carbs follow the IOC/Burke carbohydrate-periodization framework (3\u20135 g/kg on light days up to 8\u201312 g/kg on 3h+ high-volume days), blending toward the top of the range the harder the day's training was \u2014 and if tomorrow has a demanding session scheduled (90min+ or Zone 4+), today's target pre-loads toward that higher tier too, per GSSI guidance to scale carbs to the demands of the ", /* @__PURE__ */ React.createElement("i", null, "upcoming"), " session. Protein is a flat ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, proteinGPerKg, " g/kg/day"), " (adjustable in Setup \u2014 Model tuning). Fat fills whatever's left of the day's calorie Target after carbs and protein, with a floor of 20% of Target \u2014 sports-nutrition consensus treats fat below ~20% of total energy as a performance/health risk. These are general guidelines, not individualized advice."), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${line}`, fontSize: 11.5, color: dim, lineHeight: 1.6 } }, /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "In-session (\u226560 min):"), " 30\u201360 g carb/hour, up to ~90 g/hour beyond ~2.5h using multiple carb sources \u2014 practice this in training, don't debut it on race day.", /* @__PURE__ */ React.createElement("br", null), /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "Recovery window:"), " if under ~8h until your next session, aim for ~1.0\u20131.2 g/kg carb plus 20\u201340 g protein within the first couple hours post-workout."));
+  function FuelingInfoPopout({ proteinGPerKg, recreational, onClose }) {
+    return /* @__PURE__ */ React.createElement("div", { style: { position: "absolute", top: 26, left: 0, zIndex: 20, width: 340, maxWidth: "80vw", background: panel2, border: `1px solid ${line}`, borderRadius: 6, padding: 16, boxShadow: "0 10px 28px rgba(0,0,0,0.45)" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 8 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 700, fontSize: 12.5 } }, "About these targets"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, style: { background: "none", border: "none", color: dim, cursor: "pointer", fontSize: 16, lineHeight: 1, padding: 0 } }, "\xD7")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, lineHeight: 1.6 } }, recreational ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Carbs use ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "recreational"), " targets (Setup \u2014 Model tuning): they rise smoothly with the day's training minutes, weighted by intensity, from 3 g/kg on a rest day through ~4.5 g/kg for an hour at Zone 2 to 10 g/kg on very long days. On an ordinary day carbs fit inside the calorie Target, trimmed down to no less than 3 g/kg, rather than raising it. Today's carbs only pre-load before a session of 90 min or more tomorrow.") : /* @__PURE__ */ React.createElement(React.Fragment, null, "Carbs follow the IOC/Burke carbohydrate-periodization framework (3\u20135 g/kg on light days up to 8\u201312 g/kg on 3h+ high-volume days), blending toward the top of the range the harder the day's training was \u2014 and if tomorrow has a demanding session scheduled (90min+ or Zone 4+), today's target pre-loads toward that higher tier too, per GSSI guidance to scale carbs to the demands of the ", /* @__PURE__ */ React.createElement("i", null, "upcoming"), " session."), " Protein is a flat ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, proteinGPerKg, " g/kg/day"), " (adjustable in Setup \u2014 Model tuning). Fat fills whatever's left of the day's calorie Target after carbs and protein, with a floor of 20% of Target \u2014 sports-nutrition consensus treats fat below ~20% of total energy as a performance/health risk. These are general guidelines, not individualized advice."), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${line}`, fontSize: 11.5, color: dim, lineHeight: 1.6 } }, /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "In-session (\u226560 min):"), " 30\u201360 g carb/hour, up to ~90 g/hour beyond ~2.5h using multiple carb sources \u2014 practice this in training, don't debut it on race day.", /* @__PURE__ */ React.createElement("br", null), /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "Recovery window:"), " if under ~8h until your next session, aim for ~1.0\u20131.2 g/kg carb plus 20\u201340 g protein within the first couple hours post-workout."));
   }
-  function FuelingReferencePanel({ fuelingByTier }) {
-    return /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16, paddingTop: 16, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 10, marginBottom: fuelingByTier.length ? 18 : 0 } }, FUEL_TIERS.map((t) => /* @__PURE__ */ React.createElement("div", { key: t.tier, style: { background: panel2, border: `1px solid ${line}`, borderRadius: 5, padding: "10px 12px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginBottom: 4 } }, t.label), /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, fontSize: 12.5 } }, t.carbLo, "\u2013", t.carbHi, " g/kg carb")))), fuelingByTier.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 10 } }, "Your averages by tier, this window"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, fuelingByTier.map((g) => /* @__PURE__ */ React.createElement("div", { key: g.tier, style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("div", { style: { width: 130, color: dim, flexShrink: 0 } }, g.label, " ", /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono } }, "(", g.n, "d)")), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100px" } }, "Carb: ", /* @__PURE__ */ React.createElement(MacroCell, { actual: g.avgCarb, target: g.avgCarbTarget }), " g"), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100px" } }, "Protein: ", /* @__PURE__ */ React.createElement(MacroCell, { actual: g.avgProtein, target: g.avgProteinTarget }), " g"), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100px" } }, "Fat: ", /* @__PURE__ */ React.createElement(MacroCell, { actual: g.avgFat, target: g.avgFatTarget }), " g"))))));
+  function FuelingReferencePanel({ fuelingByTier, recreational }) {
+    return /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16, paddingTop: 16, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 10, marginBottom: fuelingByTier.length ? 18 : 0 } }, (recreational ? RECREATIONAL_TIERS : FUEL_TIERS).map((t) => /* @__PURE__ */ React.createElement("div", { key: t.tier, style: { background: panel2, border: `1px solid ${line}`, borderRadius: 5, padding: "10px 12px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginBottom: 4 } }, t.label), /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, fontSize: 12.5 } }, t.carbLo, "\u2013", t.carbHi, " g/kg carb")))), fuelingByTier.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 10 } }, "Your averages by tier, this window"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, fuelingByTier.map((g) => /* @__PURE__ */ React.createElement("div", { key: g.tier, style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("div", { style: { width: 130, color: dim, flexShrink: 0 } }, g.label, " ", /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono } }, "(", g.n, "d)")), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100px" } }, "Carb: ", /* @__PURE__ */ React.createElement(MacroCell, { actual: g.avgCarb, target: g.avgCarbTarget }), " g"), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100px" } }, "Protein: ", /* @__PURE__ */ React.createElement(MacroCell, { actual: g.avgProtein, target: g.avgProteinTarget }), " g"), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100px" } }, "Fat: ", /* @__PURE__ */ React.createElement(MacroCell, { actual: g.avgFat, target: g.avgFatTarget }), " g"))))));
   }
   function FloatingTooltip({ children, ...props }) {
     const anchorRef = useRef(null);

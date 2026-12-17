@@ -393,6 +393,58 @@ function intensityBlend(avgIF) {
   return Math.min(1, Math.max(0, (avgIF - 0.5) / (1.3 - 0.5)));
 }
 
+// ---------- recreational carb targets (profile.carbProfile === "recreational") ----------
+// The IOC/Burke tiers above are written for athletes in structured training: any
+// day with 20+ min of training starts at 5 g/kg, and the carbs win over the
+// calorie Target (the macro floor raises Target to fit them). For someone who
+// trains lightly that wipes out the goal deficit. Recreational mode instead:
+//  - scales carbs continuously with intensity-weighted training minutes, in
+//    fine steps at the low end (Burke's "light" 3–5 g/kg covers low-intensity
+//    work of up to about an hour), rather than in four coarse tiers;
+//  - lets carbs flex down inside Target on ordinary days (never below
+//    RECREATIONAL_MIN_CARB_G_PER_KG) instead of raising Target to fit them;
+//  - pre-loads only before sessions of 90+ min, not short hard ones.
+// Race carb-loading is unchanged. Race Training Mode keeps the athlete model.
+const RECREATIONAL_MIN_CARB_G_PER_KG = 3;
+const RECREATIONAL_REFERENCE_IF = 0.65; // Zone 2: one minute counts as one minute
+// [intensity-weighted training minutes, g/kg/day], linearly interpolated.
+const RECREATIONAL_CARB_ANCHORS = [
+  [0, 3.0], [15, 3.25], [30, 3.5], [45, 4.0], [60, 4.5], [75, 5.0], [90, 5.5],
+  [120, 6.25], [180, 7.5], [240, 8.5], [300, 9.5], [360, 10],
+];
+// Display/grouping bands on the same intensity-weighted minutes.
+const RECREATIONAL_TIERS = [
+  { tier: "rest", label: "Rest / very light", maxMin: 15, carbLo: 3, carbHi: 3.25 },
+  { tier: "light", label: "Light (15–60 min)", maxMin: 60, carbLo: 3.25, carbHi: 4.5 },
+  { tier: "moderate", label: "Moderate (1–2h)", maxMin: 120, carbLo: 4.5, carbHi: 6.25 },
+  { tier: "long", label: "Long (2h+)", maxMin: Infinity, carbLo: 6.25, carbHi: 10 },
+];
+function isRecreationalCarbs(profile) {
+  return !!profile && profile.carbProfile === "recreational" && !profile.raceTrainingMode;
+}
+// Training minutes weighted by intensity relative to Zone 2 (Z1 ≈ 0.85×, Z4 ≈ 1.3×).
+function recreationalLoadMin(durationMin, avgIF) {
+  if (!(durationMin > 0)) return 0;
+  return durationMin * (avgIF > 0 ? avgIF : RECREATIONAL_REFERENCE_IF) / RECREATIONAL_REFERENCE_IF;
+}
+function recreationalCarbGPerKg(loadMin) {
+  const a = RECREATIONAL_CARB_ANCHORS;
+  if (!(loadMin > 0)) return a[0][1];
+  for (let i = 1; i < a.length; i++) {
+    if (loadMin <= a[i][0]) {
+      const [x0, y0] = a[i - 1], [x1, y1] = a[i];
+      return y0 + (y1 - y0) * (loadMin - x0) / (x1 - x0);
+    }
+  }
+  return a[a.length - 1][1];
+}
+function classifyRecreationalTier(loadMin) {
+  return RECREATIONAL_TIERS.find((t) => loadMin < t.maxMin) || RECREATIONAL_TIERS[RECREATIONAL_TIERS.length - 1];
+}
+function carbTiersFor(profile) {
+  return isRecreationalCarbs(profile) ? RECREATIONAL_TIERS : FUEL_TIERS;
+}
+
 // ---------- training schedule: planned sessions + pre-load fueling ----------
 // Zone bands follow the standard 5-zone %HRmax model (the same bands Race
 // Training Mode's personal session-cost models use, race_training.py
@@ -528,8 +580,10 @@ function getActivityLibrary(stravaData, intervalsData, kcalOverrides) {
 // Sessions demanding enough to warrant boosting the PRECEDING day's carb
 // target — thresholds follow the >60–90min / higher-intensity language used
 // throughout the sports-nutrition sources above (ISSN, GSSI).
-function isPreloadWorthy(session) {
-  return session.durationMin >= 90 || session.zone >= 4;
+// Recreational carb targets pre-load only before long sessions: a short hard
+// session doesn't drain enough glycogen to need extra carbs the day before.
+function isPreloadWorthy(session, recreational = false) {
+  return session.durationMin >= 90 || (!recreational && session.zone >= 4);
 }
 // Races are scheduled separately from recurring sessions — a single dated
 // event rather than a weekly-repeating block — so they're kept in the same
@@ -1838,6 +1892,7 @@ function App() {
     maxPreloadCarbGPerKg: 12,
     preloadBorrowRatio: 1.0,
     preloadDebtStrategy: "absorb",
+    carbProfile: "athlete",
     units: "metric",
   });
   const units = profile.units || "metric";
@@ -2691,25 +2746,36 @@ function App() {
       // Protein is a flat, adjustable g/kg rate. Fat fills whatever's left of
       // the (possibly borrow-adjusted) Target, floored at 20% of Target —
       // sports-nutrition consensus treats fat below ~20% of energy as a risk.
-      const fuelTier = classifyTrainingTier(durationMin);
+      // Recreational carb targets (see RECREATIONAL_CARB_ANCHORS): a continuous
+      // g/kg on intensity-weighted minutes instead of the athlete tiers.
+      const recreational = isRecreationalCarbs(profile);
+      const recLoadMin = recreational ? recreationalLoadMin(durationMin, avgIF) : 0;
+      const recCarbGPerKg = recreational ? recreationalCarbGPerKg(recLoadMin) : null;
+      const fuelTier = recreational ? classifyRecreationalTier(recLoadMin) : classifyTrainingTier(durationMin);
       const tomorrowKey = toLocalISODate(daysAgo(i - 1));
       const tomorrowSessions = getScheduledSessionsForDate(schedule, tomorrowKey);
-      const preloadSession = tomorrowSessions.filter(isPreloadWorthy).sort((a, b) => b.durationMin - a.durationMin)[0];
-      const preloadTier = preloadSession ? classifyTrainingTier(preloadSession.durationMin) : null;
-      const preloading = !!(preloadTier && FUEL_TIERS.indexOf(preloadTier) > FUEL_TIERS.indexOf(fuelTier));
+      const preloadSession = tomorrowSessions.filter((s) => isPreloadWorthy(s, recreational)).sort((a, b) => b.durationMin - a.durationMin)[0];
+      const preloadTier = preloadSession && !recreational ? classifyTrainingTier(preloadSession.durationMin) : null;
+      const recPreloadGPerKg = preloadSession && recreational
+        ? recreationalCarbGPerKg(recreationalLoadMin(preloadSession.durationMin,
+          preloadSession.sourceActivity ? preloadSession.sourceActivity.intensityFactor : ZONES[preloadSession.zone - 1].if))
+        : null;
+      const preloading = recreational
+        ? recPreloadGPerKg !== null && recPreloadGPerKg > recCarbGPerKg
+        : !!(preloadTier && FUEL_TIERS.indexOf(preloadTier) > FUEL_TIERS.indexOf(fuelTier));
       // Pre-race carb loading overrides the ordinary day-before pre-load: it
       // pins carbs to the top tier at the top of its range regardless of that
       // day's own (usually tapered-down) training, for the last few days before a
       // qualifying race.
       const raceLoading = !!carbLoad;
-      const effectiveTier = raceLoading ? FUEL_TIERS[FUEL_TIERS.length - 1] : (preloading ? preloadTier : fuelTier);
+      const effectiveTier = raceLoading ? FUEL_TIERS[FUEL_TIERS.length - 1] : (preloading && preloadTier ? preloadTier : fuelTier);
       const blend = intensityBlend(avgIF);
       const effectiveBlend = raceLoading ? 1 : blend;
       // Race Training Mode: the day's own carbs are the higher of the IOC/Burke
       // tier value and a day-load periodization on calibrated session kcal
       // (~5–7 g/kg easy, 8–10 moderate-long, 10–12 big days) — whichever is
       // higher, since under-fueling is the failure mode this mode guards.
-      const iocCarbGPerKg = fuelTier.carbLo + (fuelTier.carbHi - fuelTier.carbLo) * blend;
+      const iocCarbGPerKg = recreational ? recCarbGPerKg : fuelTier.carbLo + (fuelTier.carbHi - fuelTier.carbLo) * blend;
       const rtCarbGPerKg = rtActive ? Math.max(iocCarbGPerKg, rtCarbGPerKgForLoad(exerciseKcal + epocKcal)) : null;
       const normalCarbTargetG = weightForDay ? weightForDay * (rtActive ? rtCarbGPerKg : iocCarbGPerKg) : null;
       // Sports-science consensus tops classic carb loading out around 10-12
@@ -2720,12 +2786,15 @@ function App() {
       // are never touched by it.
       const preloadCapGPerKg = parseFloat(profile.maxPreloadCarbGPerKg) || 12;
       let effectiveCarbGPerKg = effectiveTier.carbLo + (effectiveTier.carbHi - effectiveTier.carbLo) * effectiveBlend;
+      if (recreational && !raceLoading) effectiveCarbGPerKg = preloading ? recPreloadGPerKg : recCarbGPerKg;
       if (preloading || raceLoading) effectiveCarbGPerKg = Math.min(effectiveCarbGPerKg, preloadCapGPerKg);
       // A pre-load/race-load day never drops below the day's own (Race Training)
       // carbs; an ordinary day just uses them. The borrow/repay below then
       // only ever funds the bump ABOVE that, exactly as it already did.
       if (rtActive) effectiveCarbGPerKg = (preloading || raceLoading) ? Math.max(rtCarbGPerKg, effectiveCarbGPerKg) : rtCarbGPerKg;
-      const carbTargetG = weightForDay ? weightForDay * effectiveCarbGPerKg : null;
+      // `let`: recreational carbs may flex down inside Target below (after the
+      // fat floor is known); the pre-load bump above is priced before that.
+      let carbTargetG = weightForDay ? weightForDay * effectiveCarbGPerKg : null;
       const extraCarbKcal = ((preloading || raceLoading) && carbTargetG !== null && normalCarbTargetG !== null && carbTargetG > normalCarbTargetG)
         ? (carbTargetG - normalCarbTargetG) * 4 : 0;
       const borrowRatio = Math.min(1, Math.max(0, parseFloat(profile.preloadBorrowRatio)));
@@ -2778,9 +2847,17 @@ function App() {
       const carbLoadFatFloorPct = parseFloat(profile.carbLoadFatFloorPct);
       const fatFloorG = raceLoading
         ? carbDrivenTarget * (isNaN(carbLoadFatFloorPct) ? 10 : carbLoadFatFloorPct) / 100 / 9
-        : preloading
+        : preloading && !recreational // recreational: the flat gram minimum is sized for an athlete's intake, so only the 20% floor applies
         ? Math.max(carbDrivenTarget * 0.20 / 9, parseFloat(profile.minFatG) || 100)
         : carbDrivenTarget * 0.20 / 9;
+      // Recreational: on an ordinary day carbs fit inside Target rather than
+      // raising it — trimmed to whatever room protein and the fat floor leave,
+      // never below RECREATIONAL_MIN_CARB_G_PER_KG (only then does the macro
+      // floor lift Target). Pre-load and race-load days keep their bump.
+      if (recreational && !preloading && !raceLoading && carbTargetG !== null) {
+        const roomCarbG = (carbDrivenTarget - (proteinTargetG || 0) * 4 - fatFloorG * 9) / 4;
+        carbTargetG = Math.max(weightForDay * RECREATIONAL_MIN_CARB_G_PER_KG, Math.min(carbTargetG, roomCarbG));
+      }
       const fatRemainderG = (carbDrivenTarget - (carbTargetG || 0) * 4 - (proteinTargetG || 0) * 4) / 9;
       const fatTargetG = weightForDay ? Math.max(fatFloorG, fatRemainderG) : null;
       // Whenever the fat floor pushes fat above what carbDrivenTarget actually
@@ -2812,7 +2889,7 @@ function App() {
       let fatTargetGDisplay = fatTargetG;
       let targetDisplay = target;
       if (debtStrategy === "flexCarbs" && !preloading && !raceLoading && carbTargetG !== null && target > carbDrivenTarget) {
-        const carbFlexFloorG = weightForDay * fuelTier.carbLo; // this day's own tier low-end — never flex below what its actual training still needs
+        const carbFlexFloorG = Math.min(carbTargetG, weightForDay * (recreational ? RECREATIONAL_MIN_CARB_G_PER_KG : fuelTier.carbLo)); // this day's own tier low-end — never flex below what its actual training still needs (nor flex up)
         const neededCarbTargetG = (carbDrivenTarget - (proteinTargetG || 0) * 4 - fatFloorG * 9) / 4;
         carbTargetGDisplay = Math.max(carbFlexFloorG, Math.min(carbTargetG, neededCarbTargetG));
         const fatRemainderGDisplay = (carbDrivenTarget - carbTargetGDisplay * 4 - (proteinTargetG || 0) * 4) / 9;
@@ -2926,7 +3003,7 @@ function App() {
           borrowed: borrowedKcal,
           rtFloor: carbDrivenTarget - carbDrivenTargetRaw,
           macroFloor: targetDisplay - carbDrivenTarget,
-          macroFloorWhy: macroFloorReason(targetDisplay - carbDrivenTarget, carbDrivenTarget, carbTargetGDisplay, proteinTargetG, fatTargetGDisplay, weightForDay, raceLoading, preloading, parseFloat(profile.minFatG) || 100),
+          macroFloorWhy: macroFloorReason(targetDisplay - carbDrivenTarget, carbDrivenTarget, carbTargetGDisplay, proteinTargetG, fatTargetGDisplay, weightForDay, raceLoading, preloading && !recreational, parseFloat(profile.minFatG) || 100),
           target: targetDisplay,
           rt: rtActive,
         },
@@ -3066,7 +3143,7 @@ function App() {
       if (!groups[key]) groups[key] = { tier: key, label: d.fuelTier.label, days: [] };
       groups[key].days.push(d);
     }
-    return FUEL_TIERS
+    return carbTiersFor(profile)
       .map((t) => groups[t.tier])
       .filter(Boolean)
       .map((g) => {
@@ -3079,7 +3156,7 @@ function App() {
         const avgFatTarget = g.days.reduce((s, d) => s + (d.fatTargetG ?? 0), 0) / n;
         return { ...g, n, avgCarb, avgCarbTarget, avgProtein, avgProteinTarget, avgFat, avgFatTarget };
       });
-  }, [dailyRows]);
+  }, [dailyRows, profile]);
 
   return (
     <div style={{ background: ink, minHeight: "100vh", color: paper, fontFamily: body }}>
@@ -3245,7 +3322,7 @@ function App() {
             onOpenSetup={() => setTab("setup")} />
         )}
         {tab === "dashboard" && (
-          <DashboardTab rows={dailyRows} summary={summary} bmr={bmr} fuelingByTier={fuelingByTier}
+          <DashboardTab rows={dailyRows} summary={summary} bmr={bmr} fuelingByTier={fuelingByTier} recreationalCarbs={isRecreationalCarbs(profile)}
             goalParams={goalParams} trendCorrection={trendCorrection} trendCalibration={profile.trendCalibration}
             proteinGPerKg={profile.proteinGPerKg} weightGoalStatus={weightGoalStatus}
             targetWeightKg={parseFloat(profile.targetWeightKg) || null} units={units} targetWindowDays={targetWindowDays}
@@ -3846,7 +3923,7 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
       ) },
 
     { id: "tuning", title: "Model tuning", icon: ICONS.gauge, iconColor: amber,
-      keywords: "neat epoc protein carb preload fat floor debt fatigue buffer tsb sliders",
+      keywords: "neat epoc protein carb recreational athlete preload fat floor debt fatigue buffer tsb sliders",
       content: (<>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 20 }}>
           <Field label="Non-training activity (NEAT)">
@@ -3880,6 +3957,25 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
               onCommit={(v) => setProfile((p) => ({ ...p, epocSensitivity: v }))} />
             <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>Scales the post-exercise afterburn estimate (5–12% of session kcal by intensity).</div>
           </Field>
+          <Field label="Carb targets">
+            <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+              {[["athlete", "Athlete"], ["recreational", "Recreational"]].map(([id, label]) => (
+                <button key={id} onClick={() => setProfile((p) => ({ ...p, carbProfile: id }))}
+                  className={id === (profile.carbProfile || "athlete") ? "" : "btn-ghost"}
+                  style={id === (profile.carbProfile || "athlete")
+                    ? { flex: 1, padding: "7px 10px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer", border: "none", background: cyan, color: ink }
+                    : { flex: 1, padding: "7px 10px", fontSize: 12 }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
+              {(profile.carbProfile || "athlete") === "recreational"
+                ? `For lighter training. Carbs rise smoothly with intensity-weighted training minutes (3 g/kg resting, ~3.5 at 30 min, ~4.5 at 60 min of Zone 2, 10 g/kg at 6h) and fit inside the calorie Target instead of raising it, down to no less than ${RECREATIONAL_MIN_CARB_G_PER_KG} g/kg. Pre-loads only before 90+ min sessions. Race carb-loading is unchanged.`
+                : "IOC/Burke tiers for structured endurance training: 3–5 g/kg rest, 5–7 for ~1h, 6–10 for 1–3h, 8–12 for 3h+. Carbs take priority, so on a low-calorie day they can raise the calorie Target."}
+              {profile.raceTrainingMode && " Race Training Mode is on, so the athlete targets apply until it's turned off."}
+            </div>
+          </Field>
           <Field label={`Protein target — ${fmt(gPerKgToDisplay(parseFloat(profile.proteinGPerKg) || 0, units), 2)} g/${weightUnitLabel(units)}/day`}>
             <ConfirmRange min={units === "imperial" ? 0.3 : 0.6} max={units === "imperial" ? 1.2 : 2.5} step={units === "imperial" ? 0.02 : 0.05}
               value={gPerKgToDisplay(parseFloat(profile.proteinGPerKg) || 0, units)}
@@ -3902,7 +3998,7 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
           <Field label={`Minimum fat target — ${profile.minFatG}g/day`}>
             <ConfirmRange min="40" max="150" step="5" value={profile.minFatG} format={(v) => `${v}g`}
               onCommit={(v) => setProfile((p) => ({ ...p, minFatG: v }))} />
-            <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>Fat is normally floored at 20% of Target (ISSN's usual minimum), but a big carb pre-load day can still price it down near nothing — this flat gram floor backstops that for essential-fatty-acid and fat-soluble-vitamin intake. 100g defaults comfortably inside the ~100–150g/day typical range for an athlete's calorie load. Doesn't apply on race carb-loading days (see below).</div>
+            <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>Fat is normally floored at 20% of Target (ISSN's usual minimum), but a big carb pre-load day can still price it down near nothing — this flat gram floor backstops that for essential-fatty-acid and fat-soluble-vitamin intake. 100g defaults comfortably inside the ~100–150g/day typical range for an athlete's calorie load. Doesn't apply on race carb-loading days (see below), or with Recreational carb targets.</div>
           </Field>
           <Field label={`Carb-loading fat floor — ${profile.carbLoadFatFloorPct ?? 10}% of Target`}>
             <ConfirmRange min="0" max="20" step="1" value={profile.carbLoadFatFloorPct ?? 10} format={(v) => `${v}%`}
@@ -6589,7 +6685,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                   }}>
                   <span className="cal-chip-text">{planned.after && <span className="cal-chip-time">↳ </span>}{planned.startTime && <span className="cal-chip-time">{planned.startTime} </span>}{planned.activityType} Z{planned.zone} · {planned.durationMin}m</span>
                   <span className="cal-chip-emoji">{ACTIVITY_EMOJI[planned.activityType] || "🎯"}</span>
-                  {isPreloadWorthy(planned) && <Icon path={ICONS.flame} size={9} color={ink} />}
+                  {isPreloadWorthy(planned, isRecreationalCarbs(profile)) && <Icon path={ICONS.flame} size={9} color={ink} />}
                   {planned.stackOnActuals && <span title="Counted on the dashboard before it syncs, on top of the day's other workouts" style={{ display: "flex" }}><Icon path={ICONS.plus} size={9} color={ink} /></span>}
                   {isGroup && <Icon path={ICONS.link} size={8} color={ink} />}
                   {(() => { const c = day.costByPlanned.get(planned); return c ? kcalBadge(c.kcal, true, c.personalized) : null; })()}
@@ -8343,7 +8439,7 @@ function DashboardSyncBar({ onSync, running, finishedAt, sources, onOpenSetup })
   );
 }
 
-function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate }) {
+function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate }) {
   const wUnit = weightUnitLabel(units);
   const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
   const [visibleWeightSeries, setVisibleWeightSeries] = useState({ actual: true, rollingAvg: true, target: true });
@@ -8460,7 +8556,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
               style={{ width: 17, height: 17, borderRadius: "50%", border: `1px solid ${dim}`, background: "transparent", color: dim, fontSize: 10.5, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, lineHeight: 1, fontStyle: "italic", fontFamily: "serif" }}>
               i
             </button>
-            {showInfoPopout && <FuelingInfoPopout proteinGPerKg={proteinGPerKg} onClose={() => setShowInfoPopout(false)} />}
+            {showInfoPopout && <FuelingInfoPopout proteinGPerKg={proteinGPerKg} recreational={recreationalCarbs} onClose={() => setShowInfoPopout(false)} />}
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {[["carbs", "Carbs", mint], ["protein", "Protein", lavender], ["fat", "Fat", gold]].map(([key, label, color]) => (
@@ -8501,7 +8597,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
           </ComposedChart>
           </div>
         </div>
-        {showFuelingRef && <FuelingReferencePanel fuelingByTier={fuelingByTier} />}
+        {showFuelingRef && <FuelingReferencePanel fuelingByTier={fuelingByTier} recreational={recreationalCarbs} />}
       </div>
 
       <div className="card" style={{ padding: "20px 20px 8px" }}>
@@ -8937,7 +9033,7 @@ function MacroCell({ actual, target }) {
   );
 }
 
-function FuelingInfoPopout({ proteinGPerKg, onClose }) {
+function FuelingInfoPopout({ proteinGPerKg, recreational, onClose }) {
   return (
     <div style={{ position: "absolute", top: 26, left: 0, zIndex: 20, width: 340, maxWidth: "80vw", background: panel2, border: `1px solid ${line}`, borderRadius: 6, padding: 16, boxShadow: "0 10px 28px rgba(0,0,0,0.45)" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 8 }}>
@@ -8945,11 +9041,19 @@ function FuelingInfoPopout({ proteinGPerKg, onClose }) {
         <button onClick={onClose} style={{ background: "none", border: "none", color: dim, cursor: "pointer", fontSize: 16, lineHeight: 1, padding: 0 }}>×</button>
       </div>
       <div style={{ fontSize: 11.5, color: dim, lineHeight: 1.6 }}>
-        Carbs follow the IOC/Burke carbohydrate-periodization framework (3–5 g/kg on light days up to
-        8–12 g/kg on 3h+ high-volume days), blending toward the top of the range the harder the day's
-        training was — and if tomorrow has a demanding session scheduled (90min+ or Zone 4+), today's
-        target pre-loads toward that higher tier too, per GSSI guidance to scale carbs to the demands of
-        the <i>upcoming</i> session. Protein is a flat <b style={{ color: paper }}>{proteinGPerKg} g/kg/day</b> (adjustable
+        {recreational ? (<>
+          Carbs use <b style={{ color: paper }}>recreational</b> targets (Setup — Model tuning): they rise
+          smoothly with the day's training minutes, weighted by intensity, from 3 g/kg on a rest day through
+          ~4.5 g/kg for an hour at Zone 2 to 10 g/kg on very long days. On an ordinary day carbs fit inside
+          the calorie Target, trimmed down to no less than 3 g/kg, rather than raising it. Today's carbs only
+          pre-load before a session of 90 min or more tomorrow.
+        </>) : (<>
+          Carbs follow the IOC/Burke carbohydrate-periodization framework (3–5 g/kg on light days up to
+          8–12 g/kg on 3h+ high-volume days), blending toward the top of the range the harder the day's
+          training was — and if tomorrow has a demanding session scheduled (90min+ or Zone 4+), today's
+          target pre-loads toward that higher tier too, per GSSI guidance to scale carbs to the demands of
+          the <i>upcoming</i> session.
+        </>)} Protein is a flat <b style={{ color: paper }}>{proteinGPerKg} g/kg/day</b> (adjustable
         in Setup — Model tuning). Fat fills whatever's left of the day's calorie Target after carbs and
         protein, with a floor of 20% of Target — sports-nutrition consensus treats fat below ~20% of
         total energy as a performance/health risk. These are general guidelines, not individualized advice.
@@ -8964,11 +9068,11 @@ function FuelingInfoPopout({ proteinGPerKg, onClose }) {
   );
 }
 
-function FuelingReferencePanel({ fuelingByTier }) {
+function FuelingReferencePanel({ fuelingByTier, recreational }) {
   return (
     <div style={{ marginTop: 16, paddingTop: 16, borderTop: `1px solid ${line}` }}>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 10, marginBottom: fuelingByTier.length ? 18 : 0 }}>
-        {FUEL_TIERS.map((t) => (
+        {(recreational ? RECREATIONAL_TIERS : FUEL_TIERS).map((t) => (
           <div key={t.tier} style={{ background: panel2, border: `1px solid ${line}`, borderRadius: 5, padding: "10px 12px" }}>
             <div style={{ fontSize: 11, color: dim, marginBottom: 4 }}>{t.label}</div>
             <div style={{ fontFamily: mono, fontSize: 12.5 }}>{t.carbLo}–{t.carbHi} g/kg carb</div>

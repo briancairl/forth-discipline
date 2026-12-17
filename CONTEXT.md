@@ -497,6 +497,18 @@ history and just persist as entered.
     it can't get squeezed toward zero. On race carb-loading days that floor drops to
     `profile.carbLoadFatFloorPct` (default 10%) and the flat `minFatG` doesn't apply — carbs
     are meant to displace fat there, not stack on top of it.
+  - **Recreational carb targets** (`profile.carbProfile: "recreational"`, Setup → Model tuning →
+    Carb targets; default `"athlete"` = everything above; ignored while Race Training Mode is on,
+    `isRecreationalCarbs`). For lighter trainers, where the athlete tiers inflate Target. Carbs come
+    from `RECREATIONAL_CARB_ANCHORS`, a piecewise-linear g/kg on intensity-weighted minutes
+    (`recreationalLoadMin`: minutes × IF / 0.65, so Zone 2 = 1×), stepping 0.25–0.5 g/kg per 15 min
+    at the low end: 3.0 rest, 3.5 at 30 min, 4.5 at 60, 5.5 at 90, up to 10 at 6 h. On an ordinary
+    day carbs are trimmed to the room protein and the 20% fat floor leave inside `carbDrivenTarget`,
+    never below `RECREATIONAL_MIN_CARB_G_PER_KG` (3); only below that does the macro floor lift
+    Target. Pre-load only before ≥90 min sessions (`isPreloadWorthy(s, true)`), to the session's own
+    curve value, and with just the 20% fat floor (no `minFatG`). Race carb-loading is unchanged.
+    Rows' `fuelTier` and the fueling reference panel use `RECREATIONAL_TIERS` (display bands only).
+    Switching the setting reprices past days too (it isn't dated like `goalHistory`).
 - **Pre-loading**: if *tomorrow* has a scheduled session ≥90 min or Zone 4+, today's carb
   target escalates to tomorrow's (higher) tier. The resulting extra carb calories get funded
   per `profile.preloadBorrowRatio` (default 1.0 = fully borrowed): 0% shrinks today's fat to
