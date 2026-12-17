@@ -241,8 +241,8 @@ src/js/app.js` confirms the compiled output is valid JS.
   `FITNESS_LIVE_DAYS` (7) days; older days are fetched once. Page load and window changes use
   `live=false` (only never-imported days); Dashboard "Sync now" and the first sync after connecting use
   live. Every gap is fetched in one `wellness.json` request. The activity pull's wellness response also
-  feeds `fitness_by_date`. Window (6 wk / 3 mo / 6 mo / 1 yr, default 3 mo) is independent of
-  `rangeDays`, per browser in `localStorage` `fitness-days`. Hidden while intervals.icu isn't connected.
+  feeds `fitness_by_date`. Fetched for the dashboard's whole axis (`max(view, rangeDays)` days, see
+  Dashboard timeline). Hidden while intervals.icu isn't connected.
   The cached points also keep the wellness record's `hrv` / `restingHR` (for the HRV card below), so a
   record with only those is cached too. `FITNESS_CACHE_VERSION` (2): a cache written by another version
   is dropped and re-imported on the next fitness sync.
@@ -335,6 +335,23 @@ BMR computable, and Strava connected + MacrosFirst configured; intervals.icu is 
 on Setup.
 `tab` starts as `null` ("Loading…") until the store and all three status checks have answered (8 s fallback
 to Setup); it's decided once and never overrides a tab the user already opened.
+
+**Dashboard timeline (one date axis for every daily chart).** Target vs. intake, Daily gap, Body weight,
+Weight-change rate, Fitness & fatigue (+ form) and HRV / resting HR all plot the same dates
+(`makeDashAxis`): from `max(view, rangeDays)` days back (or the first `dailyRows` row) through the last forward
+row, at the same px/day, with the same gutters (`DASH_Y_AXIS_W` left axis, `DASH_RIGHT_W` right axis or blank
+gutter, `dashMargin()`), and `scale="band"` on every x-axis (Recharts gives a ComposedChart without a Bar a point
+scale, half a day off the bar charts). So a day is at the same x in every chart; their scroll boxes
+(`DashChartScroll`) scroll together. The view (`DashViewBar`, sticky at the top of the dashboard: 1 wk / 1 mo /
+6 mo / 1 yr, `DASH_VIEWS`, `localStorage` `dashboard-view`, default 1 wk) is how many days fill the visible width
+(min 1 px/day). Changing it or resizing keeps the date at the centre (`anchorRef`; null = pinned to the newest
+day). Model-row charts (Target, gap, rate) only have `rangeDays` (+ forward) of data, padded with `blank` rows the
+tooltips skip, and the view bar says so when the view is longer; Body weight reads `weightLog` directly, so it
+covers the whole axis. Series animation is off on these charts (a re-layout would slide them across). Any new
+daily dashboard chart: `DashChartScroll` + `dashXAxis(axis)` + `dashYAxis()` + `dashMargin()`. The weekly Plan
+projection is not on this axis. Order: Race Training panel, Plan projection (collapsible,
+`localStorage` `rt-projection-open`), banners, stat cards, view bar, Target, gap, Body weight, rate, Fitness,
+HRV, Daily breakdown.
 
 **Dashboard "Sync now"** (`DashboardSyncBar`, rendered by `App` above `DashboardTab` so it shows even when the
 dashboard is empty): `syncAll()` runs `fetchIntervals()`, `fetchStrava()` and `syncMacrosFirst()` concurrently
@@ -502,7 +519,7 @@ what's still planned, the Race Training fueling table includes those sessions, a
 is removed; `clean_recovery_entry` checks HRV 1–300 ms, resting HR 20–150 bpm) and `/api/recovery/day/delete`.
 Dashboard `RecoveryCard` (shown once any reading exists): one chart each for HRV and resting HR, daily readings
 as dots (filled = logged here, hollow = intervals.icu's `hrv` / `restingHR`, used only on days with no manual
-value for that field) plus a trailing 7-calendar-day average (≥ 2 readings). Shares the fitness card's window.
+value for that field) plus a trailing 7-calendar-day average (≥ 2 readings). On the dashboard's shared timeline.
 Not used by the energy model. Tests: `test_recovery_log.py` (real Handler, throwaway data dir).
 
 ### Weight auto-populates from history

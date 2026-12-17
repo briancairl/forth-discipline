@@ -484,7 +484,6 @@ const ACTIVITY_TYPES = ["Run", "Ride", "Swim", "Strength", "Other"];
 // older saved entries still render, chart and edit cleanly.
 function normalizeActivityType(t) { return ACTIVITY_TYPES.includes(t) ? t : "Other"; }
 const FORWARD_DAYS = 4; // how far ahead planned sessions project into the dashboard
-const CHART_DAY_WIDTH = 70; // px per day — charts render at their full data width and scroll horizontally, showing 7 days (490px) at a time by default
 
 // A schedule entry can be modeled off a real past activity instead of the
 // generic MET table (`session.sourceActivity`, set by the "from an actual
@@ -1975,19 +1974,23 @@ function App() {
 
   // Fitness (CTL) / fatigue (ATL) / form (TSB) as intervals.icu reports them,
   // for the dashboard's chart. Imported and cached per date server-side
-  // (GET /api/intervals/fitness, intervals_fitness.py); its window is a
-  // per-browser preference, independent of rangeDays.
+  // (GET /api/intervals/fitness, intervals_fitness.py).
   const [fitness, setFitness] = useState({ days: [], fetchedAt: null });
   const [fitnessFetching, setFitnessFetching] = useState(false);
   const [fitnessError, setFitnessError] = useState(null);
-  const [fitnessDays, setFitnessDaysState] = useState(() => {
-    const v = parseInt(localStorage.getItem("fitness-days"), 10);
-    return FITNESS_WINDOWS.some((w) => w.days === v) ? v : 90;
+  // Dashboard view (DASH_VIEWS): how many days fill a chart's visible width,
+  // the same for every dashboard chart (they share one date axis and scroll
+  // together). Per-browser preference. The axis reaches back
+  // max(view, rangeDays) days, so fitness / HRV history is fetched that far.
+  const [dashView, setDashViewState] = useState(() => {
+    const v = parseInt(localStorage.getItem("dashboard-view"), 10);
+    return DASH_VIEWS.some((w) => w.days === v) ? v : DASH_VIEWS[0].days;
   });
-  function setFitnessDays(v) {
-    localStorage.setItem("fitness-days", String(v));
-    setFitnessDaysState(v);
+  function setDashView(v) {
+    localStorage.setItem("dashboard-view", String(v));
+    setDashViewState(v);
   }
+  const dashHistoryDays = Math.max(dashView, rangeDays);
 
   useEffect(() => {
     (async () => {
@@ -2453,7 +2456,7 @@ function App() {
 
   // live: also re-fetch the last week (intervals.icu recomputes it when a
   // workout syncs late); without it only never-fetched days are asked for.
-  async function fetchFitness({ live = false, days = fitnessDays } = {}) {
+  async function fetchFitness({ live = false, days = dashHistoryDays } = {}) {
     if (!intervalsStatus.configured) return;
     setFitnessFetching(true);
     setFitnessError(null);
@@ -2472,8 +2475,8 @@ function App() {
   // Page load and window changes: cached days come from the server's cache,
   // only days never imported are fetched. Sync now refreshes the recent ones.
   useEffect(() => {
-    if (loaded && intervalsStatus.configured) fetchFitness({ days: fitnessDays });
-  }, [loaded, intervalsStatus.configured, fitnessDays]);
+    if (loaded && intervalsStatus.configured) fetchFitness({ days: dashHistoryDays });
+  }, [loaded, intervalsStatus.configured, dashHistoryDays]);
 
   async function fetchIntervals(dates) {
     if (!intervalsStatus.configured) return [];
@@ -3420,13 +3423,11 @@ function App() {
             rtProjectionError={profile.raceTrainingMode ? rtProjectionError : null}
             rtCalibrating={rtCalibrating} rtCalError={rtCalError} onRtRecalibrate={recalibrateRaceTraining}
             fitness={intervalsStatus.configured ? {
-              days: fitness.days, window: fitnessDays, onWindowChange: setFitnessDays,
-              fetching: fitnessFetching, error: fitnessError,
+              days: fitness.days, fetching: fitnessFetching, error: fitnessError,
             } : null}
-            recovery={{
-              log: recoveryLog, intervalsDays: intervalsStatus.configured ? fitness.days : [],
-              window: fitnessDays, onWindowChange: setFitnessDays,
-            }} />
+            recovery={{ log: recoveryLog, intervalsDays: intervalsStatus.configured ? fitness.days : [] }}
+            weightLog={weightLog} view={dashView} onViewChange={setDashView}
+            historyDays={dashHistoryDays} rangeDays={rangeDays} />
         )}
       </div>
     </div>
@@ -8938,72 +8939,134 @@ function DashboardSyncBar({ onSync, running, finishedAt, sources, onOpenSetup })
   );
 }
 
-function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate, fitness, recovery }) {
+function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate, fitness, recovery, weightLog, view, onViewChange, historyDays, rangeDays }) {
   const wUnit = weightUnitLabel(units);
   const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
   const [visibleWeightSeries, setVisibleWeightSeries] = useState({ actual: true, rollingAvg: true, target: true });
   const [showFuelingRef, setShowFuelingRef] = useState(false);
   const [showInfoPopout, setShowInfoPopout] = useState(false);
-  const chartScrollRefs = useRef([]);
-  const registerChartScroll = useCallback((el) => {
-    if (el && !chartScrollRefs.current.includes(el)) chartScrollRefs.current.push(el);
+
+  // ---- One date axis for every daily chart (see makeDashAxis) ----
+  // It runs from `historyDays` back (or the first row, if earlier) through
+  // the last forward row; `view` days fill the visible width.
+  const [viewportW, setViewportW] = useState(0);
+  const resizeObs = useRef(null);
+  const measureRef = useCallback((el) => {
+    if (resizeObs.current) { resizeObs.current.disconnect(); resizeObs.current = null; }
+    if (!el) return;
+    const measure = () => setViewportW(Math.max(0, el.clientWidth - 2 * DASH_CARD_PAD_X - 2));
+    resizeObs.current = new ResizeObserver(measure);
+    resizeObs.current.observe(el);
+    measure();
   }, []);
-  function syncChartScroll(e) {
-    const scrollLeft = e.currentTarget.scrollLeft;
-    chartScrollRefs.current.forEach((el) => {
-      if (el && el !== e.currentTarget && el.scrollLeft !== scrollLeft) el.scrollLeft = scrollLeft;
+  const todayKey = toLocalISODate(new Date());
+  const axisDates = useMemo(() => {
+    let first = addDaysKey(todayKey, -(historyDays - 1));
+    let last = todayKey;
+    if (rows.length && rows[0].date < first) first = rows[0].date;
+    if (rows.length && rows[rows.length - 1].date > last) last = rows[rows.length - 1].date;
+    return dateKeysBetween(first, last);
+  }, [rows, historyDays, todayKey]);
+
+  // Every chart's scroll box registers here and they all move together.
+  // anchorRef is the date at the centre of the view (null = pinned to the
+  // newest day), so changing the view or resizing keeps you where you were.
+  const scrollEls = useRef([]);
+  const anchorRef = useRef(null);
+  const suppressAnchorUntil = useRef(0);
+  const axisRef = useRef(null);
+  const applyAnchor = useCallback((el) => {
+    const a = axisRef.current;
+    if (!a || !el) return;
+    const idx = anchorRef.current === null ? -1 : a.dates.indexOf(anchorRef.current);
+    el.scrollLeft = idx < 0 ? el.scrollWidth : a.leftGutter + (idx + 0.5) * a.pxPerDay - el.clientWidth / 2;
+  }, []);
+  const registerScroll = useCallback((el) => {
+    scrollEls.current = scrollEls.current.filter((x) => x.isConnected);
+    if (el && !scrollEls.current.includes(el)) {
+      scrollEls.current.push(el);
+      suppressAnchorUntil.current = performance.now() + 200;
+      requestAnimationFrame(() => applyAnchor(el));
+    }
+  }, [applyAnchor]);
+  const onChartScroll = useCallback((e) => {
+    const el = e.currentTarget;
+    const left = el.scrollLeft;
+    scrollEls.current.forEach((x) => {
+      if (x !== el && x.isConnected && Math.abs(x.scrollLeft - left) > 0.5) x.scrollLeft = left;
     });
-  }
-  // Default view is the most recent 7 days — scroll every chart fully right
-  // once the data (and therefore each chart's scrollWidth) has settled.
-  useEffect(() => {
-    const id = requestAnimationFrame(() => {
-      chartScrollRefs.current.forEach((el) => {
-        if (el) el.scrollLeft = el.scrollWidth - el.clientWidth;
-      });
-    });
-    return () => cancelAnimationFrame(id);
-  }, [rows.length]);
+    const a = axisRef.current;
+    if (!a || performance.now() < suppressAnchorUntil.current) return; // our own re-anchoring
+    if (left + el.clientWidth >= el.scrollWidth - 2) { anchorRef.current = null; return; }
+    const idx = Math.min(a.dates.length - 1, Math.max(0, Math.floor((left + el.clientWidth / 2 - a.leftGutter) / a.pxPerDay)));
+    anchorRef.current = a.dates[idx];
+  }, []);
+  const axis = useMemo(() => ({
+    ...makeDashAxis(axisDates, view, viewportW), register: registerScroll, onScroll: onChartScroll,
+  }), [axisDates, view, viewportW, registerScroll, onChartScroll]);
+  axisRef.current = axis;
+  useLayoutEffect(() => {
+    suppressAnchorUntil.current = performance.now() + 200;
+    scrollEls.current = scrollEls.current.filter((x) => x.isConnected);
+    scrollEls.current.forEach(applyAnchor);
+  }, [axis.width, axis.pxPerDay, axisDates[0], applyAnchor]);
+
   if (!bmr) return <EmptyState icon={ICONS.settings} text="Enter your weight, height, age and sex in Setup to calculate a baseline." />;
   if (!rows.length || rows.every((r) => r.activityCount === 0 && r.intake === null)) {
     return <EmptyState icon={ICONS.activity} text="Pull training data from intervals.icu and import a nutrition CSV to see your energy balance." />;
   }
-  const hasWeight = rows.some((r) => r.weight !== null);
-  const chartWidth = Math.max(rows.length * CHART_DAY_WIDTH, CHART_DAY_WIDTH * 7);
-  // 7-day trailing average, since daily body weight swings ~1-2kg from water/glycogen.
+  // Model rows (Target, gap, weight-change rate) only exist for the
+  // rangeDays window (+ forward days); the rest of the axis is blank there.
+  const rowsByDate = {};
+  for (const r of rows) rowsByDate[r.date] = r;
+  const energyRows = alignToAxis(axis.dates, rowsByDate);
+  const todayKeyForRate = todayKey;
+  const rateRows = energyRows.map((r) => r.blank ? r : {
+    ...r,
+    // Future days all share today's window, so the actual rate stops at today
+    // (the goal rate carries on through the forward days).
+    actualRate: !r.isFutureOrToday || r.date === todayKeyForRate ? (r.actualRateKgWk !== null && r.actualRateKgWk !== undefined ? kgToDisplay(r.actualRateKgWk, units) : null) : null,
+    goalRate: r.goalRateKgWk !== null && r.goalRateKgWk !== undefined ? kgToDisplay(r.goalRateKgWk, units) : null,
+  });
+  // Body weight comes straight from the weight log, so it covers the whole
+  // axis, not just the model's window. 7-day trailing average (calendar
+  // days), since daily body weight swings ~1-2kg from water/glycogen.
   // targetWeight is carried as a flat per-row value (rather than a plain
   // ReferenceLine) so it participates in the axis's auto domain and shows up
   // in the tooltip alongside actual/trend, the same as any other series.
-  const todayKeyForRate = toLocalISODate(new Date());
-  const rowsWithTrend = rows.map((r, i) => {
-    const window = rows.slice(Math.max(0, i - 6), i + 1).filter((x) => x.weight !== null);
-    const trend = window.length ? window.reduce((s, x) => s + x.weight, 0) / window.length : null;
+  const weightRows = axis.dates.map((date) => {
+    const w = weightLog[date];
+    const win = [];
+    for (let k = 0; k < 7; k++) {
+      const v = weightLog[addDaysKey(date, -k)];
+      if (v !== undefined && v !== null) win.push(v);
+    }
+    const trend = win.length ? win.reduce((a, b) => a + b, 0) / win.length : null;
     return {
-      ...r,
-      weight: r.weight !== null ? kgToDisplay(r.weight, units) : null,
-      weightTrend: trend !== null ? kgToDisplay(trend, units) : null,
+      date, label: fmtCalDate(date),
+      weight: w !== undefined && w !== null ? kgToDisplay(w, units) : null,
+      weightTrend: trend !== null && date <= todayKey ? kgToDisplay(trend, units) : null,
       targetWeight: targetWeightKg !== null ? kgToDisplay(targetWeightKg, units) : null,
-      // Future days all share today's window, so the actual rate stops at today
-      // (the goal rate carries on through the forward days).
-      actualRate: !r.isFutureOrToday || r.date === todayKeyForRate ? (r.actualRateKgWk !== null && r.actualRateKgWk !== undefined ? kgToDisplay(r.actualRateKgWk, units) : null) : null,
-      goalRate: r.goalRateKgWk !== null && r.goalRateKgWk !== undefined ? kgToDisplay(r.goalRateKgWk, units) : null,
     };
   });
-  const hasRate = rowsWithTrend.some((r) => r.actualRate !== null);
-  const rateToday = [...rowsWithTrend].reverse().find((r) => r.actualRate !== null) || null;
+  const hasWeight = weightRows.some((r) => r.weight !== null);
+  const hasRate = rateRows.some((r) => r.actualRate !== null && r.actualRate !== undefined);
+  const rateToday = [...rateRows].reverse().find((r) => r.actualRate !== null && r.actualRate !== undefined) || null;
+  const trendToday = [...weightRows].reverse().find((r) => r.weightTrend !== null) || null;
+  const gramsAxis = visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat;
   const currentRate = rateToday ? {
     actual: rateToday.actualRate, goal: rateToday.goalRate ?? 0,
-    pct: rateToday.weightTrend ? (rateToday.actualRate / rateToday.weightTrend) * 100 : null,
+    pct: trendToday ? (rateToday.actualRate / trendToday.weightTrend) * 100 : null,
   } : null;
   return (
     // gridTemplateColumns is pinned to minmax(0, 1fr) rather than left as the
     // default "auto" — a card containing a chart pinned to a fixed pixel
-    // width (days × 70px, easily 1000px+) would otherwise make its grid
+    // width (days × px per day, easily 1000px+) would otherwise make its grid
     // track (and this whole column, and the page) blow out past the
     // viewport, since "auto" tracks size to their content's min-content
     // width. That silently broke the page's centering only while Dashboard
     // was open, since it's the only tab with fixed-width content this wide.
-    <div style={{ display: "grid", gap: 20, gridTemplateColumns: "minmax(0, 1fr)" }}>
+    <div ref={measureRef} style={{ display: "grid", gap: 20, gridTemplateColumns: "minmax(0, 1fr)" }}>
       {(summary.trainingMissingDays > 0 || summary.nutritionMissingDays > 0) && (
         <div style={{ display: "flex", gap: 8, background: "rgba(232,163,61,0.1)", border: `1px solid ${amber}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" }}>
           <Icon path={ICONS.warn} size={16} color={amber} />
@@ -9015,6 +9078,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
       )}
 
       {rtStatus && <RaceTrainingPanel status={rtStatus} units={units} calibrating={rtCalibrating} calError={rtCalError} onRecalibrate={onRtRecalibrate} />}
+      {(rtProjection || rtProjectionError) && <RaceTrainingProjection projection={rtProjection} error={rtProjectionError} />}
 
       {goalParams.sign !== 0 && (
         <div style={{ display: "flex", gap: 8, background: "rgba(79,209,217,0.08)", border: `1px solid ${cyan}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" }}>
@@ -9047,6 +9111,8 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </div>
       )}
 
+      <DashViewBar view={view} onViewChange={onViewChange} rangeDays={rangeDays} />
+
       <div className="card" style={{ padding: "20px 20px 16px" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, position: "relative" }}>
@@ -9074,55 +9140,48 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
             </button>
           </div>
         </div>
-        <div ref={registerChartScroll} onScroll={syncChartScroll} style={{ overflowX: "auto", overflowY: "hidden", maxWidth: "100%" }}>
-          <div style={{ width: chartWidth, margin: "0 auto" }}>
-          <ComposedChart width={chartWidth} height={280} data={rows} margin={{ top: 4, right: 12, left: -14, bottom: 0 }}>
+        <DashChartScroll axis={axis}>
+          <ComposedChart width={axis.width} height={280} data={energyRows} margin={dashMargin(gramsAxis)}>
             <CartesianGrid stroke={line} vertical={false} />
-            <XAxis dataKey="label" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />
-            <YAxis yAxisId="kcal" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} />
-            {(visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && (
-              <YAxis yAxisId="grams" orientation="right" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} label={{ value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 }} />
+            {dashXAxis(axis)}
+            {dashYAxis({ yAxisId: "kcal" })}
+            {gramsAxis && (
+              <YAxis yAxisId="grams" orientation="right" width={DASH_RIGHT_W} tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} label={{ value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 }} />
             )}
             <Tooltip content={floatingTooltip(<TargetStackTooltip />)} />
-            <Bar yAxisId="kcal" dataKey="demand" name="Modeled TDEE (kcal)" fill={panel2} stroke={line} strokeWidth={1} radius={[2, 2, 0, 0]} />
-            <Line yAxisId="kcal" type="monotone" dataKey="target" name="Target (kcal)" stroke={cyan} strokeWidth={2} dot={false} strokeDasharray={goalParams.sign !== 0 ? "5 3" : undefined} connectNulls />
-            <Line yAxisId="kcal" type="monotone" dataKey="intake" name="Intake (kcal)" stroke={amber} strokeWidth={2.2} dot={{ r: 2.5, fill: amber }} connectNulls />
-            {visibleMacros.carbs && <Line yAxisId="grams" type="monotone" dataKey="carbs" name="Carbs actual (g)" stroke={mint} strokeWidth={2} dot={{ r: 2, fill: mint }} connectNulls />}
-            {visibleMacros.carbs && <Line yAxisId="grams" type="monotone" dataKey="carbTargetG" name="Carbs target (g)" stroke={mint} strokeWidth={1.5} strokeDasharray="4 3" dot={false} connectNulls />}
-            {visibleMacros.protein && <Line yAxisId="grams" type="monotone" dataKey="protein" name="Protein actual (g)" stroke={lavender} strokeWidth={2} dot={{ r: 2, fill: lavender }} connectNulls />}
-            {visibleMacros.protein && <Line yAxisId="grams" type="monotone" dataKey="proteinTargetG" name="Protein target (g)" stroke={lavender} strokeWidth={1.5} strokeDasharray="4 3" dot={false} connectNulls />}
-            {visibleMacros.fat && <Line yAxisId="grams" type="monotone" dataKey="fat" name="Fat actual (g)" stroke={gold} strokeWidth={2} dot={{ r: 2, fill: gold }} connectNulls />}
-            {visibleMacros.fat && <Line yAxisId="grams" type="monotone" dataKey="fatTargetG" name="Fat target (g)" stroke={gold} strokeWidth={1.5} strokeDasharray="4 3" dot={false} connectNulls />}
+            <Bar isAnimationActive={false} yAxisId="kcal" dataKey="demand" name="Modeled TDEE (kcal)" fill={panel2} stroke={line} strokeWidth={1} radius={[2, 2, 0, 0]} />
+            <Line isAnimationActive={false} yAxisId="kcal" type="monotone" dataKey="target" name="Target (kcal)" stroke={cyan} strokeWidth={2} dot={false} strokeDasharray={goalParams.sign !== 0 ? "5 3" : undefined} connectNulls />
+            <Line isAnimationActive={false} yAxisId="kcal" type="monotone" dataKey="intake" name="Intake (kcal)" stroke={amber} strokeWidth={2.2} dot={{ r: 2.5, fill: amber }} connectNulls />
+            {visibleMacros.carbs && <Line isAnimationActive={false} yAxisId="grams" type="monotone" dataKey="carbs" name="Carbs actual (g)" stroke={mint} strokeWidth={2} dot={{ r: 2, fill: mint }} connectNulls />}
+            {visibleMacros.carbs && <Line isAnimationActive={false} yAxisId="grams" type="monotone" dataKey="carbTargetG" name="Carbs target (g)" stroke={mint} strokeWidth={1.5} strokeDasharray="4 3" dot={false} connectNulls />}
+            {visibleMacros.protein && <Line isAnimationActive={false} yAxisId="grams" type="monotone" dataKey="protein" name="Protein actual (g)" stroke={lavender} strokeWidth={2} dot={{ r: 2, fill: lavender }} connectNulls />}
+            {visibleMacros.protein && <Line isAnimationActive={false} yAxisId="grams" type="monotone" dataKey="proteinTargetG" name="Protein target (g)" stroke={lavender} strokeWidth={1.5} strokeDasharray="4 3" dot={false} connectNulls />}
+            {visibleMacros.fat && <Line isAnimationActive={false} yAxisId="grams" type="monotone" dataKey="fat" name="Fat actual (g)" stroke={gold} strokeWidth={2} dot={{ r: 2, fill: gold }} connectNulls />}
+            {visibleMacros.fat && <Line isAnimationActive={false} yAxisId="grams" type="monotone" dataKey="fatTargetG" name="Fat target (g)" stroke={gold} strokeWidth={1.5} strokeDasharray="4 3" dot={false} connectNulls />}
           </ComposedChart>
-          </div>
-        </div>
+        </DashChartScroll>
         {showFuelingRef && <FuelingReferencePanel fuelingByTier={fuelingByTier} recreational={recreationalCarbs} />}
       </div>
 
       <div className="card" style={{ padding: "20px 20px 8px" }}>
         <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" }}>Daily gap (intake − target)</div>
-        <div ref={registerChartScroll} onScroll={syncChartScroll} style={{ overflowX: "auto", overflowY: "hidden", maxWidth: "100%" }}>
-          <div style={{ width: chartWidth, margin: "0 auto" }}>
-          <ComposedChart width={chartWidth} height={200} data={rows} margin={{ top: 4, right: 12, left: -14, bottom: 0 }}>
+        <DashChartScroll axis={axis}>
+          <ComposedChart width={axis.width} height={200} data={energyRows} margin={dashMargin()}>
             <CartesianGrid stroke={line} vertical={false} />
-            <XAxis dataKey="label" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />
-            <YAxis tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} />
+            {dashXAxis(axis)}
+            {dashYAxis()}
             <ReferenceLine y={0} stroke={dim} />
             <Tooltip content={floatingTooltip(<CustomTooltip />)} />
-            <Bar dataKey="gap" name="Gap (kcal)" radius={[2, 2, 2, 2]}>
-              {rows.map((r, i) => (
-                <Cell key={i} fill={r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint} />
+            <Bar isAnimationActive={false} dataKey="gap" name="Gap (kcal)" radius={[2, 2, 2, 2]}>
+              {energyRows.map((r, i) => (
+                <Cell key={i} fill={r.gap == null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint} />
               ))}
             </Bar>
           </ComposedChart>
-          </div>
-        </div>
+        </DashChartScroll>
       </div>
 
-      {fitness && <FitnessFatigueCard {...fitness} />}
-      {recovery && <RecoveryCard {...recovery} />}
 
-      {(rtProjection || rtProjectionError) && <RaceTrainingProjection projection={rtProjection} error={rtProjectionError} />}
 
       {hasWeight && (
         <div className="card" style={{ padding: "20px 20px 8px" }}>
@@ -9139,19 +9198,17 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
               ))}
             </div>
           </div>
-          <div ref={registerChartScroll} onScroll={syncChartScroll} style={{ overflowX: "auto", overflowY: "hidden", maxWidth: "100%" }}>
-            <div style={{ width: chartWidth, margin: "0 auto" }}>
-            <ComposedChart width={chartWidth} height={200} data={rowsWithTrend} margin={{ top: 4, right: 12, left: -14, bottom: 0 }}>
+          <DashChartScroll axis={axis}>
+            <ComposedChart width={axis.width} height={200} data={weightRows} margin={dashMargin()}>
               <CartesianGrid stroke={line} vertical={false} />
-              <XAxis dataKey="label" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />
-              <YAxis tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} domain={["dataMin - 1", "dataMax + 1"]} />
+              {dashXAxis(axis)}
+              {dashYAxis({ domain: [(lo) => Math.floor(lo - 1), (hi) => Math.ceil(hi + 1)] })}
               <Tooltip content={floatingTooltip(<CustomTooltip />)} />
-              {visibleWeightSeries.actual && <Line type="monotone" dataKey="weight" name={`Weight (${wUnit})`} stroke={dim} strokeWidth={1} dot={{ r: 2.5, fill: dim }} connectNulls={false} />}
-              {visibleWeightSeries.rollingAvg && <Line type="monotone" dataKey="weightTrend" name={`7-day avg (${wUnit})`} stroke={cyan} strokeWidth={2.2} dot={false} connectNulls />}
-              {visibleWeightSeries.target && targetWeightKg !== null && <Line type="monotone" dataKey="targetWeight" name={`Target (${wUnit})`} stroke={gold} strokeWidth={2} strokeDasharray="6 3" dot={false} connectNulls />}
+              {visibleWeightSeries.actual && <Line type="monotone" dataKey="weight" name={`Weight (${wUnit})`} stroke={dim} strokeWidth={1} dot={{ r: axis.pxPerDay < 5 ? 1.5 : 2.5, fill: dim }} connectNulls={false} isAnimationActive={false} />}
+              {visibleWeightSeries.rollingAvg && <Line isAnimationActive={false} type="monotone" dataKey="weightTrend" name={`7-day avg (${wUnit})`} stroke={cyan} strokeWidth={2.2} dot={false} connectNulls />}
+              {visibleWeightSeries.target && targetWeightKg !== null && <Line isAnimationActive={false} type="monotone" dataKey="targetWeight" name={`Target (${wUnit})`} stroke={gold} strokeWidth={2} strokeDasharray="6 3" dot={false} connectNulls />}
             </ComposedChart>
-            </div>
-          </div>
+          </DashChartScroll>
         </div>
       )}
 
@@ -9170,21 +9227,22 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
           <div style={{ fontSize: 11, color: dim, margin: "0 4px 10px", lineHeight: 1.5 }}>
             Linear fit over each day's {targetWindowDays}-day weigh-in window (the same one trend calibration uses).
           </div>
-          <div ref={registerChartScroll} onScroll={syncChartScroll} style={{ overflowX: "auto", overflowY: "hidden", maxWidth: "100%" }}>
-            <div style={{ width: chartWidth, margin: "0 auto" }}>
-            <ComposedChart width={chartWidth} height={180} data={rowsWithTrend} margin={{ top: 4, right: 12, left: 0, bottom: 0 }}>
+          <DashChartScroll axis={axis}>
+            <ComposedChart width={axis.width} height={180} data={rateRows} margin={dashMargin()}>
               <CartesianGrid stroke={line} vertical={false} />
-              <XAxis dataKey="label" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />
-              <YAxis tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} width={44} tickFormatter={(v) => fmt(v, 2)} />
+              {dashXAxis(axis)}
+              {dashYAxis({ tickFormatter: (v) => fmt(v, 2) })}
               <Tooltip content={floatingTooltip(<CustomTooltip />)} />
               <ReferenceLine y={0} stroke={dim} />
-              <Line type="monotone" dataKey="actualRate" name={`Actual (${wUnit}/wk)`} stroke={cyan} strokeWidth={2.2} dot={false} connectNulls />
-              <Line type="stepAfter" dataKey="goalRate" name={`Goal (${wUnit}/wk)`} stroke={gold} strokeWidth={2} strokeDasharray="6 3" dot={false} connectNulls />
+              <Line isAnimationActive={false} type="monotone" dataKey="actualRate" name={`Actual (${wUnit}/wk)`} stroke={cyan} strokeWidth={2.2} dot={false} connectNulls />
+              <Line isAnimationActive={false} type="stepAfter" dataKey="goalRate" name={`Goal (${wUnit}/wk)`} stroke={gold} strokeWidth={2} strokeDasharray="6 3" dot={false} connectNulls />
             </ComposedChart>
-            </div>
-          </div>
+          </DashChartScroll>
         </div>
       )}
+
+      {fitness && <FitnessFatigueCard {...fitness} axis={axis} />}
+      {recovery && <RecoveryCard {...recovery} axis={axis} viewDays={view} />}
 
       <div className="card" style={{ padding: 20 }}>
         <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12 }}>Daily breakdown</div>
@@ -9459,10 +9517,27 @@ function RaceTrainingPanel({ status, units, calibrating, calError, onRecalibrate
 // accurate, the standard model elsewhere. Weeks follow the live training
 // schedule; weeks past its last session fall back to a plan file in
 // schedule_sources/ (w.source = that file's name) and are shown dimmed.
+// Collapsible (open state per browser, localStorage "rt-projection-open").
 function RaceTrainingProjection({ projection, error }) {
+  const [open, setOpen] = useState(() => localStorage.getItem("rt-projection-open") !== "0");
+  const toggle = () => setOpen((v) => { localStorage.setItem("rt-projection-open", v ? "0" : "1"); return !v; });
   const weeks = (projection && projection.weeks) || [];
+  const head = (title, summary) => (
+    <button className="panel-head" onClick={toggle} aria-expanded={open} style={{ padding: "14px 20px" }}>
+      <span style={{ display: "flex", transform: open ? "rotate(90deg)" : "none", transition: "transform 0.15s" }}>
+        <Icon path={ICONS.chevronRight} size={14} color={dim} />
+      </span>
+      <span style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>{title}</span>
+      {summary && <span className="panel-summary">{summary}</span>}
+    </button>
+  );
   if (!weeks.length) {
-    return <div className="card" style={{ padding: 20, fontSize: 12.5, color: dim }}>Plan projection: {error || "no scheduled sessions or plan weeks to project."}</div>;
+    return (
+      <div className="card">
+        {head("Plan projection")}
+        {open && <div style={{ padding: "0 24px 18px", fontSize: 12.5, color: dim }}>{error || "No scheduled sessions or plan weeks to project."}</div>}
+      </div>
+    );
   }
   const data = weeks.map((w) => ({ ...w, label: w.weekStart.slice(5) }));
   const width = Math.max(data.length * 34, 600);
@@ -9470,10 +9545,11 @@ function RaceTrainingProjection({ projection, error }) {
   const fallback = projection.fallbackSources || [];
   const isFallback = (w) => w.source && w.source !== "schedule";
   return (
-    <div className="card" style={{ padding: "20px 20px 12px" }}>
-      <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 4, padding: "0 4px" }}>
-        Plan projection — {projection.active ? "personalized" : "standard model"} demand per week
-      </div>
+    <div className="card">
+      {head(`Plan projection — ${projection.active ? "personalized" : "standard model"} demand per week`,
+        `${weeks.length} week${weeks.length === 1 ? "" : "s"}`)}
+      {open && (
+      <div style={{ padding: "0 20px 12px" }}>
       <div style={{ fontSize: 11.5, color: dim, marginBottom: 12, padding: "0 4px" }}>
         Mean kcal/day (bars) and carbs g/kg/day (line) for each week of your training schedule
         {projection.liveThrough ? ` (through the week of ${projection.liveThrough})` : " (nothing scheduled yet)"}
@@ -9520,6 +9596,8 @@ function RaceTrainingProjection({ projection, error }) {
         </table>
       </div>
       {raceSet.size > 0 && <div style={{ fontSize: 11, color: dim, marginTop: 6 }}>Races: {(projection.races || []).map((r) => `${r.name} (${r.date})`).join(" · ")}</div>}
+      </div>
+      )}
     </div>
   );
 }
@@ -9651,16 +9729,93 @@ function FloatingTooltip({ children, ...props }) {
 }
 const floatingTooltip = (el) => <FloatingTooltip>{el}</FloatingTooltip>;
 
+// ---------- Dashboard time axis (shared by every daily chart) ----------
+// All dashboard charts plot the same dates (dashAxis.dates) at the same
+// pixels per day with the same left/right gutters, so a given day sits at the
+// same x in every chart, and their horizontal scroll boxes move together
+// (DashboardTab's register/onScroll). The view sets how many days fill the
+// visible width.
+const DASH_VIEWS = [
+  { days: 7, label: "1 wk" },
+  { days: 30, label: "1 mo" },
+  { days: 182, label: "6 mo" },
+  { days: 365, label: "1 yr" },
+];
+const DASH_Y_AXIS_W = 46;   // left value axis, every chart
+const DASH_RIGHT_W = 44;    // right axis (Target's grams) or the same blank gutter
+const DASH_MARGIN_R = 8;
+const DASH_CARD_PAD_X = 20; // horizontal padding of a dashboard chart card (+1px border)
+function dashMargin(hasRightAxis = false, top = 4) {
+  return { top, left: 0, bottom: 0, right: DASH_MARGIN_R + (hasRightAxis ? 0 : DASH_RIGHT_W) };
+}
+function addDaysKey(key, n) {
+  const [y, m, d] = key.split("-").map(Number);
+  return toLocalISODate(new Date(y, m - 1, d + n));
+}
+function dateKeysBetween(first, last) {
+  const out = [];
+  for (let k = first; k <= last; k = addDaysKey(k, 1)) out.push(k);
+  return out;
+}
+function makeDashAxis(dates, viewDays, viewportW) {
+  const vw = viewportW > 0 ? viewportW : 490;
+  const gutter = DASH_Y_AXIS_W + DASH_RIGHT_W + DASH_MARGIN_R;
+  const n = Math.max(1, dates.length);
+  const width = Math.max(vw, Math.round(n * Math.max(1, (vw - gutter) / viewDays) + gutter));
+  const pxPerDay = (width - gutter) / n;
+  return { dates, width, pxPerDay, tickInterval: Math.max(0, Math.ceil(64 / pxPerDay) - 1), leftGutter: DASH_Y_AXIS_W };
+}
+// Rows keyed by date → one row per axis date ({date, label, blank} where none).
+function alignToAxis(dates, rowsByDate) {
+  return dates.map((date) => rowsByDate[date] || { date, label: fmtCalDate(date), blank: true });
+}
+// Recharts finds axes by element type, so axes come from these functions
+// rather than wrapper components.
+// scale="band" always: Recharts gives a ComposedChart without a Bar a point
+// scale, which would put its days half a day left of the bar charts'.
+function dashXAxis(axis) {
+  return <XAxis dataKey="date" scale="band" tickFormatter={fmtCalDate} interval={axis.tickInterval}
+    tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />;
+}
+function dashYAxis(props = {}) {
+  return <YAxis width={DASH_Y_AXIS_W} tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} {...props} />;
+}
+// Sticky (stays at the top while scrolling the dashboard), so the view can be
+// changed from beside any chart.
+function DashViewBar({ view, onViewChange, rangeDays }) {
+  const chip = (on) => on
+    ? { padding: "5px 12px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink }
+    : { padding: "5px 12px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
+  return (
+    <div style={{ position: "sticky", top: 0, zIndex: 5, background: ink, margin: "-10px 0", padding: "10px 0" }}>
+      <div className="card" style={{ padding: "10px 16px", display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.06em", color: dim, fontWeight: 600 }}>View</div>
+        <div role="group" aria-label="Days shown across the dashboard charts" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {DASH_VIEWS.map((w) => (
+            <button key={w.days} aria-pressed={view === w.days} onClick={() => onViewChange(w.days)} style={chip(view === w.days)}>{w.label}</button>
+          ))}
+        </div>
+        <div style={{ fontSize: 11, color: dim, flex: "1 1 260px", lineHeight: 1.45 }}>
+          Every chart shares this timeline and scrolls together.
+          {view > rangeDays && <> Target, gap and weight-change rate cover the last {rangeDays} days of training data (Setup → Training data).</>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DashChartScroll({ axis, children }) {
+  return (
+    <div ref={axis.register} onScroll={axis.onScroll} style={{ overflowX: "auto", overflowY: "hidden", maxWidth: "100%" }}>
+      <div style={{ width: axis.width }}>{children}</div>
+    </div>
+  );
+}
+
 // ---------- Fitness & fatigue (intervals.icu) ----------
 // CTL (fitness, 42-day load), ATL (fatigue, 7-day load) and form (TSB =
 // CTL − ATL), exactly as intervals.icu computes them — this app doesn't
 // recompute them. Form zones are intervals.icu's own bands.
-const FITNESS_WINDOWS = [
-  { days: 42, label: "6 wk" },
-  { days: 90, label: "3 mo" },
-  { days: 180, label: "6 mo" },
-  { days: 365, label: "1 yr" },
-];
 const FORM_ZONES = [
   { min: 25, label: "Transition", color: amber, blurb: "very fresh: fitness is fading" },
   { min: 5, label: "Fresh", color: cyan, blurb: "rested, ready to race" },
@@ -9676,7 +9831,7 @@ function formZone(form) {
 function FitnessTooltip({ active, payload, bare }) {
   if (!active || !payload || !payload.length) return null;
   const r = payload[0]?.payload;
-  if (!r) return null;
+  if (!r || r.blank) return null;
   const zone = formZone(r.form);
   const row = (label, value, color, digits = 1) => (
     <div style={{ display: "flex", justifyContent: "space-between", gap: 16 }}>
@@ -9705,33 +9860,23 @@ function FitnessTooltip({ active, payload, bare }) {
   );
 }
 
-function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching, error }) {
-  const data = useMemo(() => days
-    .filter((d) => d.ctl !== null && d.ctl !== undefined && d.atl !== null && d.atl !== undefined)
-    .map((d) => ({ ...d, label: fmtCalDate(d.date) })), [days]);
-  const latest = data.length ? data[data.length - 1] : null;
+function FitnessFatigueCard({ days, fetching, error, axis }) {
+  const points = useMemo(() => days.filter((d) => d.ctl !== null && d.ctl !== undefined && d.atl !== null && d.atl !== undefined), [days]);
+  const data = useMemo(() => {
+    const byDate = {};
+    for (const d of points) byDate[d.date] = { ...d, label: fmtCalDate(d.date) };
+    return alignToAxis(axis.dates, byDate);
+  }, [points, axis.dates]);
+  const latest = points.length ? points[points.length - 1] : null;
   const latestZone = latest ? formZone(latest.form) : null;
-  // About 8 date ticks whatever the window.
-  const tickInterval = Math.max(0, Math.ceil(data.length / 8) - 1);
-  const axisTick = { fill: dim, fontSize: 11, fontFamily: mono };
-  const chip = (on) => on
-    ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink }
-    : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
   const legendSwatch = (color, thin) => (
     <span style={{ width: 14, height: 0, borderTop: `${thin ? 2 : 3}px solid ${color}`, display: "inline-block" }} />
   );
   return (
     <div className="card" style={{ padding: "20px 20px 12px" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 6, padding: "0 4px" }}>
-        <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-          <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>Fitness &amp; fatigue</div>
-          <div style={{ fontSize: 11, color: dim }}>from intervals.icu{fetching ? " · updating…" : ""}</div>
-        </div>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {FITNESS_WINDOWS.map((w) => (
-            <button key={w.days} onClick={() => onWindowChange(w.days)} style={chip(windowDays === w.days)}>{w.label}</button>
-          ))}
-        </div>
+      <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginBottom: 6, padding: "0 4px" }}>
+        <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>Fitness &amp; fatigue</div>
+        <div style={{ fontSize: 11, color: dim }}>from intervals.icu{fetching ? " · updating…" : ""}</div>
       </div>
 
       {latest && (
@@ -9752,7 +9897,7 @@ function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching
         </div>
       )}
 
-      {!data.length ? (
+      {!points.length ? (
         <div style={{ fontSize: 12.5, color: dim, padding: "24px 4px" }}>
           {fetching ? "Importing fitness and fatigue from intervals.icu…"
             : error ? null
@@ -9760,33 +9905,29 @@ function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching
         </div>
       ) : (
         <>
-          <div style={{ width: "100%", height: 220 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={data} margin={{ top: 4, right: 12, left: -14, bottom: 0 }}>
-                <CartesianGrid stroke={line} vertical={false} />
-                <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: line }} tickLine={false} interval={tickInterval} />
-                <YAxis tick={axisTick} axisLine={false} tickLine={false} allowDecimals={false} />
-                <Tooltip content={floatingTooltip(<FitnessTooltip />)} cursor={{ stroke: dim, strokeWidth: 1 }} />
-                <Line type="monotone" dataKey="ctl" name="Fitness (CTL)" stroke={cyan} strokeWidth={2.5} dot={false} activeDot={{ r: 4, stroke: panel, strokeWidth: 2 }} isAnimationActive={false} />
-                <Line type="monotone" dataKey="atl" name="Fatigue (ATL)" stroke={lavender} strokeWidth={1.5} dot={false} activeDot={{ r: 4, stroke: panel, strokeWidth: 2 }} isAnimationActive={false} />
-              </ComposedChart>
-            </ResponsiveContainer>
-          </div>
+          <DashChartScroll axis={axis}>
+            <ComposedChart width={axis.width} height={220} data={data} margin={dashMargin()}>
+              <CartesianGrid stroke={line} vertical={false} />
+              {dashXAxis(axis)}
+              {dashYAxis({ allowDecimals: false })}
+              <Tooltip content={floatingTooltip(<FitnessTooltip />)} cursor={{ stroke: dim, strokeWidth: 1 }} />
+              <Line type="monotone" dataKey="ctl" name="Fitness (CTL)" stroke={cyan} strokeWidth={2.5} dot={false} activeDot={{ r: 4, stroke: panel, strokeWidth: 2 }} isAnimationActive={false} />
+              <Line type="monotone" dataKey="atl" name="Fatigue (ATL)" stroke={lavender} strokeWidth={1.5} dot={false} activeDot={{ r: 4, stroke: panel, strokeWidth: 2 }} isAnimationActive={false} />
+            </ComposedChart>
+          </DashChartScroll>
           <div style={{ fontSize: 11, color: dim, margin: "10px 4px 4px" }}>Form (fitness − fatigue)</div>
-          <div style={{ width: "100%", height: 110 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={data} margin={{ top: 4, right: 12, left: -14, bottom: 0 }} barCategoryGap={data.length > 120 ? 0 : "12%"}>
-                <CartesianGrid stroke={line} vertical={false} />
-                <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: line }} tickLine={false} interval={tickInterval} />
-                <YAxis tick={axisTick} axisLine={false} tickLine={false} allowDecimals={false} />
-                <Tooltip content={floatingTooltip(<FitnessTooltip />)} cursor={{ fill: line, opacity: 0.4 }} />
-                <ReferenceLine y={0} stroke={dim} />
-                <Bar dataKey="form" name="Form (TSB)" radius={[2, 2, 2, 2]} isAnimationActive={false}>
-                  {data.map((r, i) => <Cell key={i} fill={(formZone(r.form) || {}).color || line} />)}
-                </Bar>
-              </ComposedChart>
-            </ResponsiveContainer>
-          </div>
+          <DashChartScroll axis={axis}>
+            <ComposedChart width={axis.width} height={110} data={data} margin={dashMargin()} barCategoryGap={axis.pxPerDay < 6 ? 0 : "12%"}>
+              <CartesianGrid stroke={line} vertical={false} />
+              {dashXAxis(axis)}
+              {dashYAxis({ allowDecimals: false })}
+              <Tooltip content={floatingTooltip(<FitnessTooltip />)} cursor={{ fill: line, opacity: 0.4 }} />
+              <ReferenceLine y={0} stroke={dim} />
+              <Bar dataKey="form" name="Form (TSB)" radius={[2, 2, 2, 2]} isAnimationActive={false}>
+                {data.map((r, i) => <Cell key={i} fill={(formZone(r.form) || {}).color || line} />)}
+              </Bar>
+            </ComposedChart>
+          </DashChartScroll>
           <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: dim, margin: "8px 4px 0" }}>
             {FORM_ZONES.map((z) => (
               <span key={z.label} title={z.blurb} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -9805,7 +9946,7 @@ function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching
 // Manual entries (recovery-log) win; intervals.icu's wellness hrv / restingHR
 // fill the days with none. Daily readings are dots (filled = logged here,
 // hollow = intervals.icu) with a trailing 7-day average line, since single
-// readings swing a lot day to day. Shares the fitness card's window.
+// readings swing a lot day to day. Plotted on the dashboard's shared axis.
 const RECOVERY_SERIES = [
   { key: "hrv", label: "HRV", unit: "ms", color: mint, logKey: "hrv", intervalsKey: "hrv",
     note: "higher than your usual = better recovered" },
@@ -9813,15 +9954,9 @@ const RECOVERY_SERIES = [
     note: "lower than your usual = better recovered" },
 ];
 
-function buildRecoveryRows(log, intervalsDays, windowDays) {
+function buildRecoveryRows(log, intervalsDays, dates) {
   const byDate = {};
   for (const d of intervalsDays || []) byDate[d.date] = d;
-  const today = new Date();
-  const dates = [];
-  for (let i = windowDays - 1; i >= 0; i--) {
-    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
-    dates.push(toLocalISODate(d));
-  }
   const rows = dates.map((date) => {
     const row = { date, label: fmtCalDate(date) };
     for (const s of RECOVERY_SERIES) {
@@ -9848,6 +9983,7 @@ function RecoveryTooltip({ active, payload, bare, series }) {
   const r = payload[0]?.payload;
   if (!r) return null;
   const v = r[series.key], avg = r[`${series.key}Avg`];
+  if (v === null && avg === null) return null;
   return (
     <div style={bare
       ? { padding: "10px 12px 8px", fontFamily: mono, fontSize: 12, color: paper }
@@ -9864,16 +10000,13 @@ function RecoveryTooltip({ active, payload, bare, series }) {
   );
 }
 
-function RecoveryCard({ log, intervalsDays, window: windowDays, onWindowChange }) {
-  const rows = useMemo(() => buildRecoveryRows(log, intervalsDays, windowDays), [log, intervalsDays, windowDays]);
+function RecoveryCard({ log, intervalsDays, axis, viewDays }) {
+  const rows = useMemo(() => buildRecoveryRows(log, intervalsDays, axis.dates), [log, intervalsDays, axis.dates]);
   const anyEver = Object.keys(log).length > 0 || (intervalsDays || []).some((d) => d.hrv != null || d.restingHR != null);
   if (!anyEver) return null;
-  const tickInterval = Math.max(0, Math.ceil(rows.length / 8) - 1);
-  const axisTick = { fill: dim, fontSize: 11, fontFamily: mono };
-  const chip = (on) => on
-    ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink }
-    : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
-  const windowLabel = (FITNESS_WINDOWS.find((w) => w.days === windowDays) || {}).label || `${windowDays} d`;
+  const todayKey = toLocalISODate(new Date());
+  const viewLabel = (DASH_VIEWS.find((w) => w.days === viewDays) || {}).label || `${viewDays} d`;
+  const viewStart = addDaysKey(todayKey, -(viewDays - 1));
   const present = RECOVERY_SERIES.filter((s) => rows.some((r) => r[s.key] !== null));
   const anyIntervals = rows.some((r) => r.hrvSrc === "intervals" || r.rhrSrc === "intervals");
   // Filled dot = logged here, hollow = intervals.icu.
@@ -9881,46 +10014,38 @@ function RecoveryCard({ log, intervalsDays, window: windowDays, onWindowChange }
     const { cx, cy, payload, index } = props;
     if (cx == null || cy == null || payload[s.key] === null) return <g key={index} />;
     const manual = payload[`${s.key}Src`] === "manual";
-    return <circle key={index} cx={cx} cy={cy} r={3.5} fill={manual ? s.color : panel} stroke={s.color} strokeWidth={1.5} />;
+    const r = axis.pxPerDay < 5 ? 2 : 3.5;
+    return <circle key={index} cx={cx} cy={cy} r={r} fill={manual ? s.color : panel} stroke={s.color} strokeWidth={1.5} />;
   };
   return (
     <div className="card" style={{ padding: "20px 20px 12px" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
-        <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>HRV &amp; resting heart rate</div>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {FITNESS_WINDOWS.map((w) => (
-            <button key={w.days} onClick={() => onWindowChange(w.days)} style={chip(windowDays === w.days)}>{w.label}</button>
-          ))}
-        </div>
-      </div>
+      <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" }}>HRV &amp; resting heart rate</div>
       {!present.length && (
-        <div style={{ fontSize: 12.5, color: dim, padding: "16px 4px" }}>No HRV or resting heart rate in the last {windowLabel}. Log a reading in Log → Log HRV &amp; resting heart rate.</div>
+        <div style={{ fontSize: 12.5, color: dim, padding: "16px 4px" }}>No HRV or resting heart rate in this period. Log a reading in Log → Log HRV &amp; resting heart rate.</div>
       )}
       {present.map((s) => {
-        const vals = rows.map((r) => r[s.key]).filter((v) => v !== null);
-        const latestAvg = [...rows].reverse().find((r) => r[`${s.key}Avg`] !== null);
-        const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+        const recent = rows.filter((r) => r.date >= viewStart && r.date <= todayKey && r[s.key] !== null).map((r) => r[s.key]);
+        const latestAvg = [...rows].reverse().find((r) => r.date <= todayKey && r[`${s.key}Avg`] !== null);
+        const mean = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : null;
         return (
           <div key={s.key} style={{ marginBottom: 14 }}>
             <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 8, margin: "0 4px 6px" }}>
               <div style={{ fontSize: 12, color: paper, fontWeight: 600 }}>{s.label} <span style={{ color: dim, fontWeight: 400 }}>({s.unit}) · {s.note}</span></div>
               <div style={{ fontFamily: mono, fontSize: 12, color: dim }}>
                 {latestAvg && <>7-day avg <b style={{ color: paper }}>{fmt(latestAvg[`${s.key}Avg`], 0)}</b> · </>}
-                {windowLabel} avg <b style={{ color: paper }}>{fmt(mean, 0)}</b> <span>({vals.length} reading{vals.length === 1 ? "" : "s"})</span>
+                last {viewLabel} avg <b style={{ color: paper }}>{fmt(mean, 0)}</b> <span>({recent.length} reading{recent.length === 1 ? "" : "s"})</span>
               </div>
             </div>
-            <div style={{ width: "100%", height: 150 }}>
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={rows} margin={{ top: 6, right: 12, left: -14, bottom: 0 }}>
-                  <CartesianGrid stroke={line} vertical={false} />
-                  <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: line }} tickLine={false} interval={tickInterval} />
-                  <YAxis tick={axisTick} axisLine={false} tickLine={false} allowDecimals={false} domain={[(lo) => Math.floor(lo - 3), (hi) => Math.ceil(hi + 3)]} />
-                  <Tooltip content={floatingTooltip(<RecoveryTooltip series={s} />)} cursor={{ stroke: dim, strokeWidth: 1 }} />
-                  <Line dataKey={`${s.key}Avg`} name="7-day avg" type="monotone" stroke={s.color} strokeWidth={2} dot={false} activeDot={false} connectNulls isAnimationActive={false} />
-                  <Line dataKey={s.key} name={s.label} stroke="transparent" strokeWidth={0} dot={dotFor(s)} activeDot={{ r: 5, fill: s.color, stroke: panel, strokeWidth: 2 }} connectNulls={false} isAnimationActive={false} />
-                </ComposedChart>
-              </ResponsiveContainer>
-            </div>
+            <DashChartScroll axis={axis}>
+              <ComposedChart width={axis.width} height={150} data={rows} margin={dashMargin(false, 6)}>
+                <CartesianGrid stroke={line} vertical={false} />
+                {dashXAxis(axis)}
+                {dashYAxis({ allowDecimals: false, domain: [(lo) => Math.floor(lo - 3), (hi) => Math.ceil(hi + 3)] })}
+                <Tooltip content={floatingTooltip(<RecoveryTooltip series={s} />)} cursor={{ stroke: dim, strokeWidth: 1 }} />
+                <Line dataKey={`${s.key}Avg`} name="7-day avg" type="monotone" stroke={s.color} strokeWidth={2} dot={false} activeDot={false} connectNulls isAnimationActive={false} />
+                <Line dataKey={s.key} name={s.label} stroke="transparent" strokeWidth={0} dot={dotFor(s)} activeDot={{ r: 5, fill: s.color, stroke: panel, strokeWidth: 2 }} connectNulls={false} isAnimationActive={false} />
+              </ComposedChart>
+            </DashChartScroll>
           </div>
         );
       })}
@@ -9952,12 +10077,13 @@ function CustomTooltip({ active, payload, label, bare }) {
   // in from there too rather than making every other chart plot it as an
   // invisible series just to get it into the tooltip.
   const row = payload[0]?.payload;
+  if (row && row.blank) return null; // a dashboard axis date this chart has no data for
   const hasGapSeries = payload.some((p) => p.dataKey === "gap");
   return (
     <div style={bare
       ? { padding: "10px 12px 8px" }
       : { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12 }}>
-      <div style={{ color: dim, marginBottom: 6 }}>{label}</div>
+      <div style={{ color: dim, marginBottom: 6 }}>{row && row.label ? row.label : label}</div>
       {payload.map((p, i) => (
         // A series filled with panel2 (the Modeled TDEE bar) would be
         // invisible on the tooltip's own panel2 background — fall back to dim.
