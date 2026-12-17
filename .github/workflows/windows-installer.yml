@@ -55,7 +55,7 @@ jobs:
   build:
     name: Build and test the setup wizard
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -82,7 +82,8 @@ jobs:
           } elseif ($onMain -and ($env:EVENT -eq 'push' -or ($env:EVENT -eq 'workflow_dispatch' -and $env:PUBLISH_INPUT -eq 'true'))) {
             $v = (Get-Date).ToUniversalTime().ToString('yyyy.MM.dd') + ".$env:RUN_NUMBER"; $tag = "v$v"; $publish = $true
           } else {
-            $v = '0.0.0-dev.' + $env:SHA.Substring(0, 7); $tag = ''; $publish = $false
+            # Dev builds count as 0.0.1: older than any release, newer than the smoke test's old build.
+            $v = '0.0.1-dev.' + $env:SHA.Substring(0, 7); $tag = ''; $publish = $false
           }
           if ($v -notmatch '^[0-9A-Za-z.+-]+$') { throw "unexpected version '$v'" }
           "version=$v" >> $env:GITHUB_OUTPUT
@@ -108,17 +109,22 @@ jobs:
         run: |
           & $env:ISCC "/DAppVersion=$env:APP_VERSION" "/DStageDir=$PWD\build\windows" "/O$PWD\dist" windows\installer\FourthDiscipline.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          # An older build of the same files, only for the smoke test to update from.
+          & $env:ISCC "/DAppVersion=0.0.0-ci" "/DStageDir=$PWD\build\windows" "/O$PWD\dist-old" windows\installer\FourthDiscipline.iss | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed for the old test build ($LASTEXITCODE)" }
           $exe = Get-Item dist\FourthDiscipline-Setup.exe
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           "$hash  FourthDiscipline-Setup.exe" | Set-Content -NoNewline dist\FourthDiscipline-Setup.exe.sha256
           Write-Host ("{0} ({1:N1} MB), SHA-256 {2}" -f $exe.Name, ($exe.Length / 1MB), $hash)
 
-      - name: Smoke test (install, run, update, uninstall)
+      - name: Smoke test (install, run, one-click update, reinstall, uninstall)
         shell: pwsh
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
-        run: windows/ci/smoke-test.ps1 -Installer dist\FourthDiscipline-Setup.exe -Version $env:APP_VERSION
+        run: >-
+          windows/ci/smoke-test.ps1 -Installer dist\FourthDiscipline-Setup.exe -Version $env:APP_VERSION
+          -OldInstaller dist-old\FourthDiscipline-Setup.exe -OldVersion 0.0.0-ci
 
       - uses: actions/upload-artifact@v4
         with:

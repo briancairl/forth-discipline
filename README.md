@@ -33,8 +33,13 @@ page) and run it.
 - Connect Strava, intervals.icu and MacrosFirst in Setup → Connected Apps.
   For Strava, create your own API application with **localhost** as its
   Authorization Callback Domain.
-- **Updating**: run a newer `FourthDiscipline-Setup.exe`. It replaces the
-  app and keeps your data, sign-in and connections.
+- **Updating**: the app checks GitHub once a day and shows a banner when a
+  newer version is out. **Update now** downloads it, checks it against the
+  release's SHA-256, and installs it silently; the app restarts and the
+  page reloads on its own. Nothing installs without that click. The check
+  can be turned off, or run any time, in Setup → App update. Running a newer
+  `FourthDiscipline-Setup.exe` by hand works too. Either way the app is
+  replaced and your data, sign-in and connections are kept.
 - **Uninstalling** (Settings → Apps) asks whether to delete your data too;
   the default keeps it.
 - Logs: `%LOCALAPPDATA%\FourthDiscipline\data\logs\server.log`.
@@ -112,6 +117,12 @@ current checkout and recreates the container only if the image changed; your
 back to the compose file's `restart: unless-stopped` policy.
 
 ### Updating from the app
+
+The app also checks once a day whether `main` has commits this checkout
+doesn't, and shows a banner ("N new updates on main") that leads to the
+button below. Setup → **App update** shows the result, has **Check now**, and
+turns the daily check off. It only asks GitHub's public API; nothing from the
+app is sent.
 
 Setup → **App update** → **Update** pulls the latest `origin/main` and re-runs
 `docker compose up -d --build`, but only if `main` has moved since the last

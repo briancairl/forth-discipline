@@ -23,6 +23,12 @@ Data lives apart from the app, so reinstalling (updating) never touches it:
     launcher.py reset-password
                               set a new generated password (signs out every
                               device) and show it
+    launcher.py update        install the latest release, if newer: download
+                              its installer, check its SHA-256, run it silently
+                              (it stops the server, replaces the app, keeps the
+                              data and starts the server again). The app's
+                              "Update now" runs this; progress goes to
+                              caches\\update_progress.json.
 
 Stdlib only, and also runs on Linux/macOS so it can be tested anywhere.
 """
@@ -65,6 +71,19 @@ def log_path():
 
 def auth_path():
     return os.path.join(data_dir(), "secrets", "auth.json")
+
+
+def progress_path():
+    return os.path.join(data_dir(), "caches", "update_progress.json")
+
+
+def write_progress(**fields):
+    """What `update` is doing, for the app to show (the server reads it)."""
+    os.makedirs(os.path.dirname(progress_path()), exist_ok=True)
+    tmp = progress_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({**fields, "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
+    os.replace(tmp, progress_path())
 
 
 def app_modules():
@@ -184,6 +203,7 @@ def cmd_serve(_args):
 
     os.environ["EB_DATA_DIR"] = data_dir()
     os.environ.setdefault("EB_UPDATE_MODE", "windows")
+    os.environ["EB_LAUNCHER"] = os.path.abspath(__file__)  # the server runs `update` through it
     if app_version():
         os.environ["EB_APP_VERSION"] = app_version()
     app_modules()
@@ -318,18 +338,55 @@ def cmd_reset_password(_args):
     return 0
 
 
+def cmd_update(args):
+    """One-click update. Exits as soon as the installer is started: the
+    installer replaces this very Python, which Windows can't do while it runs."""
+    app_modules()
+    import updates
+    repo = os.environ.get("EB_UPDATE_REPO") or updates.DEFAULT_REPO
+    current = app_version() or "0"
+    write_progress(state="checking", current=current)
+    try:
+        release = updates.latest_release(repo)
+        if not updates.is_newer(release["version"], current):
+            write_progress(state="up-to-date", current=current, version=release["version"])
+            print(json.dumps({"updated": False, "current": current, "latest": release["version"]}))
+            return 0
+        write_progress(state="downloading", current=current, version=release["version"])
+        path = updates.download_installer(release, os.path.join(data_dir(), "updates"), repo)
+    except updates.UpdateError as e:
+        write_progress(state="failed", current=current, error=str(e))
+        print(json.dumps({"error": str(e)}))
+        return 1
+    if not WINDOWS or args.no_install:
+        write_progress(state="downloaded", current=current, version=release["version"], installer=path)
+        print(json.dumps({"downloaded": path, "version": release["version"]}))
+        return 0
+    write_progress(state="installing", current=current, version=release["version"], started=int(time.time()))
+    log = os.path.join(data_dir(), "logs", "update-install.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    subprocess.Popen([path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={log}"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     close_fds=True, cwd=data_dir(),
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+    print(json.dumps({"installing": release["version"], "installer": path}))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="launcher.py", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("open", "start", "stop", "status", "serve", "reset-password"):
         sub.add_parser(name)
+    up = sub.add_parser("update")
+    up.add_argument("--no-install", action="store_true", help="download and check it, but don't run it")
     ic = sub.add_parser("init-config")
     ic.add_argument("--port", type=int, default=8081)
     ic.add_argument("--network", action="store_true", help="let other devices on the network connect")
     args = ap.parse_args(argv)
     handler = {"open": cmd_open, "start": cmd_start, "stop": cmd_stop, "status": cmd_status,
                "serve": cmd_serve, "init-config": cmd_init_config,
-               "reset-password": cmd_reset_password}[args.cmd]
+               "reset-password": cmd_reset_password, "update": cmd_update}[args.cmd]
     return handler(args) or 0
 
 
