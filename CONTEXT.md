@@ -340,15 +340,19 @@ to Setup); it's decided once and never overrides a tab the user already opened.
 Weight-change rate, Fitness & fatigue (+ form) and HRV / resting HR all plot the same dates
 (`makeDashAxis`): from `max(view, rangeDays)` days back (or the first `dailyRows` row) through the last forward
 row, at the same px/day, with the same gutters (`DASH_Y_AXIS_W` left axis, `DASH_RIGHT_W` right axis or blank
-gutter, `dashMargin()`), and `scale="band"` on every x-axis (Recharts gives a ComposedChart without a Bar a point
-scale, half a day off the bar charts). So a day is at the same x in every chart; their scroll boxes
+gutter, `dashMargin()`), and Recharts' band x-scale in every chart: a line-only chart gets an empty, invisible
+`dashBandAnchor()` Bar, since Recharts gives a ComposedChart without a Bar a point scale (half a day off the bar
+charts). **Not** `scale="band"` on the XAxis: Recharts then offsets ticks, the hover cursor and the tooltip anchor by
+2px instead of half a day, so they sit on the boundary between days while bars and dots stay centred. So a day is at
+the same x in every chart; their scroll boxes
 (`DashChartScroll`) scroll together. The view (`DashViewBar`, sticky at the top of the dashboard: 1 wk / 1 mo /
 6 mo / 1 yr, `DASH_VIEWS`, `localStorage` `dashboard-view`, default 1 wk) is how many days fill the visible width
 (min 1 px/day). Changing it or resizing keeps the date at the centre (`anchorRef`; null = pinned to the newest
 day). Model-row charts (Target, gap, rate) only have `rangeDays` (+ forward) of data, padded with `blank` rows the
 tooltips skip, and the view bar says so when the view is longer; Body weight reads `weightLog` directly, so it
 covers the whole axis. Series animation is off on these charts (a re-layout would slide them across). Any new
-daily dashboard chart: `DashChartScroll` + `dashXAxis(axis)` + `dashYAxis()` + `dashMargin()`. The weekly Plan
+daily dashboard chart: `DashChartScroll` + `dashXAxis(axis)` + `dashYAxis()` + `dashMargin()` (+ `dashBandAnchor()`
+if it has no Bar) + `floatingTooltip(<X />, axis.pxPerDay / 2)`, so the tooltip stays clear of the whole hovered day. The weekly Plan
 projection is not on this axis. Order: Race Training panel, Plan projection (collapsible,
 `localStorage` `rt-projection-open`), banners, stat cards, view bar, Target, gap, Body weight, rate, Fitness,
 HRV, Daily breakdown.
@@ -468,7 +472,8 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
 - Chart tooltips go through `floatingTooltip(<X />)` (`FloatingTooltip`): rendered in a portal on
   `document.body`, fixed-positioned beside the hovered point and kept inside the viewport, so the charts'
   horizontal scroll boxes (`overflowY: hidden`) and cards never clip them (the Target stack-up is taller
-  than its chart). Wrap any new `<Tooltip content>` the same way.
+  than its chart). Wrap any new `<Tooltip content>` the same way. Optional second argument `clearance` (px):
+  extra room kept on each side of the hovered point (the dashboard passes half a day's width).
 - Pop-outs (`Modal`) are capped at the viewport height: title and sub-tabs (`toolbar` prop) stay fixed and
   only the body scrolls (table headers are sticky inside it).
   Deleting one occurrence of a recurring session ("Skip this day only") adds the date to the entry's
