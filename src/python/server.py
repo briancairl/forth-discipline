@@ -175,6 +175,7 @@ import calendar_export
 import google_calendar
 import connectors
 import auth
+import updates
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -199,7 +200,8 @@ SECRETS_DIR = os.path.join(DATA_DIR, "secrets")
 UPDATE_MODE = os.environ.get("EB_UPDATE_MODE") or "local"
 # Set by the Windows launcher (windows/launcher.py) to the installed release.
 APP_VERSION = os.environ.get("EB_APP_VERSION") or None
-RELEASES_URL = "https://github.com/briancairl/forth-discipline/releases/latest"
+UPDATE_REPO = os.environ.get("EB_UPDATE_REPO") or updates.DEFAULT_REPO
+RELEASES_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
 
 CONFIG_PATH = os.path.join(DATA_CONFIGS_DIR, "config.json")
 TOKENS_PATH = os.path.join(SECRETS_DIR, "tokens.json")
@@ -210,6 +212,11 @@ GOOGLE_TOKENS_PATH = os.path.join(SECRETS_DIR, "google_tokens.json")
 SCHEDULE_SOURCES_DIR = os.path.join(DATA_CONFIGS_DIR, "schedule_sources")
 TLS_CERT_PATH = os.path.join(DATA_CONFIGS_DIR, "tailscale.crt")
 TLS_KEY_PATH = os.path.join(DATA_CONFIGS_DIR, "tailscale.key")
+# Update check (updates.py; Windows: GitHub releases, a git checkout: main):
+#   GET  /api/update/status   mode, version, check (last result), autoCheck, progress
+#   POST /api/update/check    check now (at most every UPDATE_CHECK_MIN_GAP s)
+#   POST /api/update/settings {autoCheck}  the daily check (config: update_check)
+# On Windows, POST /api/update runs windows/launcher.py update (one-click).
 # In-app updates: POST /api/update drops UPDATE_REQUEST_PATH; on the host,
 # energy-balance-update.path (installed by install.sh) sees it and runs
 # update.sh, which pulls origin/main and re-runs docker compose if main moved,
@@ -217,6 +224,13 @@ TLS_KEY_PATH = os.path.join(DATA_CONFIGS_DIR, "tailscale.key")
 # itself — it runs inside the container being rebuilt.
 UPDATE_REQUEST_PATH = os.path.join(CACHES_DIR, "update_request.json")
 UPDATE_STATUS_PATH = os.path.join(CACHES_DIR, "update_status.json")
+# Update check (updates.py): the last result, and the Windows one-click
+# update's progress (written by windows/launcher.py `update`).
+UPDATE_CHECK_PATH = os.path.join(CACHES_DIR, "update_check.json")
+UPDATE_PROGRESS_PATH = os.path.join(CACHES_DIR, "update_progress.json")
+UPDATE_CHECK_INTERVAL = 24 * 3600
+UPDATE_CHECK_MIN_GAP = 30          # seconds between "Check now"s
+UPDATE_INSTALL_TIMEOUT = 15 * 60   # an install still "installing" after this failed
 
 STRAVA_API = "https://www.strava.com/api/v3"
 INTERVALS_API = "https://intervals.icu/api/v1"
@@ -1188,6 +1202,97 @@ def calendar_ics_for(settings, from_date=None, to_date=None):
     return calendar_export.to_ics(events), lo, hi
 
 
+def update_check_supported():
+    """Windows installs check GitHub releases; a git checkout (Docker via
+    install.sh, or server.py run directly) checks the repo's main. A remote
+    deploy is updated from the machine that deployed it."""
+    return UPDATE_MODE == "windows" or (UPDATE_MODE == "local" and updates.git_head(ROOT) is not None)
+
+
+def update_check_enabled():
+    return update_check_supported() and (load_json(CONFIG_PATH, {}) or {}).get("update_check") is not False
+
+
+_update_check_lock = threading.Lock()
+_update_check_last = 0.0
+
+
+def run_update_check():
+    """Asks GitHub whether there's something newer; saves and returns the
+    result. A failed check keeps the last good answer and adds the error."""
+    global _update_check_last
+    with _update_check_lock:
+        _update_check_last = time.time()
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        try:
+            if UPDATE_MODE == "windows":
+                result = updates.check_release(APP_VERSION or "0", UPDATE_REPO)
+            else:
+                result = updates.check_git(ROOT, UPDATE_REPO)
+            result["checkedAt"] = now
+        except updates.UpdateError as e:
+            result = {**(load_json(UPDATE_CHECK_PATH) or {}), "error": str(e), "errorAt": now}
+        save_json(UPDATE_CHECK_PATH, result)
+        if result.get("available"):
+            print(f"[update-check] a newer version is available: {result.get('latest')}")
+        return result
+
+
+def update_check_loop():
+    """Checks a minute after startup, then once a day while enabled."""
+    time.sleep(60)
+    while True:
+        if update_check_enabled():
+            last = load_json(UPDATE_CHECK_PATH) or {}
+            try:
+                age = time.time() - datetime.fromisoformat(last["checkedAt"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                age = None
+            # A Windows check is only valid for the version that made it.
+            stale = UPDATE_MODE == "windows" and last.get("current") != (APP_VERSION or "0")
+            if age is None or age >= UPDATE_CHECK_INTERVAL or stale:
+                run_update_check()
+        time.sleep(3600)
+
+
+def update_progress():
+    """The Windows one-click update's progress, settled once the server is
+    back: the new version running means it worked, and an install that never
+    came back failed."""
+    prog = load_json(UPDATE_PROGRESS_PATH) if os.path.exists(UPDATE_PROGRESS_PATH) else None
+    if not prog or prog.get("state") != "installing":
+        return prog
+    if APP_VERSION and not updates.is_newer(prog.get("version"), APP_VERSION):
+        prog = {**prog, "state": "updated"}
+        save_json(UPDATE_PROGRESS_PATH, prog)
+        try:  # the check that offered it is answered now
+            os.remove(UPDATE_CHECK_PATH)
+        except OSError:
+            pass
+    elif time.time() - int(prog.get("started") or 0) > UPDATE_INSTALL_TIMEOUT:
+        prog = {**prog, "state": "failed",
+                "error": "The installer didn't finish. Details: logs\\update-install.log in the data folder."}
+        save_json(UPDATE_PROGRESS_PATH, prog)
+    return prog
+
+
+def start_windows_update():
+    """Runs windows/launcher.py `update` detached: it downloads and checks the
+    installer and runs it silently; the installer stops this server and
+    starts the new version."""
+    launcher = os.environ.get("EB_LAUNCHER")
+    if not launcher or not os.path.exists(launcher):
+        raise RuntimeError("This install has no launcher to update it; run the latest installer instead.")
+    kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+              "close_fds": True, "cwd": os.path.dirname(launcher)}
+    if os.name == "nt":
+        kwargs["creationflags"] = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                                   | subprocess.CREATE_NO_WINDOW)
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen([sys.executable, launcher, "update"], **kwargs)
+
+
 def announce_setup_code(code):
     # deploy.sh reads the code from the "setup code: " line.
     print("  🔑 Login required — no account yet. Create it in the app: on this computer")
@@ -1653,6 +1758,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/update/status":
             request = load_json(UPDATE_REQUEST_PATH) if os.path.exists(UPDATE_REQUEST_PATH) else None
+            # Progress first: a finished update clears the check that offered it.
+            progress = update_progress() if UPDATE_MODE == "windows" else None
+            check = load_json(UPDATE_CHECK_PATH) if os.path.exists(UPDATE_CHECK_PATH) else None
+            if check and UPDATE_MODE == "windows" and check.get("current") != (APP_VERSION or "0"):
+                check = None  # made by another version (e.g. updated with the installer by hand)
             return self._send_json({
                 "mode": UPDATE_MODE,
                 "version": APP_VERSION,
@@ -1660,6 +1770,10 @@ class Handler(BaseHTTPRequestHandler):
                 "pending": request is not None,
                 "requested_at": (request or {}).get("requested_at"),
                 "status": load_json(UPDATE_STATUS_PATH),
+                "checkSupported": update_check_supported(),
+                "autoCheck": update_check_enabled(),
+                "check": check,
+                "progress": progress,
             })
 
         if path == "/api/strava/cache/status":
@@ -1966,11 +2080,42 @@ class Handler(BaseHTTPRequestHandler):
                 schedule_gcal_autosync()
             return self._send_json({"ok": True, "key": key})
 
+        if path == "/api/update/check":
+            if not update_check_supported():
+                return self._send_json({"error": "This install can't check for updates (it's updated with deploy.sh)."}, 409)
+            if time.time() - _update_check_last < UPDATE_CHECK_MIN_GAP:
+                return self._send_json({"check": load_json(UPDATE_CHECK_PATH), "throttled": True})
+            return self._send_json({"check": run_update_check()})
+
+        if path == "/api/update/settings":
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if not isinstance(body, dict) or not isinstance(body.get("autoCheck"), bool):
+                return self._send_json({"error": "'autoCheck' must be true or false"}, 400)
+            CONNECTOR_CTX.app_config.update({"update_check": body["autoCheck"]})
+            return self._send_json({"ok": True, "autoCheck": update_check_enabled()})
+
         if path == "/api/update":
             if UPDATE_MODE == "remote":
                 return self._send_json({"error": "This install is deployed from another machine — run deploy/deploy.sh there to update it."}, 409)
             if UPDATE_MODE == "windows":
-                return self._send_json({"error": f"To update, run the latest installer from {RELEASES_URL}"}, 409)
+                prog = update_progress() or {}
+                if prog.get("state") in ("checking", "downloading", "installing"):
+                    age = time.time() - datetime.fromisoformat(prog["time"].replace("Z", "+00:00")).timestamp()
+                    if age < UPDATE_INSTALL_TIMEOUT:
+                        return self._send_json({"error": "An update is already running."}, 409)
+                check = run_update_check()
+                if not check.get("available"):
+                    msg = check.get("error") or f"You already have the latest version ({APP_VERSION})."
+                    return self._send_json({"error": msg, "check": check}, 409)
+                try:
+                    start_windows_update()
+                except (RuntimeError, OSError) as e:
+                    return self._send_json({"error": str(e)}, 500)
+                print(f"[update] updating {APP_VERSION} -> {check.get('latest')}")
+                return self._send_json({"ok": True, "started": True, "version": check.get("latest")})
             requested_at = datetime.now().astimezone().isoformat(timespec="seconds")
             save_json(UPDATE_REQUEST_PATH, {"requested_at": requested_at})
             return self._send_json({"ok": True, "requested_at": requested_at})
@@ -2468,6 +2613,7 @@ def main():
     threading.Thread(target=schedule_sources_sync_loop, daemon=True).start()
     threading.Thread(target=gcal_daily_sync_loop, daemon=True).start()
     threading.Thread(target=race_training_auto_loop, daemon=True).start()
+    threading.Thread(target=update_check_loop, daemon=True).start()
     if get_google_config():
         print("  Google Calendar export configured (Setup → Calendar export).")
     n_sources = len(schedule_sync.discover_schedule_sources(SCHEDULE_SOURCES_DIR))

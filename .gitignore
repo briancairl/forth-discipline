@@ -22,3 +22,4 @@ backups/
 # Windows installer build output (windows/stage.py, ISCC)
 build/
 dist/
+dist-old/

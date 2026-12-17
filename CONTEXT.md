@@ -116,16 +116,38 @@ Releases are created with the workflow token, which doesn't trigger another run.
   (`PrepareToInstall`) and restart it if it was running. Silent install takes `/PORT= /NETWORK=`.
   Uninstall asks before deleting data (a silent uninstall keeps it). Keep the file ASCII-only (no BOM).
 - `windows/launcher.py` (stdlib; also runs on Linux for testing): `open` / `start` / `stop` / `status` /
-  `serve` / `init-config` / `reset-password`. `serve` sets `EB_DATA_DIR`, `EB_UPDATE_MODE=windows`, `EB_APP_VERSION`, logs to
+  `serve` / `init-config` / `reset-password` / `update`. `serve` sets `EB_DATA_DIR`, `EB_UPDATE_MODE=windows`, `EB_APP_VERSION`, logs to
   `data/logs/server.log` (pythonw has no console) and writes `server.pid`; `start` spawns it detached with
   `pythonw.exe` and waits for the port; `stop` kills the pid only after checking it's this install's
   pythonw (a stale pid can't kill another program). Dialogs only under pythonw, never under python.exe.
 - Server bits for it: `bind_address` in config.json (`get_bind_address()`), and `EB_UPDATE_MODE=windows`
-  (Update card links to the latest release; `/api/update` answers 409; `/api/update/status` has `version`).
+  (`/api/update/status` has `version`; `/api/update` is the one-click update below).
+- **Update check + one-click update** (`src/python/updates.py`, tests `test_updates.py` against a fake
+  GitHub). `update_check_loop` checks a minute after start, then daily while `update_check` (config, default
+  on) is true; "Check now" is `POST /api/update/check` (30 s apart at most). Windows compares
+  `EB_APP_VERSION` with the latest release's tag (`parse_version`: leading dotted numbers, so the
+  `vYYYY.MM.DD.N` tags compare numerically and a `0.0.1-dev.*` build is older than any release); a git
+  checkout (`local` mode with a `.git`) compares its HEAD, read from `.git` directly (no git in the Docker
+  image), with main via the compare API. `remote` (deploy.sh) installs don't check. The result is kept in
+  `caches/update_check.json`; on Windows one made by another version is ignored.
+  "Update now" (Windows) = `POST /api/update` → re-checks, then runs `launcher.py update` detached
+  (`EB_LAUNCHER`, set by `serve`): it downloads the release's `FourthDiscipline-Setup.exe` (only from
+  `https://github.com/<repo>/releases/download/`), checks it against the release's `.sha256`, starts it with
+  `/VERYSILENT` and **exits** (the installer replaces this very Python). The installer stops the server,
+  updates, and restarts it (`WasRunning`). Progress: `caches/update_progress.json`
+  (checking → downloading → installing; the new server marks `updated`, or `failed` after 15 min); installer
+  log `logs/update-install.log`. The page polls `/api/update/status` and reloads when `version` changes.
+  UI: `useAppUpdate()` in `App`, shared by `UpdateBanner` (all tabs; "Later" per version in localStorage)
+  and `UpdateCard`/`UpdateCheckSection`. `EB_UPDATE_REPO` / `EB_UPDATE_API` / `EB_UPDATE_DOWNLOAD_PREFIX`
+  point it at a test server. Trust: the installer is unsigned; the checksum proves an intact download, not
+  who made it, so whoever can publish a release can update installs. That's why nothing installs without
+  the click.
 - `windows/ci/smoke-test.ps1`: silent install, files/config/shortcuts, no account yet, signed out →
   redirect to /signin and 401 on the API, account created via `/api/auth/setup` with no code (and the code
   still required with a proxy header), reset-password + cookie sign-in (hash only, no plain text anywhere),
-  loopback only, update keeps data and account (and the session) and restarts the server, stop, uninstall
+  loopback only, **one-click update** from an older build (`0.0.0-ci`, built by the workflow) to this one via a
+  local stand-in for GitHub (`python -m http.server`), reinstall keeps data and account (and the session)
+  and restarts the server, stop, uninstall
   keeps data.
 
 ## Build process
@@ -750,6 +772,7 @@ looking for the longest valid-JSON prefix) — keep it around.
 | `public_base_url` | from the request | Base URL for OAuth redirect URIs (behind a reverse proxy) |
 | `port` | 8081 | Main HTTP port |
 | `bind_address` | `0.0.0.0` | Address the listeners bind to; `127.0.0.1` = only this computer (Windows wizard default) |
+| `update_check` | `true` | Check daily for a newer version (Windows: GitHub releases; a git checkout: main). Toggle in Setup → App update |
 | `access_username` / `access_password` | — | Pre-in-app-sign-in Basic Auth login; imported into `secrets/auth.json` once, then removed |
 | `intervals_api_key` / `intervals_athlete_id` | — | Pre-connector; imported into connections.json once, then ignored |
 | `tls_enabled` / `tls_hostname` / `tls_port` | false / auto-detect / `port+1` | Tailscale HTTPS |

@@ -1492,6 +1492,7 @@
   }
   function App() {
     const [tab, setTab] = useState(null);
+    const appUpdate = useAppUpdate();
     const [theme, setTheme] = useState(() => document.documentElement.dataset.theme === "light" ? "light" : "dark");
     const toggleTheme = useCallback(() => {
       setTheme((prev) => {
@@ -2538,7 +2539,10 @@
         style: { marginLeft: 6 }
       },
       /* @__PURE__ */ React.createElement(Icon, { path: theme === "dark" ? ICONS.sun : ICONS.moon, size: 14 })
-    )))), /* @__PURE__ */ React.createElement("div", { style: { padding: "20px clamp(12px, 4vw, 28px)", maxWidth: 1400, margin: "0 auto" } }, tab === "setup" && /* @__PURE__ */ React.createElement(
+    )))), /* @__PURE__ */ React.createElement("div", { style: { padding: "20px clamp(12px, 4vw, 28px)", maxWidth: 1400, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(UpdateBanner, { upd: appUpdate, onOpenUpdate: () => {
+      writePanelState("setup", { ...readPanelState("setup"), update: true });
+      setTab("setup");
+    } }), tab === "setup" && /* @__PURE__ */ React.createElement(
       SetupTab,
       {
         profile,
@@ -2579,7 +2583,8 @@
         connectorsInfo,
         connectResult,
         onDismissConnectResult: () => setConnectResult(null),
-        onConnectionsChanged
+        onConnectionsChanged,
+        appUpdate
       }
     ), tab === "import" && /* @__PURE__ */ React.createElement(
       ImportTab,
@@ -3028,7 +3033,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     )));
     return /* @__PURE__ */ React.createElement("div", { "data-connector": c.id, style: { border: `1px solid ${line}`, borderRadius: 6, padding: "14px 16px", background: panel2 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 8 } }, /* @__PURE__ */ React.createElement(Icon, { path: look.icon, size: 16, color: look.color }), " ", c.name), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.07em", color: dim, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px" } }, c.category), /* @__PURE__ */ React.createElement("span", { style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: statusColor, fontWeight: 600 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, background: statusColor } }), " ", statusText)), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginTop: 6, lineHeight: 1.5 } }, c.description), connected && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, marginTop: 12, flexWrap: "wrap", fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: mint }), /* @__PURE__ */ React.createElement("span", null, who ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Connected as ", /* @__PURE__ */ React.createElement("b", null, who)) : "Connected", /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, ` \xB7 ${CONNECTOR_METHOD_LABEL[st.method] || st.method}`, st.connectedAt ? ` \xB7 since ${new Date(st.connectedAt * 1e3).toLocaleDateString()}` : "")), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", style: { marginLeft: "auto", padding: "5px 12px", fontSize: 12 }, disabled: !!busy, onClick: disconnect }, busy === "disconnect" ? "Disconnecting\u2026" : "Disconnect")), st.problem && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, st.problem), !connected && connectControls, connected && (app == null ? void 0 : app.configured) && (showApp ? appSetupForm : /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 8 } }, app.summary, " \xB7 ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: () => setShowApp(true) }, "change"))), notice && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, notice), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), extra && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${line}` } }, extra));
   }
-  function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError, connectorsInfo, connectResult, onDismissConnectResult, onConnectionsChanged }) {
+  function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError, connectorsInfo, connectResult, onDismissConnectResult, onConnectionsChanged, appUpdate }) {
     var _a, _b, _c, _d;
     const set = (k) => (e) => setProfile((p) => ({ ...p, [k]: e.target.value }));
     const units = profile.units || "metric";
@@ -3272,7 +3277,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         title: "App update",
         icon: ICONS.download,
         keywords: "update upgrade git pull docker rebuild version",
-        content: /* @__PURE__ */ React.createElement(UpdateCard, null)
+        content: /* @__PURE__ */ React.createElement(UpdateCard, { upd: appUpdate })
       }
     ];
     return /* @__PURE__ */ React.createElement(PanelList, { storageKey: "setup", panels, placeholder: "Search setup (strava, protein, calendar\u2026)" });
@@ -3562,7 +3567,158 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       }
     ))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, marginTop: 14, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", type: "submit", disabled: !!busy || !pw.current || !pw.next }, busy === "password" ? "Saving\u2026" : "Change password"), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: dim, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: showPw, onChange: (e) => setShowPw(e.target.checked) }), " Show passwords")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 10, lineHeight: 1.5 } }, "Changing it signs out every other device. Forgot it? On the server, run", /* @__PURE__ */ React.createElement("code", null, " python3 src/python/server.py --reset-login"), " and create the account again from the sign-in page with the new setup code. Your data is kept.")), notice && /* @__PURE__ */ React.createElement(Banner, { kind: "success" }, notice), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error));
   }
-  function UpdateCard() {
+  const UPDATE_RECHECK_MS = 6 * 60 * 60 * 1e3;
+  const UPDATE_PHASE_TEXT = {
+    starting: "Starting the update\u2026",
+    checking: "Checking the latest release\u2026",
+    downloading: "Downloading the new version\u2026",
+    installing: "Installing. The app restarts by itself\u2026",
+    restarting: "Restarting\u2026"
+  };
+  function checkedAgo(iso) {
+    const t = Date.parse(iso || "");
+    if (!t) return "";
+    const mins = Math.round((Date.now() - t) / 6e4);
+    if (mins < 2) return "just now";
+    if (mins < 60) return `${mins} min ago`;
+    const hours = Math.round(mins / 60);
+    return hours < 48 ? `${hours} h ago` : new Date(t).toLocaleDateString();
+  }
+  function useAppUpdate() {
+    const [info, setInfo] = useState(null);
+    const [phase, setPhase] = useState(null);
+    const [error, setError] = useState(null);
+    const [checking, setChecking] = useState(false);
+    const started = useRef(null);
+    const refresh = useCallback(async () => {
+      try {
+        const res = await fetch("/api/update/status");
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        setInfo(data);
+        return data;
+      } catch {
+        return null;
+      }
+    }, []);
+    useEffect(() => {
+      refresh();
+      const id = setInterval(refresh, UPDATE_RECHECK_MS);
+      return () => clearInterval(id);
+    }, [refresh]);
+    useEffect(() => {
+      if (!phase) return;
+      const id = setInterval(async () => {
+        const data = await refresh();
+        if (!data) return setPhase("restarting");
+        const s = started.current;
+        if (s && data.version && data.version !== s.fromVersion) return window.location.reload();
+        const prog = data.progress;
+        if (!prog || !s || Date.parse(prog.time) < s.at - 5e3) return;
+        if (prog.state === "failed") {
+          setError(prog.error || "The update failed.");
+          setPhase(null);
+          started.current = null;
+        } else if (prog.state === "up-to-date") {
+          setPhase(null);
+          started.current = null;
+        } else if (UPDATE_PHASE_TEXT[prog.state]) setPhase(prog.state);
+      }, 2e3);
+      return () => clearInterval(id);
+    }, [phase, refresh]);
+    async function checkNow() {
+      setChecking(true);
+      setError(null);
+      try {
+        const res = await fetch("/api/update/check", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Couldn't check (${res.status}).`);
+        await refresh();
+      } catch (e) {
+        setError(e.message || "Couldn't check for updates.");
+      } finally {
+        setChecking(false);
+      }
+    }
+    async function updateNow() {
+      setError(null);
+      started.current = { at: Date.now(), fromVersion: info == null ? void 0 : info.version };
+      setPhase("starting");
+      try {
+        const res = await fetch("/api/update", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `The update didn't start (${res.status}).`);
+      } catch (e) {
+        setError(e.message || "The update didn't start.");
+        setPhase(null);
+        started.current = null;
+        refresh();
+      }
+    }
+    async function setAutoCheck(on) {
+      setError(null);
+      try {
+        const res = await fetch("/api/update/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ autoCheck: on })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Couldn't save (${res.status}).`);
+        await refresh();
+      } catch (e) {
+        setError(e.message || "Couldn't save the setting.");
+      }
+    }
+    return { info, phase, error, checking, checkNow, updateNow, setAutoCheck };
+  }
+  function UpdateBanner({ upd, onOpenUpdate }) {
+    const { info, phase, error } = upd;
+    const check = info == null ? void 0 : info.check;
+    const latest = check == null ? void 0 : check.latest;
+    const [dismissed, setDismissed] = useState(() => {
+      try {
+        return localStorage.getItem("update-dismissed");
+      } catch {
+        return null;
+      }
+    });
+    const show = phase || error || (check == null ? void 0 : check.available) && dismissed !== latest;
+    if (!show) return null;
+    const later = () => {
+      setDismissed(latest);
+      try {
+        localStorage.setItem("update-dismissed", latest || "");
+      } catch {
+      }
+    };
+    const windows = (info == null ? void 0 : info.mode) === "windows";
+    const btn = { padding: "6px 12px", fontSize: 12 };
+    return /* @__PURE__ */ React.createElement("div", { role: "status", style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 10,
+      flexWrap: "wrap",
+      marginBottom: 16,
+      padding: "10px 14px",
+      borderRadius: 6,
+      border: `1px solid ${error ? coral : cyan}`,
+      background: error ? "rgba(225,96,77,0.12)" : "rgba(79,209,217,0.08)",
+      fontSize: 13
+    } }, /* @__PURE__ */ React.createElement(Icon, { path: error ? ICONS.warn : ICONS.download, size: 15, color: error ? coral : cyan }), /* @__PURE__ */ React.createElement("span", { style: { flex: 1, minWidth: 220 } }, error ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Update: ", error) : phase ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, "Updating to ", latest, "."), " ", UPDATE_PHASE_TEXT[phase], " This page reloads when it's back.") : windows ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, "Fourth Discipline ", latest, " is available."), " You have ", info.version, ".") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, check.behindBy, " new update", check.behindBy === 1 ? "" : "s", " on main"), " since this install (", check.current, ").")), !phase && !error && windows && /* @__PURE__ */ React.createElement("button", { className: "btn-primary", style: btn, onClick: upd.updateNow }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.download, size: 12, color: ink }), " Update now"), !phase && !error && !windows && /* @__PURE__ */ React.createElement("button", { className: "btn-primary", style: btn, onClick: onOpenUpdate }, "Open App update"), !phase && !error && (check == null ? void 0 : check.url) && /* @__PURE__ */ React.createElement("a", { className: "btn-link", href: check.url, target: "_blank", rel: "noreferrer" }, "What's new"), !phase && !error && /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: later }, "Later"), error && /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: onOpenUpdate }, "Details"));
+  }
+  function UpdateCheckSection({ upd }) {
+    const { info, phase, checking } = upd;
+    if (!(info == null ? void 0 : info.checkSupported)) return null;
+    const check = info.check;
+    const windows = info.mode === "windows";
+    let line2;
+    if (!(check == null ? void 0 : check.checkedAt) && !(check == null ? void 0 : check.error)) line2 = "Not checked yet.";
+    else if (check.available) line2 = windows ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Version ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, check.latest), " is available.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, check.behindBy, " new update", check.behindBy === 1 ? "" : "s"), " on main since this install (", check.current, ").");
+    else if (check.checkedAt) line2 = windows ? "You have the latest version." : `Up to date with main (${check.current}).`;
+    return /* @__PURE__ */ React.createElement("div", { style: { marginBottom: 16 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, lineHeight: 1.6 } }, line2, " ", (check == null ? void 0 : check.url) && check.available && /* @__PURE__ */ React.createElement("a", { href: check.url, target: "_blank", rel: "noreferrer", style: { color: cyan } }, "What's new"), (check == null ? void 0 : check.checkedAt) && /* @__PURE__ */ React.createElement("span", { style: { color: dim, fontFamily: mono, fontSize: 11.5 } }, " \xB7 checked ", checkedAgo(check.checkedAt))), (check == null ? void 0 : check.error) && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: coral, marginTop: 4 } }, "Last check failed: ", check.error), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 } }, windows && (check == null ? void 0 : check.available) && /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: upd.updateNow, disabled: !!phase }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.download, size: 13, color: ink }), " ", phase ? "Updating\u2026" : "Update now"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: upd.checkNow, disabled: checking || !!phase }, checking ? "Checking\u2026" : "Check now")), phase && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginTop: 10 } }, UPDATE_PHASE_TEXT[phase], " This page reloads when it's back."), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 14, fontSize: 12.5, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: !!info.autoCheck, onChange: (e) => upd.setAutoCheck(e.target.checked) }), "Check for updates once a day"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4, marginLeft: 24, lineHeight: 1.5 } }, "Asks GitHub whether there's ", windows ? "a newer release" : "anything new on main", "; nothing from the app is sent.", windows ? " Updates only install when you click Update now." : ""), upd.error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, upd.error));
+  }
+  function UpdateCard({ upd }) {
     var _a, _b;
     const [info, setInfo] = useState(null);
     const [requesting, setRequesting] = useState(false);
@@ -3615,12 +3771,12 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const stale = waitingOnHost && (info == null ? void 0 : info.pending) && Date.now() - requestedAt > UPDATE_STALE_MS;
     const st = info == null ? void 0 : info.status;
     if ((info == null ? void 0 : info.mode) === "windows") {
-      return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, info.version ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Installed version ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, info.version), ". ") : null, "To update, download the latest ", /* @__PURE__ */ React.createElement("code", null, "FourthDiscipline-Setup.exe"), " from the", " ", /* @__PURE__ */ React.createElement("a", { href: info.releasesUrl, target: "_blank", rel: "noreferrer", style: { color: cyan } }, "releases page"), " ", "and run it. It replaces the app and keeps your data, login and connections.");
+      return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, info.version ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Installed version ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, info.version), ". ") : null, "Updating replaces the app and keeps your data, sign-in and connections."), /* @__PURE__ */ React.createElement(UpdateCheckSection, { upd }), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, lineHeight: 1.5 } }, "Or download ", /* @__PURE__ */ React.createElement("code", null, "FourthDiscipline-Setup.exe"), " from the", " ", /* @__PURE__ */ React.createElement("a", { href: info.releasesUrl, target: "_blank", rel: "noreferrer", style: { color: cyan } }, "releases page"), " and run it."));
     }
     if ((info == null ? void 0 : info.mode) === "remote") {
       return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, "This install was deployed from another machine. To update it, run", /* @__PURE__ */ React.createElement("code", null, " deploy/deploy.sh <user@this-host>"), " from that machine's checkout \u2014 only the app is replaced; this host's data (config, secrets, caches, logs) is kept.");
     }
-    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "Pulls the latest ", /* @__PURE__ */ React.createElement("code", null, "origin/main"), " and rebuilds/restarts the Docker container \u2014 only if main has moved since the last update. Runs on the host via the watcher ", /* @__PURE__ */ React.createElement("code", null, "install.sh"), " sets up (or run", /* @__PURE__ */ React.createElement("code", null, " ./update.sh"), " there by hand). The app is briefly unavailable while it restarts."), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: requestUpdate, disabled: busy }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.refresh, size: 13, color: ink }), " ", busy ? "Updating\u2026" : "Update"), stale ? /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, "No response from the host yet. The update watcher only exists on systemd hosts after running", /* @__PURE__ */ React.createElement("code", null, " ./install.sh"), " \u2014 otherwise run ", /* @__PURE__ */ React.createElement("code", null, "./update.sh"), " on the host.") : st && /* @__PURE__ */ React.createElement(Banner, { kind: st.state === "error" ? "error" : st.state === "running" ? "info" : "success" }, st.message, st.time && /* @__PURE__ */ React.createElement("span", { style: { color: dim, fontFamily: mono, fontSize: 11.5 } }, " \xB7 ", new Date(st.time).toLocaleString())), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error));
+    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(UpdateCheckSection, { upd }), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "Pulls the latest ", /* @__PURE__ */ React.createElement("code", null, "origin/main"), " and rebuilds/restarts the Docker container \u2014 only if main has moved since the last update. Runs on the host via the watcher ", /* @__PURE__ */ React.createElement("code", null, "install.sh"), " sets up (or run", /* @__PURE__ */ React.createElement("code", null, " ./update.sh"), " there by hand). The app is briefly unavailable while it restarts."), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: requestUpdate, disabled: busy }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.refresh, size: 13, color: ink }), " ", busy ? "Updating\u2026" : "Update"), stale ? /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, "No response from the host yet. The update watcher only exists on systemd hosts after running", /* @__PURE__ */ React.createElement("code", null, " ./install.sh"), " \u2014 otherwise run ", /* @__PURE__ */ React.createElement("code", null, "./update.sh"), " on the host.") : st && /* @__PURE__ */ React.createElement(Banner, { kind: st.state === "error" ? "error" : st.state === "running" ? "info" : "success" }, st.message, st.time && /* @__PURE__ */ React.createElement("span", { style: { color: dim, fontFamily: mono, fontSize: 11.5 } }, " \xB7 ", new Date(st.time).toLocaleString())), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error));
   }
   function recordGoalHistory(p, overrides) {
     const today = toLocalISODate(/* @__PURE__ */ new Date());

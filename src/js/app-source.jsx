@@ -1867,6 +1867,7 @@ function App() {
   // null until the startup checks below decide the landing tab: Dashboard
   // when everything is set up, Setup otherwise.
   const [tab, setTab] = useState(null);
+  const appUpdate = useAppUpdate();
   const [theme, setTheme] = useState(() => (document.documentElement.dataset.theme === "light" ? "light" : "dark"));
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -3263,6 +3264,10 @@ function App() {
       </div>
 
       <div style={{ padding: "20px clamp(12px, 4vw, 28px)", maxWidth: 1400, margin: "0 auto" }}>
+        <UpdateBanner upd={appUpdate} onOpenUpdate={() => {
+          writePanelState("setup", { ...readPanelState("setup"), update: true });
+          setTab("setup");
+        }} />
         {tab === "setup" && (
           <SetupTab profile={profile} setProfile={setProfile} bmr={bmr}
             lastFetched={lastFetched} stravaStatus={stravaStatus} stravaError={stravaError}
@@ -3281,7 +3286,8 @@ function App() {
             onSetMacrosfirstPushTargets={setMacrosfirstPushTargets} macrosfirstPushing={macrosfirstPushing}
             macrosfirstPushError={macrosfirstPushError}
             connectorsInfo={connectorsInfo} connectResult={connectResult}
-            onDismissConnectResult={() => setConnectResult(null)} onConnectionsChanged={onConnectionsChanged} />
+            onDismissConnectResult={() => setConnectResult(null)} onConnectionsChanged={onConnectionsChanged}
+            appUpdate={appUpdate} />
         )}
         {tab === "import" && (
           <ImportTab onFile={handleCSVFile} csvPreview={csvPreview} colMap={colMap} setColMap={setColMap}
@@ -3793,7 +3799,7 @@ function ConnectorCard({ c, onChanged, extra }) {
   );
 }
 
-function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError, connectorsInfo, connectResult, onDismissConnectResult, onConnectionsChanged }) {
+function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError, connectorsInfo, connectResult, onDismissConnectResult, onConnectionsChanged, appUpdate }) {
   const set = (k) => (e) => setProfile((p) => ({ ...p, [k]: e.target.value }));
   const units = profile.units || "metric";
   const [weightText, onWeightChange] = useUnitInput(profile.weightKg, units, kgToDisplay, displayToKg, 1);
@@ -4051,7 +4057,7 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
 
     { id: "update", title: "App update", icon: ICONS.download,
       keywords: "update upgrade git pull docker rebuild version",
-      content: <UpdateCard /> },
+      content: <UpdateCard upd={appUpdate} /> },
   ];
   return <PanelList storageKey="setup" panels={panels} placeholder="Search setup (strava, protein, calendar…)" />;
 }
@@ -4476,7 +4482,204 @@ function AccountCard() {
   );
 }
 
-function UpdateCard() {
+// ---------- checking for updates (src/python/updates.py) ----------
+// The server checks once a day (and on "Check now"): Windows installs against
+// the latest GitHub release, a git checkout against main. useAppUpdate is
+// shared by the app-wide banner and the App update card. On Windows,
+// "Update now" has the server run windows/launcher.py update: it downloads
+// and checks the installer and runs it silently; the installer restarts the
+// server, and this page reloads once the new version answers.
+const UPDATE_RECHECK_MS = 6 * 60 * 60 * 1000;
+const UPDATE_PHASE_TEXT = {
+  starting: "Starting the update…",
+  checking: "Checking the latest release…",
+  downloading: "Downloading the new version…",
+  installing: "Installing. The app restarts by itself…",
+  restarting: "Restarting…",
+};
+
+function checkedAgo(iso) {
+  const t = Date.parse(iso || "");
+  if (!t) return "";
+  const mins = Math.round((Date.now() - t) / 60000);
+  if (mins < 2) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  return hours < 48 ? `${hours} h ago` : new Date(t).toLocaleDateString();
+}
+
+function useAppUpdate() {
+  const [info, setInfo] = useState(null);
+  const [phase, setPhase] = useState(null);
+  const [error, setError] = useState(null);
+  const [checking, setChecking] = useState(false);
+  const started = useRef(null); // {at, fromVersion} while an update runs
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await fetch("/api/update/status");
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      setInfo(data);
+      return data;
+    } catch {
+      return null; // likely restarting mid-update
+    }
+  }, []);
+  useEffect(() => {
+    refresh();
+    const id = setInterval(refresh, UPDATE_RECHECK_MS);
+    return () => clearInterval(id);
+  }, [refresh]);
+
+  // While updating: follow the progress, and reload when the new version answers.
+  useEffect(() => {
+    if (!phase) return;
+    const id = setInterval(async () => {
+      const data = await refresh();
+      if (!data) return setPhase("restarting");
+      const s = started.current;
+      if (s && data.version && data.version !== s.fromVersion) return window.location.reload();
+      const prog = data.progress;
+      if (!prog || !s || Date.parse(prog.time) < s.at - 5000) return; // an older run's progress
+      if (prog.state === "failed") { setError(prog.error || "The update failed."); setPhase(null); started.current = null; }
+      else if (prog.state === "up-to-date") { setPhase(null); started.current = null; }
+      else if (UPDATE_PHASE_TEXT[prog.state]) setPhase(prog.state);
+    }, 2000);
+    return () => clearInterval(id);
+  }, [phase, refresh]);
+
+  async function checkNow() {
+    setChecking(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/update/check", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Couldn't check (${res.status}).`);
+      await refresh(); // a failed check shows as "Last check failed" in the card
+    } catch (e) {
+      setError(e.message || "Couldn't check for updates.");
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function updateNow() {
+    setError(null);
+    started.current = { at: Date.now(), fromVersion: info?.version };
+    setPhase("starting");
+    try {
+      const res = await fetch("/api/update", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `The update didn't start (${res.status}).`);
+    } catch (e) {
+      setError(e.message || "The update didn't start.");
+      setPhase(null);
+      started.current = null;
+      refresh();
+    }
+  }
+
+  async function setAutoCheck(on) {
+    setError(null);
+    try {
+      const res = await fetch("/api/update/settings", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ autoCheck: on }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Couldn't save (${res.status}).`);
+      await refresh();
+    } catch (e) {
+      setError(e.message || "Couldn't save the setting.");
+    }
+  }
+
+  return { info, phase, error, checking, checkNow, updateNow, setAutoCheck };
+}
+
+// Above every tab while something newer is available (until "Later" for
+// that version), and while a Windows update runs.
+function UpdateBanner({ upd, onOpenUpdate }) {
+  const { info, phase, error } = upd;
+  const check = info?.check;
+  const latest = check?.latest;
+  const [dismissed, setDismissed] = useState(() => { try { return localStorage.getItem("update-dismissed"); } catch { return null; } });
+  const show = phase || error || (check?.available && dismissed !== latest);
+  if (!show) return null;
+  const later = () => {
+    setDismissed(latest);
+    try { localStorage.setItem("update-dismissed", latest || ""); } catch { /* ignore */ }
+  };
+  const windows = info?.mode === "windows";
+  const btn = { padding: "6px 12px", fontSize: 12 };
+  return (
+    <div role="status" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 16,
+      padding: "10px 14px", borderRadius: 6, border: `1px solid ${error ? coral : cyan}`,
+      background: error ? "rgba(225,96,77,0.12)" : "rgba(79,209,217,0.08)", fontSize: 13 }}>
+      <Icon path={error ? ICONS.warn : ICONS.download} size={15} color={error ? coral : cyan} />
+      <span style={{ flex: 1, minWidth: 220 }}>
+        {error ? <>Update: {error}</>
+          : phase ? <><b>Updating to {latest}.</b> {UPDATE_PHASE_TEXT[phase]} This page reloads when it's back.</>
+          : windows ? <><b>Fourth Discipline {latest} is available.</b> You have {info.version}.</>
+          : <><b>{check.behindBy} new update{check.behindBy === 1 ? "" : "s"} on main</b> since this install ({check.current}).</>}
+      </span>
+      {!phase && !error && windows && (
+        <button className="btn-primary" style={btn} onClick={upd.updateNow}>
+          <Icon path={ICONS.download} size={12} color={ink} /> Update now
+        </button>
+      )}
+      {!phase && !error && !windows && <button className="btn-primary" style={btn} onClick={onOpenUpdate}>Open App update</button>}
+      {!phase && !error && check?.url && <a className="btn-link" href={check.url} target="_blank" rel="noreferrer">What's new</a>}
+      {!phase && !error && <button className="btn-link" onClick={later}>Later</button>}
+      {error && <button className="btn-link" onClick={onOpenUpdate}>Details</button>}
+    </div>
+  );
+}
+
+// The check's result, "Check now", and the daily-check setting, for the
+// App update card.
+function UpdateCheckSection({ upd }) {
+  const { info, phase, checking } = upd;
+  if (!info?.checkSupported) return null;
+  const check = info.check;
+  const windows = info.mode === "windows";
+  let line;
+  if (!check?.checkedAt && !check?.error) line = "Not checked yet.";
+  else if (check.available) line = windows ? <>Version <b style={{ color: paper }}>{check.latest}</b> is available.</>
+    : <><b style={{ color: paper }}>{check.behindBy} new update{check.behindBy === 1 ? "" : "s"}</b> on main since this install ({check.current}).</>;
+  else if (check.checkedAt) line = windows ? "You have the latest version." : `Up to date with main (${check.current}).`;
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+        {line}{" "}
+        {check?.url && check.available && <a href={check.url} target="_blank" rel="noreferrer" style={{ color: cyan }}>What's new</a>}
+        {check?.checkedAt && <span style={{ color: dim, fontFamily: mono, fontSize: 11.5 }}> · checked {checkedAgo(check.checkedAt)}</span>}
+      </div>
+      {check?.error && <div style={{ fontSize: 11.5, color: coral, marginTop: 4 }}>Last check failed: {check.error}</div>}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+        {windows && check?.available && (
+          <button className="btn-primary" onClick={upd.updateNow} disabled={!!phase}>
+            <Icon path={ICONS.download} size={13} color={ink} /> {phase ? "Updating…" : "Update now"}
+          </button>
+        )}
+        <button className="btn-ghost" onClick={upd.checkNow} disabled={checking || !!phase}>{checking ? "Checking…" : "Check now"}</button>
+      </div>
+      {phase && <div style={{ fontSize: 12.5, color: dim, marginTop: 10 }}>{UPDATE_PHASE_TEXT[phase]} This page reloads when it's back.</div>}
+      <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 14, fontSize: 12.5, cursor: "pointer" }}>
+        <input type="checkbox" checked={!!info.autoCheck} onChange={(e) => upd.setAutoCheck(e.target.checked)} />
+        Check for updates once a day
+      </label>
+      <div style={{ fontSize: 11, color: dim, marginTop: 4, marginLeft: 24, lineHeight: 1.5 }}>
+        Asks GitHub whether there's {windows ? "a newer release" : "anything new on main"}; nothing from the app is sent.
+        {windows ? " Updates only install when you click Update now." : ""}
+      </div>
+      {upd.error && <Banner kind="error">{upd.error}</Banner>}
+    </div>
+  );
+}
+
+// upd: the App's useAppUpdate(), shared with the banner.
+function UpdateCard({ upd }) {
   const [info, setInfo] = useState(null);
   const [requesting, setRequesting] = useState(false);
   const [error, setError] = useState(null);
@@ -4536,15 +4739,20 @@ function UpdateCard() {
   const st = info?.status;
   // Pushed from another machine by deploy/deploy.sh: no checkout or update
   // watcher here, so updates have to be started from that machine.
-  // Installed with the Windows setup wizard: updating = running the newer
-  // installer, which replaces the app and keeps the data.
+  // Installed with the Windows setup wizard: "Update now" (or running a
+  // newer installer by hand) replaces the app and keeps the data.
   if (info?.mode === "windows") {
     return (
-      <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.5 }}>
-        {info.version ? <>Installed version <b style={{ color: paper }}>{info.version}</b>. </> : null}
-        To update, download the latest <code>FourthDiscipline-Setup.exe</code> from the{" "}
-        <a href={info.releasesUrl} target="_blank" rel="noreferrer" style={{ color: cyan }}>releases page</a>{" "}
-        and run it. It replaces the app and keeps your data, login and connections.
+      <div>
+        <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
+          {info.version ? <>Installed version <b style={{ color: paper }}>{info.version}</b>. </> : null}
+          Updating replaces the app and keeps your data, sign-in and connections.
+        </div>
+        <UpdateCheckSection upd={upd} />
+        <div style={{ fontSize: 11.5, color: dim, lineHeight: 1.5 }}>
+          Or download <code>FourthDiscipline-Setup.exe</code> from the{" "}
+          <a href={info.releasesUrl} target="_blank" rel="noreferrer" style={{ color: cyan }}>releases page</a> and run it.
+        </div>
       </div>
     );
   }
@@ -4559,6 +4767,7 @@ function UpdateCard() {
   }
   return (
     <div>
+      <UpdateCheckSection upd={upd} />
       <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
         Pulls the latest <code>origin/main</code> and rebuilds/restarts the Docker container — only if main has
         moved since the last update. Runs on the host via the watcher <code>install.sh</code> sets up (or run
