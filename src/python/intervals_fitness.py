@@ -19,8 +19,15 @@ dict and a fetch function.
 import datetime
 
 FITNESS_LIVE_DAYS = 7
+# Bump when a cached point gains fields: a cache from another version is
+# dropped and re-imported on the next sync (2: HRV / resting HR added).
+FITNESS_CACHE_VERSION = 2
 FITNESS_MAX_DAYS = 730
 FITNESS_FIELDS = ("ctl", "atl", "rampRate", "ctlLoad", "atlLoad")
+# Recovery numbers on the same wellness records (from a watch/strap synced
+# to intervals.icu): the dashboard's HRV / resting HR chart uses them on days
+# the manual recovery log has nothing for.
+RECOVERY_FIELDS = ("hrv", "restingHR")
 
 
 def _num(v):
@@ -37,14 +44,15 @@ def wellness_date(w):
 
 
 def fitness_point(w):
-    """The cached subset of one wellness record, or None when it carries no
-    fitness numbers (a record holding only e.g. sleep or HRV)."""
+    """The cached subset of one wellness record, or None when it carries
+    neither fitness nor recovery numbers (a record holding only e.g. sleep)."""
     if not isinstance(w, dict):
         return None
-    p = {k: _num(w.get(k)) for k in FITNESS_FIELDS}
-    if p["ctl"] is None and p["atl"] is None:
+    p = {k: _num(w.get(k)) for k in FITNESS_FIELDS + RECOVERY_FIELDS}
+    p = {k: v for k, v in p.items() if v is not None}
+    if not any(k in p for k in ("ctl", "atl") + RECOVERY_FIELDS):
         return None
-    return {k: v for k, v in p.items() if v is not None}
+    return p
 
 
 def merge_wellness(cache, wellness, dates):
@@ -83,7 +91,7 @@ def dates_to_fetch(requested, cache, today, live=True, refresh=False, live_days=
     """Which of `requested` (sorted ISO dates) need a request to intervals.icu.
     refresh: all of them. live: also the last `live_days` days up to today,
     even if cached. Otherwise only dates never fetched."""
-    if refresh:
+    if refresh or cache.get("fitness_version") != FITNESS_CACHE_VERSION:
         return list(requested)
     by_date = cache.get("fitness_by_date", {})
     live_cutoff = (datetime.date.fromisoformat(today) - datetime.timedelta(days=live_days)).isoformat()
@@ -108,7 +116,13 @@ def sync_fitness(load_cache, update_cache, fetch_wellness, today, days, live=Tru
         wellness = fetch_wellness(min(todo), max(todo))
         # One request covers min..max, so every date in between is fresh too.
         span = date_range(min(todo), max(todo))
-        cache = update_cache(lambda c: merge_wellness(c, wellness, span))
+
+        def apply(c):
+            if c.get("fitness_version") != FITNESS_CACHE_VERSION:
+                c["fitness_by_date"] = {}
+                c["fitness_version"] = FITNESS_CACHE_VERSION
+            merge_wellness(c, wellness, span)
+        cache = update_cache(apply)
     else:
         cache = load_cache()
     return series_for(cache, requested), len(todo)
@@ -124,7 +138,7 @@ def series_for(cache, dates):
         ctl, atl = p.get("ctl"), p.get("atl")
         row = {"date": d, "ctl": ctl, "atl": atl,
                "form": round(ctl - atl, 2) if ctl is not None and atl is not None else None}
-        for k in ("rampRate", "ctlLoad", "atlLoad"):
+        for k in ("rampRate", "ctlLoad", "atlLoad") + RECOVERY_FIELDS:
             row[k] = p.get(k)
         out.append(row)
     return out

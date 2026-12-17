@@ -254,6 +254,24 @@
     if (!res.ok) throw new Error(data.error || `Save failed (${res.status}).`);
     return data.kg;
   }
+  async function apiSaveRecoveryDay(date, entry) {
+    var _a, _b;
+    const res = await fetchWithRetry(`/api/recovery/day?date=${date}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hrv: (_a = entry.hrv) != null ? _a : null, restingHr: (_b = entry.restingHr) != null ? _b : null })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Save failed (${res.status}).`);
+    return data.entry;
+  }
+  async function apiDeleteRecoveryDay(date) {
+    const res = await fetchWithRetry(`/api/recovery/day/delete?date=${date}`, { method: "POST" });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `Delete failed (${res.status}).`);
+    }
+  }
   async function apiDeleteWeightDay(date) {
     const res = await fetchWithRetry(`/api/weight/day/delete?date=${date}`, { method: "POST" });
     if (!res.ok) {
@@ -1537,6 +1555,7 @@
     const [loaded, setLoaded] = useState(false);
     const [nutrition, setNutrition] = useState({});
     const [weightLog, setWeightLog] = useState({});
+    const [recoveryLog, setRecoveryLog] = useState({});
     const [schedule, setSchedule] = useState([]);
     const [matchOverrides, setMatchOverrides] = useState({});
     const [kcalOverrides, setKcalOverrides] = useState({});
@@ -1578,7 +1597,7 @@
     }
     useEffect(() => {
       (async () => {
-        const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync] = await Promise.all([
+        const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync, recovery] = await Promise.all([
           storageGet("profile", null),
           storageGet("nutrition-log", {}),
           storageGet("weight-log", {}),
@@ -1587,10 +1606,12 @@
           storageGet("activity-kcal-overrides", {}),
           storageGet("intervals-cache", null),
           storageGet("strava-cache", null),
-          storageGet("macrosfirst-last-auto-sync", null)
+          storageGet("macrosfirst-last-auto-sync", null),
+          storageGet("recovery-log", {})
         ]);
         setNutrition(n);
         setWeightLog(w);
+        setRecoveryLog(recovery || {});
         setSchedule(sched.map((e) => e.activityType && !ACTIVITY_TYPES.includes(e.activityType) ? { ...e, activityType: "Other" } : e));
         setMatchOverrides(matchOv);
         setKcalOverrides(kcalOv || {});
@@ -1919,6 +1940,23 @@
     async function saveManualWeight(date, kg) {
       const savedKg = await apiSaveWeightDay(date, kg);
       setWeightLog((prev) => ({ ...prev, [date]: savedKg }));
+    }
+    async function saveRecoveryDay(date, entry) {
+      const saved = await apiSaveRecoveryDay(date, entry);
+      setRecoveryLog((prev) => {
+        const next = { ...prev };
+        if (saved) next[date] = saved;
+        else delete next[date];
+        return next;
+      });
+    }
+    async function deleteRecoveryDay(date) {
+      await apiDeleteRecoveryDay(date);
+      setRecoveryLog((prev) => {
+        const next = { ...prev };
+        delete next[date];
+        return next;
+      });
     }
     async function deleteWeightDay(date) {
       await apiDeleteWeightDay(date);
@@ -2633,6 +2671,9 @@
         weightLog,
         onSaveWeight: saveManualWeight,
         onDeleteWeight: deleteWeightDay,
+        recoveryLog,
+        onSaveRecovery: saveRecoveryDay,
+        onDeleteRecovery: deleteRecoveryDay,
         importError,
         importNotice,
         units,
@@ -2720,7 +2761,13 @@
           onWindowChange: setFitnessDays,
           fetching: fitnessFetching,
           error: fitnessError
-        } : null
+        } : null,
+        recovery: {
+          log: recoveryLog,
+          intervalsDays: intervalsStatus.configured ? fitness.days : [],
+          window: fitnessDays,
+          onWindowChange: setFitnessDays
+        }
       }
     )));
   }
@@ -4021,11 +4068,12 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       }
     ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "A training day whose predicted session calories are at or below this counts as light: the training-day floor still holds, but the trend's slow pull-down (when gaining faster than the goal) is let through instead of waiting for a rest day. Pre-load and race carb-load days never count as light."))));
   }
-  function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition, onSaveManualDay, onDeleteDay, weightLog, onSaveWeight, onDeleteWeight, importError, importNotice, units, stravaData, intervalsData, kcalOverrides }) {
+  function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition, onSaveManualDay, onDeleteDay, weightLog, onSaveWeight, onDeleteWeight, recoveryLog, onSaveRecovery, onDeleteRecovery, importError, importNotice, units, stravaData, intervalsData, kcalOverrides }) {
     const [dragOver, setDragOver] = useState(false);
     const [storedView, setStoredView] = useState(null);
     const dayCount = Object.keys(nutrition).length;
     const weightCount = Object.keys(weightLog).length;
+    const recoveryCount = Object.keys(recoveryLog).length;
     const trainingCount = stravaData.activities.length + intervalsData.activities.length;
     const panels = [
       {
@@ -4044,6 +4092,14 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         keywords: "weigh-in body weight scale",
         summary: weightCount ? `${weightCount} day${weightCount === 1 ? "" : "s"} logged` : null,
         content: /* @__PURE__ */ React.createElement(WeightEntryCard, { weightLog, onSave: onSaveWeight, units })
+      },
+      {
+        id: "recovery",
+        title: "Log HRV & resting heart rate",
+        icon: ICONS.plus,
+        keywords: "hrv heart rate variability resting hr rhr pulse recovery morning readiness",
+        summary: recoveryCount ? `${recoveryCount} day${recoveryCount === 1 ? "" : "s"} logged` : null,
+        content: /* @__PURE__ */ React.createElement(RecoveryEntryCard, { recoveryLog, onSave: onSaveRecovery })
       },
       {
         id: "csv",
@@ -4090,7 +4146,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       /* @__PURE__ */ React.createElement(Icon, { path: ICONS.database, size: 13, color: cyan }),
       " Stored data\u2026"
     );
-    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(PanelList, { storageKey: "log", panels, placeholder: "Search log (weight, csv, macros\u2026)", toolbar: storedButton }), storedView && /* @__PURE__ */ React.createElement(
+    return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(PanelList, { storageKey: "log", panels, placeholder: "Search log (weight, HRV, csv, macros\u2026)", toolbar: storedButton }), storedView && /* @__PURE__ */ React.createElement(
       Modal,
       {
         title: "Stored data",
@@ -4099,12 +4155,14 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         toolbar: /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 16, flexWrap: "wrap" } }, [
           ["nutrition", `Nutrition (${dayCount})`],
           ["training", `Training (${trainingCount})`],
-          ["weight", `Weight (${weightCount})`]
+          ["weight", `Weight (${weightCount})`],
+          ["recovery", `HRV & resting HR (${recoveryCount})`]
         ].map(([id, label]) => /* @__PURE__ */ React.createElement("button", { key: id, className: `subtab ${storedView === id ? "active" : ""}`, onClick: () => setStoredView(id) }, label)))
       },
       storedView === "nutrition" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: dayCount ? 16 : 0 } }, dayCount, " day", dayCount === 1 ? "" : "s", " of intake saved. Click the pencil to edit a day."), dayCount > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement(NutritionLogTable, { nutrition, onSave: onSaveManualDay, onDelete: onDeleteDay }))),
       storedView === "training" && /* @__PURE__ */ React.createElement(TrainingLogView, { stravaData, intervalsData, kcalOverrides }),
-      storedView === "weight" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: weightCount ? 16 : 0 } }, weightCount, " day", weightCount === 1 ? "" : "s", " of weight saved. Click the pencil to edit a day."), weightCount > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement(WeightLogTable, { weightLog, onSave: onSaveWeight, onDelete: onDeleteWeight, units })))
+      storedView === "weight" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: weightCount ? 16 : 0 } }, weightCount, " day", weightCount === 1 ? "" : "s", " of weight saved. Click the pencil to edit a day."), weightCount > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement(WeightLogTable, { weightLog, onSave: onSaveWeight, onDelete: onDeleteWeight, units }))),
+      storedView === "recovery" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: recoveryCount ? 16 : 0 } }, recoveryCount, " day", recoveryCount === 1 ? "" : "s", " of HRV / resting heart rate logged by hand. Click the pencil to edit a day."), recoveryCount > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement(RecoveryLogTable, { recoveryLog, onSave: onSaveRecovery, onDelete: onDeleteRecovery })))
     ));
   }
   function TrainingLogView({ stravaData, intervalsData, kcalOverrides }) {
@@ -4339,6 +4397,106 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       }
     }
     return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "Feeds directly into BMR and fueling targets for that day \u2014 body weight shifts across a training block, so this keeps demand and g/kg targets tracking you rather than a fixed Setup value."), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14, alignItems: "end" } }, /* @__PURE__ */ React.createElement(Field, { label: "Date" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: date, max: toISODate(/* @__PURE__ */ new Date()), onChange: (e) => setDate(e.target.value) })), /* @__PURE__ */ React.createElement(Field, { label: `Weight (${wUnit})` }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "0.1", value: text, onChange: (e) => onChange(e, setMetricKg), placeholder: units === "imperial" ? "154.0" : "70.0" }))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, marginTop: 16 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: handleSave, disabled: !text || status === "saving" }, status === "saving" ? "Saving\u2026" : weightLog[date] !== void 0 ? "Update this day" : "Save this day"), status === "saved" && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 5, fontSize: 12.5, color: mint } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 13, color: mint }), " Saved")), status === "error" && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, errorMsg, " ", /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", style: { padding: "2px 8px", marginLeft: 8 }, onClick: handleSave }, "Retry")));
+  }
+  const RECOVERY_INPUT_LIMITS = { hrv: [1, 300], restingHr: [20, 150] };
+  function parseRecoveryField(text, key) {
+    if (String(text).trim() === "") return null;
+    const v = parseFloat(text);
+    const [lo, hi] = RECOVERY_INPUT_LIMITS[key];
+    return Number.isFinite(v) && v >= lo && v <= hi ? v : void 0;
+  }
+  function RecoveryEntryCard({ recoveryLog, onSave }) {
+    const [date, setDate] = useState(() => toLocalISODate(/* @__PURE__ */ new Date()));
+    const [hrv, setHrv] = useState("");
+    const [rhr, setRhr] = useState("");
+    const [status, setStatus] = useState("idle");
+    const [errorMsg, setErrorMsg] = useState(null);
+    const dateRef = useRef(date);
+    useEffect(() => {
+      dateRef.current = date;
+      const fill = (e) => {
+        setHrv(e && e.hrv !== void 0 ? String(e.hrv) : "");
+        setRhr(e && e.restingHr !== void 0 ? String(e.restingHr) : "");
+      };
+      fill(recoveryLog[date]);
+      setStatus("idle");
+      setErrorMsg(null);
+      storageGet("recovery-log", null).then((fresh) => {
+        if (dateRef.current !== date || !fresh) return;
+        fill(fresh[date]);
+      });
+    }, [date]);
+    const hrvVal = parseRecoveryField(hrv, "hrv");
+    const rhrVal = parseRecoveryField(rhr, "restingHr");
+    const existing = recoveryLog[date];
+    const invalid = hrvVal === void 0 || rhrVal === void 0;
+    const empty = hrvVal === null && rhrVal === null;
+    async function handleSave() {
+      if (invalid || empty && !existing) return;
+      setStatus("saving");
+      setErrorMsg(null);
+      try {
+        await onSave(date, { hrv: hrvVal, restingHr: rhrVal });
+        setStatus("saved");
+        setTimeout(() => setStatus((s) => s === "saved" ? "idle" : s), 1500);
+      } catch (e) {
+        setStatus("error");
+        setErrorMsg(e.message || "Save failed \u2014 check the local server connection and retry.");
+      }
+    }
+    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "Morning readings, ideally taken the same way each day (on waking, before getting up). Either field can be left blank. Plotted on the Dashboard next to fitness and fatigue; on days you don't log, intervals.icu's own HRV / resting HR (from a synced watch or strap) are shown instead when it has them."), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14, alignItems: "end" } }, /* @__PURE__ */ React.createElement(Field, { label: "Date" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: date, max: toLocalISODate(/* @__PURE__ */ new Date()), onChange: (e) => setDate(e.target.value) })), /* @__PURE__ */ React.createElement(Field, { label: "HRV (rMSSD, ms)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "1", max: "300", step: "1", value: hrv, onChange: (e) => setHrv(e.target.value), placeholder: "65" })), /* @__PURE__ */ React.createElement(Field, { label: "Resting HR (bpm)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "20", max: "150", step: "1", value: rhr, onChange: (e) => setRhr(e.target.value), placeholder: "48" }))), invalid && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: coral, marginTop: 10 } }, hrvVal === void 0 ? "HRV should be between 1 and 300 ms. " : "", rhrVal === void 0 ? "Resting HR should be between 20 and 150 bpm." : ""), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, marginTop: 16 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: handleSave, disabled: invalid || empty && !existing || status === "saving" }, status === "saving" ? "Saving\u2026" : existing ? empty ? "Clear this day" : "Update this day" : "Save this day"), status === "saved" && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 5, fontSize: 12.5, color: mint } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 13, color: mint }), " Saved")), status === "error" && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, errorMsg, " ", /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", style: { padding: "2px 8px", marginLeft: 8 }, onClick: handleSave }, "Retry")));
+  }
+  function RecoveryLogTable({ recoveryLog, onSave, onDelete }) {
+    const [editingDate, setEditingDate] = useState(null);
+    const [draft, setDraft] = useState({ hrv: "", rhr: "" });
+    const [status, setStatus] = useState("idle");
+    const [errorMsg, setErrorMsg] = useState(null);
+    const dates = Object.keys(recoveryLog).sort().reverse();
+    const show = (v) => v === void 0 || v === null ? "\u2014" : fmt(v, 0);
+    function startEdit(date) {
+      const e = recoveryLog[date] || {};
+      setEditingDate(date);
+      setStatus("idle");
+      setErrorMsg(null);
+      setDraft({ hrv: e.hrv !== void 0 ? String(e.hrv) : "", rhr: e.restingHr !== void 0 ? String(e.restingHr) : "" });
+    }
+    async function commitEdit(date) {
+      const hrv = parseRecoveryField(draft.hrv, "hrv");
+      const restingHr = parseRecoveryField(draft.rhr, "restingHr");
+      if (hrv === void 0 || restingHr === void 0) {
+        setStatus("error");
+        setErrorMsg("HRV should be 1\u2013300 ms and resting HR 20\u2013150 bpm (leave a field blank to clear it).");
+        return;
+      }
+      setStatus("saving");
+      setErrorMsg(null);
+      try {
+        await onSave(date, { hrv, restingHr });
+        setEditingDate(null);
+        setStatus("idle");
+      } catch (e) {
+        setStatus("error");
+        setErrorMsg(e.message || "Save failed \u2014 check the local server connection and retry.");
+      }
+    }
+    const cellInput = (key) => /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        style: { padding: "4px 6px", textAlign: "right", width: 80 },
+        type: "number",
+        step: "1",
+        value: draft[key],
+        onChange: (ev) => setDraft((d) => ({ ...d, [key]: ev.target.value }))
+      }
+    );
+    return /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Date"), /* @__PURE__ */ React.createElement("th", null, "HRV (ms)"), /* @__PURE__ */ React.createElement("th", null, "Resting HR (bpm)"), /* @__PURE__ */ React.createElement("th", null))), /* @__PURE__ */ React.createElement("tbody", null, dates.map((date) => {
+      const e = recoveryLog[date] || {};
+      const editing = editingDate === date;
+      return /* @__PURE__ */ React.createElement(React.Fragment, { key: date }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", null, date), editing ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("td", null, cellInput("hrv")), /* @__PURE__ */ React.createElement("td", null, cellInput("rhr")), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", style: { padding: "4px 10px", marginRight: 6 }, onClick: () => commitEdit(date), disabled: status === "saving" }, status === "saving" ? "Saving\u2026" : "Save"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", style: { padding: "4px 10px" }, onClick: () => setEditingDate(null), disabled: status === "saving" }, "Cancel"))) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("td", null, show(e.hrv)), /* @__PURE__ */ React.createElement("td", null, show(e.restingHr)), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("button", { title: "Edit", onClick: () => startEdit(date), style: { background: "none", border: "none", cursor: "pointer", padding: 4, color: dim } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 13, color: dim })), /* @__PURE__ */ React.createElement("button", { title: "Delete", onClick: () => {
+        if (confirm(`Delete HRV / resting HR for ${date}?`)) onDelete(date);
+      }, style: { background: "none", border: "none", cursor: "pointer", padding: 4, color: dim } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral }))))), editing && status === "error" && /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { colSpan: 4, style: { padding: 0 } }, /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, errorMsg))));
+    })));
   }
   function WeightLogTable({ weightLog, onSave, onDelete, units }) {
     const [editingDate, setEditingDate] = useState(null);
@@ -6671,7 +6829,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       running ? "Syncing\u2026" : "Sync now"
     ), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11.5, fontFamily: mono, color: dim } }, connected.map((s) => /* @__PURE__ */ React.createElement("span", { key: s.name, style: { display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: s.error ? ICONS.warn : ICONS.check, size: 11, color: s.error ? coral : mint }), s.name, " \xB7 ", fmtTime(s.lastSynced)))), !running && finishedAt && errors.length === 0 && connected.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: mint, display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 12, color: mint }), " Synced"), missing.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim, marginLeft: "auto" } }, "Not connected: ", missing.map((s) => s.name).join(", "), " \xB7", " ", /* @__PURE__ */ React.createElement("button", { onClick: onOpenSetup, style: { background: "none", border: "none", padding: 0, color: cyan, cursor: "pointer", fontSize: 11.5 } }, "Setup"))), errors.map((s) => /* @__PURE__ */ React.createElement(Banner, { key: s.name, kind: "error" }, s.name, ": ", s.error)));
   }
-  function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate, fitness }) {
+  function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate, fitness, recovery }) {
     var _a;
     const wUnit = weightUnitLabel(units);
     const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
@@ -6755,7 +6913,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           style: showFuelingRef ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: amber, color: ink } : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim }
         },
         "Fueling ref"
-      ))), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 280, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), (visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "grams", orientation: "right", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, label: { value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 } }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(TargetStackTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "demand", name: "Modeled TDEE (kcal)", fill: panel2, stroke: line, strokeWidth: 1, radius: [2, 2, 0, 0] }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "target", name: "Target (kcal)", stroke: cyan, strokeWidth: 2, dot: false, strokeDasharray: goalParams.sign !== 0 ? "5 3" : void 0, connectNulls: true }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "intake", name: "Intake (kcal)", stroke: amber, strokeWidth: 2.2, dot: { r: 2.5, fill: amber }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbs", name: "Carbs actual (g)", stroke: mint, strokeWidth: 2, dot: { r: 2, fill: mint }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbTargetG", name: "Carbs target (g)", stroke: mint, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "protein", name: "Protein actual (g)", stroke: lavender, strokeWidth: 2, dot: { r: 2, fill: lavender }, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "proteinTargetG", name: "Protein target (g)", stroke: lavender, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fat", name: "Fat actual (g)", stroke: gold, strokeWidth: 2, dot: { r: 2, fill: gold }, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fatTargetG", name: "Fat target (g)", stroke: gold, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true })))), showFuelingRef && /* @__PURE__ */ React.createElement(FuelingReferencePanel, { fuelingByTier, recreational: recreationalCarbs })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" } }, "Daily gap (intake \u2212 target)"), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 200, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(CustomTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "gap", name: "Gap (kcal)", radius: [2, 2, 2, 2] }, rows.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint }))))))), fitness && /* @__PURE__ */ React.createElement(FitnessFatigueCard, { ...fitness }), (rtProjection || rtProjectionError) && /* @__PURE__ */ React.createElement(RaceTrainingProjection, { projection: rtProjection, error: rtProjectionError }), hasWeight && /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Body weight"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["actual", "Actual", dim], ["rollingAvg", "7-day avg", cyan], ...targetWeightKg !== null ? [["target", "Target", gold]] : []].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
+      ))), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 280, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), (visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "grams", orientation: "right", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, label: { value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 } }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(TargetStackTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "demand", name: "Modeled TDEE (kcal)", fill: panel2, stroke: line, strokeWidth: 1, radius: [2, 2, 0, 0] }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "target", name: "Target (kcal)", stroke: cyan, strokeWidth: 2, dot: false, strokeDasharray: goalParams.sign !== 0 ? "5 3" : void 0, connectNulls: true }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "intake", name: "Intake (kcal)", stroke: amber, strokeWidth: 2.2, dot: { r: 2.5, fill: amber }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbs", name: "Carbs actual (g)", stroke: mint, strokeWidth: 2, dot: { r: 2, fill: mint }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbTargetG", name: "Carbs target (g)", stroke: mint, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "protein", name: "Protein actual (g)", stroke: lavender, strokeWidth: 2, dot: { r: 2, fill: lavender }, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "proteinTargetG", name: "Protein target (g)", stroke: lavender, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fat", name: "Fat actual (g)", stroke: gold, strokeWidth: 2, dot: { r: 2, fill: gold }, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fatTargetG", name: "Fat target (g)", stroke: gold, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true })))), showFuelingRef && /* @__PURE__ */ React.createElement(FuelingReferencePanel, { fuelingByTier, recreational: recreationalCarbs })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" } }, "Daily gap (intake \u2212 target)"), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 200, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(CustomTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "gap", name: "Gap (kcal)", radius: [2, 2, 2, 2] }, rows.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint }))))))), fitness && /* @__PURE__ */ React.createElement(FitnessFatigueCard, { ...fitness }), recovery && /* @__PURE__ */ React.createElement(RecoveryCard, { ...recovery }), (rtProjection || rtProjectionError) && /* @__PURE__ */ React.createElement(RaceTrainingProjection, { projection: rtProjection, error: rtProjectionError }), hasWeight && /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Body weight"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["actual", "Actual", dim], ["rollingAvg", "7-day avg", cyan], ...targetWeightKg !== null ? [["target", "Target", gold]] : []].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
         "button",
         {
           key,
@@ -6912,7 +7070,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     return /* @__PURE__ */ React.createElement("div", { style: bare ? { padding: "10px 12px 8px", fontFamily: mono, fontSize: 12, color: paper } : { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper } }, /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginBottom: 6 } }, fmtCalDate(r.date)), row("Fitness (CTL)", r.ctl, cyan), row("Fatigue (ATL)", r.atl, lavender), row("Form (TSB)", r.form, zone && zone.color), zone && /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 2, textAlign: "right" } }, zone.label), r.rampRate !== null && r.rampRate !== void 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}`, color: dim } }, row("Ramp rate", r.rampRate, null)));
   }
   function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching, error }) {
-    const data = useMemo(() => days.map((d) => ({ ...d, label: fmtCalDate(d.date) })), [days]);
+    const data = useMemo(() => days.filter((d) => d.ctl !== null && d.ctl !== void 0 && d.atl !== null && d.atl !== void 0).map((d) => ({ ...d, label: fmtCalDate(d.date) })), [days]);
     const latest = data.length ? data[data.length - 1] : null;
     const latestZone = latest ? formZone(latest.form) : null;
     const tickInterval = Math.max(0, Math.ceil(data.length / 8) - 1);
@@ -6920,6 +7078,85 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const chip = (on) => on ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink } : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
     const legendSwatch = (color, thin) => /* @__PURE__ */ React.createElement("span", { style: { width: 14, height: 0, borderTop: `${thin ? 2 : 3}px solid ${color}`, display: "inline-block" } });
     return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 12px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 6, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "baseline", gap: 8 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Fitness & fatigue"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim } }, "from intervals.icu", fetching ? " \xB7 updating\u2026" : "")), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, FITNESS_WINDOWS.map((w) => /* @__PURE__ */ React.createElement("button", { key: w.days, onClick: () => onWindowChange(w.days), style: chip(windowDays === w.days) }, w.label)))), latest && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 18, flexWrap: "wrap", fontFamily: mono, fontSize: 12, color: dim, margin: "0 4px 12px" } }, /* @__PURE__ */ React.createElement("span", null, legendSwatch(cyan), " Fitness ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(latest.ctl, 0))), /* @__PURE__ */ React.createElement("span", null, legendSwatch(lavender, true), " Fatigue ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(latest.atl, 0))), /* @__PURE__ */ React.createElement("span", null, "Form ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, latest.form !== null ? `${latest.form >= 0 ? "+" : ""}${fmt(latest.form, 0)}` : "\u2014"), latestZone && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 ", /* @__PURE__ */ React.createElement("span", { style: { color: latestZone.color } }, "\u25A0"), " ", latestZone.label)), latest.date !== toLocalISODate(/* @__PURE__ */ new Date()) && /* @__PURE__ */ React.createElement("span", null, "as of ", fmtCalDate(latest.date))), error && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "flex-start", fontSize: 12, color: coral, margin: "0 4px 10px" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 14, color: coral }), " ", /* @__PURE__ */ React.createElement("span", null, error)), !data.length ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, padding: "24px 4px" } }, fetching ? "Importing fitness and fatigue from intervals.icu\u2026" : error ? null : "intervals.icu has no fitness data for this period yet.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { width: "100%", height: 220 } }, /* @__PURE__ */ React.createElement(ResponsiveContainer, { width: "100%", height: "100%" }, /* @__PURE__ */ React.createElement(ComposedChart, { data, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: axisTick, axisLine: { stroke: line }, tickLine: false, interval: tickInterval }), /* @__PURE__ */ React.createElement(YAxis, { tick: axisTick, axisLine: false, tickLine: false, allowDecimals: false }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(FitnessTooltip, null)), cursor: { stroke: dim, strokeWidth: 1 } }), /* @__PURE__ */ React.createElement(Line, { type: "monotone", dataKey: "ctl", name: "Fitness (CTL)", stroke: cyan, strokeWidth: 2.5, dot: false, activeDot: { r: 4, stroke: panel, strokeWidth: 2 }, isAnimationActive: false }), /* @__PURE__ */ React.createElement(Line, { type: "monotone", dataKey: "atl", name: "Fatigue (ATL)", stroke: lavender, strokeWidth: 1.5, dot: false, activeDot: { r: 4, stroke: panel, strokeWidth: 2 }, isAnimationActive: false })))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, margin: "10px 4px 4px" } }, "Form (fitness \u2212 fatigue)"), /* @__PURE__ */ React.createElement("div", { style: { width: "100%", height: 110 } }, /* @__PURE__ */ React.createElement(ResponsiveContainer, { width: "100%", height: "100%" }, /* @__PURE__ */ React.createElement(ComposedChart, { data, margin: { top: 4, right: 12, left: -14, bottom: 0 }, barCategoryGap: data.length > 120 ? 0 : "12%" }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: axisTick, axisLine: { stroke: line }, tickLine: false, interval: tickInterval }), /* @__PURE__ */ React.createElement(YAxis, { tick: axisTick, axisLine: false, tickLine: false, allowDecimals: false }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(FitnessTooltip, null)), cursor: { fill: line, opacity: 0.4 } }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "form", name: "Form (TSB)", radius: [2, 2, 2, 2], isAnimationActive: false }, data.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: (formZone(r.form) || {}).color || line })))))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: dim, margin: "8px 4px 0" } }, FORM_ZONES.map((z) => /* @__PURE__ */ React.createElement("span", { key: z.label, title: z.blurb, style: { display: "inline-flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: z.color, display: "inline-block" } }), z.label, " ", /* @__PURE__ */ React.createElement("span", { style: { opacity: 0.75 } }, z.min === -Infinity ? "< \u221230" : z.min === 25 ? "> 25" : `${z.min} to ${FORM_ZONES[FORM_ZONES.indexOf(z) - 1].min}`))))));
+  }
+  const RECOVERY_SERIES = [
+    {
+      key: "hrv",
+      label: "HRV",
+      unit: "ms",
+      color: mint,
+      logKey: "hrv",
+      intervalsKey: "hrv",
+      note: "higher than your usual = better recovered"
+    },
+    {
+      key: "rhr",
+      label: "Resting heart rate",
+      unit: "bpm",
+      color: gold,
+      logKey: "restingHr",
+      intervalsKey: "restingHR",
+      note: "lower than your usual = better recovered"
+    }
+  ];
+  function buildRecoveryRows(log, intervalsDays, windowDays) {
+    const byDate = {};
+    for (const d of intervalsDays || []) byDate[d.date] = d;
+    const today = /* @__PURE__ */ new Date();
+    const dates = [];
+    for (let i = windowDays - 1; i >= 0; i--) {
+      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+      dates.push(toLocalISODate(d));
+    }
+    const rows = dates.map((date) => {
+      const row = { date, label: fmtCalDate(date) };
+      for (const s of RECOVERY_SERIES) {
+        const manual = log[date] && log[date][s.logKey];
+        const fromIntervals = byDate[date] && byDate[date][s.intervalsKey];
+        const v = manual !== void 0 && manual !== null ? manual : fromIntervals !== void 0 && fromIntervals !== null ? fromIntervals : null;
+        row[s.key] = v;
+        row[`${s.key}Src`] = v === null ? null : manual !== void 0 && manual !== null ? "manual" : "intervals";
+      }
+      return row;
+    });
+    rows.forEach((r, i) => {
+      for (const s of RECOVERY_SERIES) {
+        const vals = rows.slice(Math.max(0, i - 6), i + 1).map((x) => x[s.key]).filter((v) => v !== null);
+        r[`${s.key}Avg`] = vals.length >= 2 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+      }
+    });
+    return rows;
+  }
+  function RecoveryTooltip({ active, payload, bare, series }) {
+    var _a;
+    if (!active || !payload || !payload.length) return null;
+    const r = (_a = payload[0]) == null ? void 0 : _a.payload;
+    if (!r) return null;
+    const v = r[series.key], avg = r[`${series.key}Avg`];
+    return /* @__PURE__ */ React.createElement("div", { style: bare ? { padding: "10px 12px 8px", fontFamily: mono, fontSize: 12, color: paper } : { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper } }, /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginBottom: 6 } }, fmtCalDate(r.date)), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", gap: 16 } }, /* @__PURE__ */ React.createElement("span", null, series.label), /* @__PURE__ */ React.createElement("span", null, v === null ? "\u2014" : `${fmt(v, 0)} ${series.unit}`)), v !== null && /* @__PURE__ */ React.createElement("div", { style: { color: dim, textAlign: "right" } }, r[`${series.key}Src`] === "manual" ? "logged here" : "from intervals.icu"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", gap: 16, marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}`, color: dim } }, /* @__PURE__ */ React.createElement("span", null, "7-day avg"), /* @__PURE__ */ React.createElement("span", null, avg === null ? "\u2014" : `${fmt(avg, 0)} ${series.unit}`)));
+  }
+  function RecoveryCard({ log, intervalsDays, window: windowDays, onWindowChange }) {
+    const rows = useMemo(() => buildRecoveryRows(log, intervalsDays, windowDays), [log, intervalsDays, windowDays]);
+    const anyEver = Object.keys(log).length > 0 || (intervalsDays || []).some((d) => d.hrv != null || d.restingHR != null);
+    if (!anyEver) return null;
+    const tickInterval = Math.max(0, Math.ceil(rows.length / 8) - 1);
+    const axisTick = { fill: dim, fontSize: 11, fontFamily: mono };
+    const chip = (on) => on ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink } : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
+    const windowLabel = (FITNESS_WINDOWS.find((w) => w.days === windowDays) || {}).label || `${windowDays} d`;
+    const present = RECOVERY_SERIES.filter((s) => rows.some((r) => r[s.key] !== null));
+    const anyIntervals = rows.some((r) => r.hrvSrc === "intervals" || r.rhrSrc === "intervals");
+    const dotFor = (s) => (props) => {
+      const { cx, cy, payload, index } = props;
+      if (cx == null || cy == null || payload[s.key] === null) return /* @__PURE__ */ React.createElement("g", { key: index });
+      const manual = payload[`${s.key}Src`] === "manual";
+      return /* @__PURE__ */ React.createElement("circle", { key: index, cx, cy, r: 3.5, fill: manual ? s.color : panel, stroke: s.color, strokeWidth: 1.5 });
+    };
+    return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 12px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "HRV & resting heart rate"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, FITNESS_WINDOWS.map((w) => /* @__PURE__ */ React.createElement("button", { key: w.days, onClick: () => onWindowChange(w.days), style: chip(windowDays === w.days) }, w.label)))), !present.length && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, padding: "16px 4px" } }, "No HRV or resting heart rate in the last ", windowLabel, ". Log a reading in Log \u2192 Log HRV & resting heart rate."), present.map((s) => {
+      const vals = rows.map((r) => r[s.key]).filter((v) => v !== null);
+      const latestAvg = [...rows].reverse().find((r) => r[`${s.key}Avg`] !== null);
+      const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+      return /* @__PURE__ */ React.createElement("div", { key: s.key, style: { marginBottom: 14 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 8, margin: "0 4px 6px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: paper, fontWeight: 600 } }, s.label, " ", /* @__PURE__ */ React.createElement("span", { style: { color: dim, fontWeight: 400 } }, "(", s.unit, ") \xB7 ", s.note)), /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, fontSize: 12, color: dim } }, latestAvg && /* @__PURE__ */ React.createElement(React.Fragment, null, "7-day avg ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(latestAvg[`${s.key}Avg`], 0)), " \xB7 "), windowLabel, " avg ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(mean, 0)), " ", /* @__PURE__ */ React.createElement("span", null, "(", vals.length, " reading", vals.length === 1 ? "" : "s", ")"))), /* @__PURE__ */ React.createElement("div", { style: { width: "100%", height: 150 } }, /* @__PURE__ */ React.createElement(ResponsiveContainer, { width: "100%", height: "100%" }, /* @__PURE__ */ React.createElement(ComposedChart, { data: rows, margin: { top: 6, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: axisTick, axisLine: { stroke: line }, tickLine: false, interval: tickInterval }), /* @__PURE__ */ React.createElement(YAxis, { tick: axisTick, axisLine: false, tickLine: false, allowDecimals: false, domain: [(lo) => Math.floor(lo - 3), (hi) => Math.ceil(hi + 3)] }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(RecoveryTooltip, { series: s })), cursor: { stroke: dim, strokeWidth: 1 } }), /* @__PURE__ */ React.createElement(Line, { dataKey: `${s.key}Avg`, name: "7-day avg", type: "monotone", stroke: s.color, strokeWidth: 2, dot: false, activeDot: false, connectNulls: true, isAnimationActive: false }), /* @__PURE__ */ React.createElement(Line, { dataKey: s.key, name: s.label, stroke: "transparent", strokeWidth: 0, dot: dotFor(s), activeDot: { r: 5, fill: s.color, stroke: panel, strokeWidth: 2 }, connectNulls: false, isAnimationActive: false })))));
+    }), present.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: dim, margin: "0 4px" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement("svg", { width: "10", height: "10" }, /* @__PURE__ */ React.createElement("circle", { cx: "5", cy: "5", r: "3.5", fill: dim, stroke: dim, strokeWidth: "1.5" })), " logged here"), anyIntervals && /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement("svg", { width: "10", height: "10" }, /* @__PURE__ */ React.createElement("circle", { cx: "5", cy: "5", r: "3.5", fill: "none", stroke: dim, strokeWidth: "1.5" })), " from intervals.icu"), /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 14, borderTop: `2px solid ${dim}`, display: "inline-block" } }), " 7-day average")));
   }
   const RATE_SERIES_KEYS = /* @__PURE__ */ new Set(["actualRate", "goalRate"]);
   function CustomTooltip({ active, payload, label, bare }) {

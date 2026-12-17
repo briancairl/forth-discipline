@@ -243,6 +243,9 @@ src/js/app.js` confirms the compiled output is valid JS.
   live. Every gap is fetched in one `wellness.json` request. The activity pull's wellness response also
   feeds `fitness_by_date`. Window (6 wk / 3 mo / 6 mo / 1 yr, default 3 mo) is independent of
   `rangeDays`, per browser in `localStorage` `fitness-days`. Hidden while intervals.icu isn't connected.
+  The cached points also keep the wellness record's `hrv` / `restingHR` (for the HRV card below), so a
+  record with only those is cached too. `FITNESS_CACHE_VERSION` (2): a cache written by another version
+  is dropped and re-imported on the next fitness sync.
 - `intervals_cache.json` writes go through `update_intervals_cache(fn)` (reload-merge-save under
   `_intervals_cache_lock`; network fetches stay outside it): Sync runs the activity and fitness pulls
   side by side, and a bare load/save pair would drop one of them.
@@ -491,6 +494,16 @@ session there just didn't happen); once the activity syncs or is matched by hand
 Rows carry `stackedKcal` / `stackedSessions`; the Target stack-up tooltip shows it as "Planned, not synced yet"
 (`targetStack.stacked`, with `exercise` = synced only), the dashboard's training-source dot gets a cyan ring and says
 what's still planned, the Race Training fueling table includes those sessions, and calendar chips show a small +.
+
+### HRV & resting heart rate (`recovery-log`)
+`{ "YYYY-MM-DD": { hrv?: ms, restingHr?: bpm } }`, entered in Log → "Log HRV & resting heart rate"
+(`RecoveryEntryCard`) and edited in Stored data → "HRV & resting HR" (`RecoveryLogTable`). Written only through
+`POST /api/recovery/day?date=` (`{hrv, restingHr}`: a number sets the field, null clears it, a day left with neither
+is removed; `clean_recovery_entry` checks HRV 1–300 ms, resting HR 20–150 bpm) and `/api/recovery/day/delete`.
+Dashboard `RecoveryCard` (shown once any reading exists): one chart each for HRV and resting HR, daily readings
+as dots (filled = logged here, hollow = intervals.icu's `hrv` / `restingHR`, used only on days with no manual
+value for that field) plus a trailing 7-calendar-day average (≥ 2 readings). Shares the fitness card's window.
+Not used by the energy model. Tests: `test_recovery_log.py` (real Handler, throwaway data dir).
 
 ### Weight auto-populates from history
 `weightLog` is keyed by date. On every app load, `profile.weightKg` is overwritten with the

@@ -271,6 +271,23 @@ async function apiSaveWeightDay(date, kg) {
   if (!res.ok) throw new Error(data.error || `Save failed (${res.status}).`);
   return data.kg;
 }
+async function apiSaveRecoveryDay(date, entry) {
+  const res = await fetchWithRetry(`/api/recovery/day?date=${date}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ hrv: entry.hrv ?? null, restingHr: entry.restingHr ?? null }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Save failed (${res.status}).`);
+  return data.entry; // null = the day was cleared
+}
+async function apiDeleteRecoveryDay(date) {
+  const res = await fetchWithRetry(`/api/recovery/day/delete?date=${date}`, { method: "POST" });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Delete failed (${res.status}).`);
+  }
+}
 async function apiDeleteWeightDay(date) {
   const res = await fetchWithRetry(`/api/weight/day/delete?date=${date}`, { method: "POST" });
   if (!res.ok) {
@@ -1903,6 +1920,11 @@ function App() {
   const [loaded, setLoaded] = useState(false);
   const [nutrition, setNutrition] = useState({});
   const [weightLog, setWeightLog] = useState({}); // { 'YYYY-MM-DD': kg }
+  // Manual HRV / resting HR per date (store key `recovery-log`):
+  // { "YYYY-MM-DD": { hrv?: ms, restingHr?: bpm } }. Written per date through
+  // /api/recovery/day; plotted on the Dashboard (intervals.icu's own HRV /
+  // resting HR fill the days this has nothing for). The model doesn't use it.
+  const [recoveryLog, setRecoveryLog] = useState({});
   const [schedule, setSchedule] = useState([]);
   // { 'YYYY-MM-DD': { [plannedMatchKey]: actualKey | null } } — manual
   // corrections to the Schedule tab's auto planned-vs-actual matching.
@@ -1969,7 +1991,7 @@ function App() {
 
   useEffect(() => {
     (async () => {
-      const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync] = await Promise.all([
+      const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync, recovery] = await Promise.all([
         storageGet("profile", null),
         storageGet("nutrition-log", {}),
         storageGet("weight-log", {}),
@@ -1979,9 +2001,11 @@ function App() {
         storageGet("intervals-cache", null),
         storageGet("strava-cache", null),
         storageGet("macrosfirst-last-auto-sync", null),
+        storageGet("recovery-log", {}),
       ]);
       setNutrition(n);
       setWeightLog(w);
+      setRecoveryLog(recovery || {});
       // In memory only — the stored entry is rewritten the next time the
       // schedule is saved.
       setSchedule(sched.map((e) => (e.activityType && !ACTIVITY_TYPES.includes(e.activityType) ? { ...e, activityType: "Other" } : e)));
@@ -2397,6 +2421,25 @@ function App() {
   async function saveManualWeight(date, kg) {
     const savedKg = await apiSaveWeightDay(date, kg);
     setWeightLog((prev) => ({ ...prev, [date]: savedKg }));
+  }
+
+  // entry: { hrv, restingHr } — a number sets it, null clears it.
+  async function saveRecoveryDay(date, entry) {
+    const saved = await apiSaveRecoveryDay(date, entry);
+    setRecoveryLog((prev) => {
+      const next = { ...prev };
+      if (saved) next[date] = saved; else delete next[date];
+      return next;
+    });
+  }
+
+  async function deleteRecoveryDay(date) {
+    await apiDeleteRecoveryDay(date);
+    setRecoveryLog((prev) => {
+      const next = { ...prev };
+      delete next[date];
+      return next;
+    });
   }
 
   async function deleteWeightDay(date) {
@@ -3334,6 +3377,7 @@ function App() {
             onImport={importMappedCSV} nutrition={nutrition} onSaveManualDay={saveManualDay}
             onDeleteDay={deleteNutritionDay} weightLog={weightLog} onSaveWeight={saveManualWeight}
             onDeleteWeight={deleteWeightDay}
+            recoveryLog={recoveryLog} onSaveRecovery={saveRecoveryDay} onDeleteRecovery={deleteRecoveryDay}
             importError={importError} importNotice={importNotice} units={units}
             stravaData={stravaData} intervalsData={intervalsData} kcalOverrides={kcalOverrides} />
         )}
@@ -3378,7 +3422,11 @@ function App() {
             fitness={intervalsStatus.configured ? {
               days: fitness.days, window: fitnessDays, onWindowChange: setFitnessDays,
               fetching: fitnessFetching, error: fitnessError,
-            } : null} />
+            } : null}
+            recovery={{
+              log: recoveryLog, intervalsDays: intervalsStatus.configured ? fitness.days : [],
+              window: fitnessDays, onWindowChange: setFitnessDays,
+            }} />
         )}
       </div>
     </div>
@@ -5282,11 +5330,12 @@ function RaceTrainingSettings({ profile, setProfile, rtCal, rtCalibrating, rtCal
   );
 }
 
-function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition, onSaveManualDay, onDeleteDay, weightLog, onSaveWeight, onDeleteWeight, importError, importNotice, units, stravaData, intervalsData, kcalOverrides }) {
+function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition, onSaveManualDay, onDeleteDay, weightLog, onSaveWeight, onDeleteWeight, recoveryLog, onSaveRecovery, onDeleteRecovery, importError, importNotice, units, stravaData, intervalsData, kcalOverrides }) {
   const [dragOver, setDragOver] = useState(false);
-  const [storedView, setStoredView] = useState(null); // null | "nutrition" | "training" | "weight"
+  const [storedView, setStoredView] = useState(null); // null | "nutrition" | "training" | "weight" | "recovery"
   const dayCount = Object.keys(nutrition).length;
   const weightCount = Object.keys(weightLog).length;
+  const recoveryCount = Object.keys(recoveryLog).length;
   const trainingCount = stravaData.activities.length + intervalsData.activities.length;
   const panels = [
     { id: "manual-nutrition", title: "Enter a day's macros", icon: ICONS.plus, defaultOpen: true,
@@ -5296,6 +5345,10 @@ function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition,
       keywords: "weigh-in body weight scale",
       summary: weightCount ? `${weightCount} day${weightCount === 1 ? "" : "s"} logged` : null,
       content: <WeightEntryCard weightLog={weightLog} onSave={onSaveWeight} units={units} /> },
+    { id: "recovery", title: "Log HRV & resting heart rate", icon: ICONS.plus,
+      keywords: "hrv heart rate variability resting hr rhr pulse recovery morning readiness",
+      summary: recoveryCount ? `${recoveryCount} day${recoveryCount === 1 ? "" : "s"} logged` : null,
+      content: <RecoveryEntryCard recoveryLog={recoveryLog} onSave={onSaveRecovery} /> },
     { id: "csv", title: "Import a CSV", icon: ICONS.upload,
       keywords: "csv spreadsheet excel file upload map columns",
       summary: csvPreview ? `${csvPreview.rows.length} rows to map` : null,
@@ -5348,7 +5401,7 @@ function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition,
   );
   return (
     <>
-      <PanelList storageKey="log" panels={panels} placeholder="Search log (weight, csv, macros…)" toolbar={storedButton} />
+      <PanelList storageKey="log" panels={panels} placeholder="Search log (weight, HRV, csv, macros…)" toolbar={storedButton} />
       {storedView && (
         <Modal title="Stored data" onClose={() => setStoredView(null)} scrollKey={storedView}
           toolbar={(
@@ -5357,6 +5410,7 @@ function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition,
                 ["nutrition", `Nutrition (${dayCount})`],
                 ["training", `Training (${trainingCount})`],
                 ["weight", `Weight (${weightCount})`],
+                ["recovery", `HRV & resting HR (${recoveryCount})`],
               ].map(([id, label]) => (
                 <button key={id} className={`subtab ${storedView === id ? "active" : ""}`} onClick={() => setStoredView(id)}>{label}</button>
               ))}
@@ -5381,6 +5435,16 @@ function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition,
               {weightCount > 0 && (
                 <div style={{ overflowX: "auto" }}>
                   <WeightLogTable weightLog={weightLog} onSave={onSaveWeight} onDelete={onDeleteWeight} units={units} />
+                </div>
+              )}
+            </>
+          )}
+          {storedView === "recovery" && (
+            <>
+              <div style={{ fontSize: 12.5, color: dim, marginBottom: recoveryCount ? 16 : 0 }}>{recoveryCount} day{recoveryCount === 1 ? "" : "s"} of HRV / resting heart rate logged by hand. Click the pencil to edit a day.</div>
+              {recoveryCount > 0 && (
+                <div style={{ overflowX: "auto" }}>
+                  <RecoveryLogTable recoveryLog={recoveryLog} onSave={onSaveRecovery} onDelete={onDeleteRecovery} />
                 </div>
               )}
             </>
@@ -5769,6 +5833,188 @@ function WeightEntryCard({ weightLog, onSave, units }) {
         </Banner>
       )}
     </div>
+  );
+}
+
+// ---------- Manual HRV / resting heart rate ----------
+const RECOVERY_INPUT_LIMITS = { hrv: [1, 300], restingHr: [20, 150] }; // mirrors server.py RECOVERY_LIMITS
+// "" → null (clear the field); a number inside the limits → that number;
+// anything else → undefined (invalid).
+function parseRecoveryField(text, key) {
+  if (String(text).trim() === "") return null;
+  const v = parseFloat(text);
+  const [lo, hi] = RECOVERY_INPUT_LIMITS[key];
+  return Number.isFinite(v) && v >= lo && v <= hi ? v : undefined;
+}
+
+function RecoveryEntryCard({ recoveryLog, onSave }) {
+  const [date, setDate] = useState(() => toLocalISODate(new Date()));
+  const [hrv, setHrv] = useState("");
+  const [rhr, setRhr] = useState("");
+  const [status, setStatus] = useState("idle"); // idle | saving | saved | error
+  const [errorMsg, setErrorMsg] = useState(null);
+  const dateRef = useRef(date);
+
+  useEffect(() => {
+    dateRef.current = date;
+    const fill = (e) => {
+      setHrv(e && e.hrv !== undefined ? String(e.hrv) : "");
+      setRhr(e && e.restingHr !== undefined ? String(e.restingHr) : "");
+    };
+    fill(recoveryLog[date]);
+    setStatus("idle");
+    setErrorMsg(null);
+    // Same as the weight card: another device may have a newer value.
+    storageGet("recovery-log", null).then((fresh) => {
+      if (dateRef.current !== date || !fresh) return;
+      fill(fresh[date]);
+    });
+    // eslint-disable-next-line
+  }, [date]);
+
+  const hrvVal = parseRecoveryField(hrv, "hrv");
+  const rhrVal = parseRecoveryField(rhr, "restingHr");
+  const existing = recoveryLog[date];
+  const invalid = hrvVal === undefined || rhrVal === undefined;
+  const empty = hrvVal === null && rhrVal === null;
+
+  async function handleSave() {
+    if (invalid || (empty && !existing)) return;
+    setStatus("saving");
+    setErrorMsg(null);
+    try {
+      await onSave(date, { hrv: hrvVal, restingHr: rhrVal });
+      setStatus("saved");
+      setTimeout(() => setStatus((s) => (s === "saved" ? "idle" : s)), 1500);
+    } catch (e) {
+      setStatus("error");
+      setErrorMsg(e.message || "Save failed — check the local server connection and retry.");
+    }
+  }
+
+  return (
+    <div>
+      <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
+        Morning readings, ideally taken the same way each day (on waking, before getting up). Either field can be
+        left blank. Plotted on the Dashboard next to fitness and fatigue; on days you don't log, intervals.icu's
+        own HRV / resting HR (from a synced watch or strap) are shown instead when it has them.
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 14, alignItems: "end" }}>
+        <Field label="Date">
+          <input className="inp" type="date" value={date} max={toLocalISODate(new Date())} onChange={(e) => setDate(e.target.value)} />
+        </Field>
+        <Field label="HRV (rMSSD, ms)">
+          <input className="inp" type="number" min="1" max="300" step="1" value={hrv} onChange={(e) => setHrv(e.target.value)} placeholder="65" />
+        </Field>
+        <Field label="Resting HR (bpm)">
+          <input className="inp" type="number" min="20" max="150" step="1" value={rhr} onChange={(e) => setRhr(e.target.value)} placeholder="48" />
+        </Field>
+      </div>
+      {invalid && (
+        <div style={{ fontSize: 12, color: coral, marginTop: 10 }}>
+          {hrvVal === undefined ? "HRV should be between 1 and 300 ms. " : ""}
+          {rhrVal === undefined ? "Resting HR should be between 20 and 150 bpm." : ""}
+        </div>
+      )}
+      <div style={{ display: "flex", alignItems: "center", gap: 14, marginTop: 16 }}>
+        <button className="btn-primary" onClick={handleSave} disabled={invalid || (empty && !existing) || status === "saving"}>
+          {status === "saving" ? "Saving…" : existing ? (empty ? "Clear this day" : "Update this day") : "Save this day"}
+        </button>
+        {status === "saved" && <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5, color: mint }}><Icon path={ICONS.check} size={13} color={mint} /> Saved</div>}
+      </div>
+      {status === "error" && (
+        <Banner kind="error">
+          {errorMsg} <button className="btn-ghost" style={{ padding: "2px 8px", marginLeft: 8 }} onClick={handleSave}>Retry</button>
+        </Banner>
+      )}
+    </div>
+  );
+}
+
+function RecoveryLogTable({ recoveryLog, onSave, onDelete }) {
+  const [editingDate, setEditingDate] = useState(null);
+  const [draft, setDraft] = useState({ hrv: "", rhr: "" });
+  const [status, setStatus] = useState("idle"); // idle | saving | error
+  const [errorMsg, setErrorMsg] = useState(null);
+  const dates = Object.keys(recoveryLog).sort().reverse();
+  const show = (v) => (v === undefined || v === null ? "—" : fmt(v, 0));
+
+  function startEdit(date) {
+    const e = recoveryLog[date] || {};
+    setEditingDate(date);
+    setStatus("idle");
+    setErrorMsg(null);
+    setDraft({ hrv: e.hrv !== undefined ? String(e.hrv) : "", rhr: e.restingHr !== undefined ? String(e.restingHr) : "" });
+  }
+  async function commitEdit(date) {
+    const hrv = parseRecoveryField(draft.hrv, "hrv");
+    const restingHr = parseRecoveryField(draft.rhr, "restingHr");
+    if (hrv === undefined || restingHr === undefined) {
+      setStatus("error");
+      setErrorMsg("HRV should be 1–300 ms and resting HR 20–150 bpm (leave a field blank to clear it).");
+      return;
+    }
+    setStatus("saving");
+    setErrorMsg(null);
+    try {
+      await onSave(date, { hrv, restingHr });
+      setEditingDate(null);
+      setStatus("idle");
+    } catch (e) {
+      setStatus("error");
+      setErrorMsg(e.message || "Save failed — check the local server connection and retry.");
+    }
+  }
+
+  const cellInput = (key) => (
+    <input className="inp" style={{ padding: "4px 6px", textAlign: "right", width: 80 }} type="number" step="1"
+      value={draft[key]} onChange={(ev) => setDraft((d) => ({ ...d, [key]: ev.target.value }))} />
+  );
+  return (
+    <table className="data">
+      <thead>
+        <tr><th>Date</th><th>HRV (ms)</th><th>Resting HR (bpm)</th><th></th></tr>
+      </thead>
+      <tbody>
+        {dates.map((date) => {
+          const e = recoveryLog[date] || {};
+          const editing = editingDate === date;
+          return (
+            <React.Fragment key={date}>
+              <tr>
+                <td>{date}</td>
+                {editing ? (
+                  <>
+                    <td>{cellInput("hrv")}</td>
+                    <td>{cellInput("rhr")}</td>
+                    <td style={{ textAlign: "left", whiteSpace: "nowrap" }}>
+                      <button className="btn-ghost" style={{ padding: "4px 10px", marginRight: 6 }} onClick={() => commitEdit(date)} disabled={status === "saving"}>{status === "saving" ? "Saving…" : "Save"}</button>
+                      <button className="btn-ghost" style={{ padding: "4px 10px" }} onClick={() => setEditingDate(null)} disabled={status === "saving"}>Cancel</button>
+                    </td>
+                  </>
+                ) : (
+                  <>
+                    <td>{show(e.hrv)}</td>
+                    <td>{show(e.restingHr)}</td>
+                    <td style={{ textAlign: "left", whiteSpace: "nowrap" }}>
+                      <button title="Edit" onClick={() => startEdit(date)} style={{ background: "none", border: "none", cursor: "pointer", padding: 4, color: dim }}><Icon path={ICONS.pencil} size={13} color={dim} /></button>
+                      <button title="Delete" onClick={() => { if (confirm(`Delete HRV / resting HR for ${date}?`)) onDelete(date); }} style={{ background: "none", border: "none", cursor: "pointer", padding: 4, color: dim }}><Icon path={ICONS.trash} size={13} color={coral} /></button>
+                    </td>
+                  </>
+                )}
+              </tr>
+              {editing && status === "error" && (
+                <tr>
+                  <td colSpan={4} style={{ padding: 0 }}>
+                    <Banner kind="error">{errorMsg}</Banner>
+                  </td>
+                </tr>
+              )}
+            </React.Fragment>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }
 
@@ -8692,7 +8938,7 @@ function DashboardSyncBar({ onSync, running, finishedAt, sources, onOpenSetup })
   );
 }
 
-function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate, fitness }) {
+function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate, fitness, recovery }) {
   const wUnit = weightUnitLabel(units);
   const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
   const [visibleWeightSeries, setVisibleWeightSeries] = useState({ actual: true, rollingAvg: true, target: true });
@@ -8874,6 +9120,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
       </div>
 
       {fitness && <FitnessFatigueCard {...fitness} />}
+      {recovery && <RecoveryCard {...recovery} />}
 
       {(rtProjection || rtProjectionError) && <RaceTrainingProjection projection={rtProjection} error={rtProjectionError} />}
 
@@ -9459,7 +9706,9 @@ function FitnessTooltip({ active, payload, bare }) {
 }
 
 function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching, error }) {
-  const data = useMemo(() => days.map((d) => ({ ...d, label: fmtCalDate(d.date) })), [days]);
+  const data = useMemo(() => days
+    .filter((d) => d.ctl !== null && d.ctl !== undefined && d.atl !== null && d.atl !== undefined)
+    .map((d) => ({ ...d, label: fmtCalDate(d.date) })), [days]);
   const latest = data.length ? data[data.length - 1] : null;
   const latestZone = latest ? formZone(latest.form) : null;
   // About 8 date ticks whatever the window.
@@ -9547,6 +9796,148 @@ function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching
             ))}
           </div>
         </>
+      )}
+    </div>
+  );
+}
+
+// ---------- HRV & resting heart rate (Dashboard) ----------
+// Manual entries (recovery-log) win; intervals.icu's wellness hrv / restingHR
+// fill the days with none. Daily readings are dots (filled = logged here,
+// hollow = intervals.icu) with a trailing 7-day average line, since single
+// readings swing a lot day to day. Shares the fitness card's window.
+const RECOVERY_SERIES = [
+  { key: "hrv", label: "HRV", unit: "ms", color: mint, logKey: "hrv", intervalsKey: "hrv",
+    note: "higher than your usual = better recovered" },
+  { key: "rhr", label: "Resting heart rate", unit: "bpm", color: gold, logKey: "restingHr", intervalsKey: "restingHR",
+    note: "lower than your usual = better recovered" },
+];
+
+function buildRecoveryRows(log, intervalsDays, windowDays) {
+  const byDate = {};
+  for (const d of intervalsDays || []) byDate[d.date] = d;
+  const today = new Date();
+  const dates = [];
+  for (let i = windowDays - 1; i >= 0; i--) {
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+    dates.push(toLocalISODate(d));
+  }
+  const rows = dates.map((date) => {
+    const row = { date, label: fmtCalDate(date) };
+    for (const s of RECOVERY_SERIES) {
+      const manual = log[date] && log[date][s.logKey];
+      const fromIntervals = byDate[date] && byDate[date][s.intervalsKey];
+      const v = manual !== undefined && manual !== null ? manual : (fromIntervals !== undefined && fromIntervals !== null ? fromIntervals : null);
+      row[s.key] = v;
+      row[`${s.key}Src`] = v === null ? null : (manual !== undefined && manual !== null ? "manual" : "intervals");
+    }
+    return row;
+  });
+  // Trailing 7-calendar-day average of the readings that exist (≥ 2 of them).
+  rows.forEach((r, i) => {
+    for (const s of RECOVERY_SERIES) {
+      const vals = rows.slice(Math.max(0, i - 6), i + 1).map((x) => x[s.key]).filter((v) => v !== null);
+      r[`${s.key}Avg`] = vals.length >= 2 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+    }
+  });
+  return rows;
+}
+
+function RecoveryTooltip({ active, payload, bare, series }) {
+  if (!active || !payload || !payload.length) return null;
+  const r = payload[0]?.payload;
+  if (!r) return null;
+  const v = r[series.key], avg = r[`${series.key}Avg`];
+  return (
+    <div style={bare
+      ? { padding: "10px 12px 8px", fontFamily: mono, fontSize: 12, color: paper }
+      : { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper }}>
+      <div style={{ color: dim, marginBottom: 6 }}>{fmtCalDate(r.date)}</div>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 16 }}>
+        <span>{series.label}</span><span>{v === null ? "—" : `${fmt(v, 0)} ${series.unit}`}</span>
+      </div>
+      {v !== null && <div style={{ color: dim, textAlign: "right" }}>{r[`${series.key}Src`] === "manual" ? "logged here" : "from intervals.icu"}</div>}
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 16, marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}`, color: dim }}>
+        <span>7-day avg</span><span>{avg === null ? "—" : `${fmt(avg, 0)} ${series.unit}`}</span>
+      </div>
+    </div>
+  );
+}
+
+function RecoveryCard({ log, intervalsDays, window: windowDays, onWindowChange }) {
+  const rows = useMemo(() => buildRecoveryRows(log, intervalsDays, windowDays), [log, intervalsDays, windowDays]);
+  const anyEver = Object.keys(log).length > 0 || (intervalsDays || []).some((d) => d.hrv != null || d.restingHR != null);
+  if (!anyEver) return null;
+  const tickInterval = Math.max(0, Math.ceil(rows.length / 8) - 1);
+  const axisTick = { fill: dim, fontSize: 11, fontFamily: mono };
+  const chip = (on) => on
+    ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink }
+    : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
+  const windowLabel = (FITNESS_WINDOWS.find((w) => w.days === windowDays) || {}).label || `${windowDays} d`;
+  const present = RECOVERY_SERIES.filter((s) => rows.some((r) => r[s.key] !== null));
+  const anyIntervals = rows.some((r) => r.hrvSrc === "intervals" || r.rhrSrc === "intervals");
+  // Filled dot = logged here, hollow = intervals.icu.
+  const dotFor = (s) => (props) => {
+    const { cx, cy, payload, index } = props;
+    if (cx == null || cy == null || payload[s.key] === null) return <g key={index} />;
+    const manual = payload[`${s.key}Src`] === "manual";
+    return <circle key={index} cx={cx} cy={cy} r={3.5} fill={manual ? s.color : panel} stroke={s.color} strokeWidth={1.5} />;
+  };
+  return (
+    <div className="card" style={{ padding: "20px 20px 12px" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
+        <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>HRV &amp; resting heart rate</div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {FITNESS_WINDOWS.map((w) => (
+            <button key={w.days} onClick={() => onWindowChange(w.days)} style={chip(windowDays === w.days)}>{w.label}</button>
+          ))}
+        </div>
+      </div>
+      {!present.length && (
+        <div style={{ fontSize: 12.5, color: dim, padding: "16px 4px" }}>No HRV or resting heart rate in the last {windowLabel}. Log a reading in Log → Log HRV &amp; resting heart rate.</div>
+      )}
+      {present.map((s) => {
+        const vals = rows.map((r) => r[s.key]).filter((v) => v !== null);
+        const latestAvg = [...rows].reverse().find((r) => r[`${s.key}Avg`] !== null);
+        const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+        return (
+          <div key={s.key} style={{ marginBottom: 14 }}>
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 8, margin: "0 4px 6px" }}>
+              <div style={{ fontSize: 12, color: paper, fontWeight: 600 }}>{s.label} <span style={{ color: dim, fontWeight: 400 }}>({s.unit}) · {s.note}</span></div>
+              <div style={{ fontFamily: mono, fontSize: 12, color: dim }}>
+                {latestAvg && <>7-day avg <b style={{ color: paper }}>{fmt(latestAvg[`${s.key}Avg`], 0)}</b> · </>}
+                {windowLabel} avg <b style={{ color: paper }}>{fmt(mean, 0)}</b> <span>({vals.length} reading{vals.length === 1 ? "" : "s"})</span>
+              </div>
+            </div>
+            <div style={{ width: "100%", height: 150 }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={rows} margin={{ top: 6, right: 12, left: -14, bottom: 0 }}>
+                  <CartesianGrid stroke={line} vertical={false} />
+                  <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: line }} tickLine={false} interval={tickInterval} />
+                  <YAxis tick={axisTick} axisLine={false} tickLine={false} allowDecimals={false} domain={[(lo) => Math.floor(lo - 3), (hi) => Math.ceil(hi + 3)]} />
+                  <Tooltip content={floatingTooltip(<RecoveryTooltip series={s} />)} cursor={{ stroke: dim, strokeWidth: 1 }} />
+                  <Line dataKey={`${s.key}Avg`} name="7-day avg" type="monotone" stroke={s.color} strokeWidth={2} dot={false} activeDot={false} connectNulls isAnimationActive={false} />
+                  <Line dataKey={s.key} name={s.label} stroke="transparent" strokeWidth={0} dot={dotFor(s)} activeDot={{ r: 5, fill: s.color, stroke: panel, strokeWidth: 2 }} connectNulls={false} isAnimationActive={false} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        );
+      })}
+      {present.length > 0 && (
+        <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: dim, margin: "0 4px" }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <svg width="10" height="10"><circle cx="5" cy="5" r="3.5" fill={dim} stroke={dim} strokeWidth="1.5" /></svg> logged here
+          </span>
+          {anyIntervals && (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <svg width="10" height="10"><circle cx="5" cy="5" r="3.5" fill="none" stroke={dim} strokeWidth="1.5" /></svg> from intervals.icu
+            </span>
+          )}
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <span style={{ width: 14, borderTop: `2px solid ${dim}`, display: "inline-block" }} /> 7-day average
+          </span>
+        </div>
       )}
     </div>
   );

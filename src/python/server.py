@@ -552,6 +552,27 @@ def get_intervals_config():
     return INTERVALS.api_access(CONNECTOR_CTX)
 
 
+# Plausible bounds for a manual recovery entry: HRV (rMSSD, ms) and resting
+# heart rate (bpm). Outside them is almost certainly a typo.
+RECOVERY_LIMITS = {"hrv": (1, 300, "HRV", "ms"), "restingHr": (20, 150, "Resting HR", "bpm")}
+
+
+def clean_recovery_entry(body):
+    """(entry, error) for a /api/recovery/day body. entry holds only the
+    fields given as numbers ({} = nothing left, delete the day)."""
+    entry = {}
+    for key, (lo, hi, label, unit) in RECOVERY_LIMITS.items():
+        v = body.get(key)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+            return None, f"{label} must be a number"
+        if not lo <= v <= hi:
+            return None, f"{label} must be between {lo} and {hi} {unit}"
+        entry[key] = round(float(v), 1)
+    return entry, None
+
+
 def http_get_json_headers(url, headers):
     req = urllib.request.Request(url, headers={**OUTBOUND_HEADERS, **headers})
     with urllib.request.urlopen(req, timeout=20) as resp:
@@ -2592,6 +2613,48 @@ class Handler(BaseHTTPRequestHandler):
                 return s
             update_store(mutate)
             return self._send_json({"ok": True, "date": date, "kg": kg})
+
+        # Manual recovery log (store key "recovery-log"):
+        # {date: {"hrv": ms | absent, "restingHr": bpm | absent}}. Body
+        # {hrv, restingHr}: a number sets that field, null clears it; a day
+        # left with neither is removed.
+        if path == "/api/recovery/day":
+            date = qs.get("date", [None])[0]
+            if not date or not DATE_RE.match(date):
+                return self._send_json({"error": "missing or invalid date (expected YYYY-MM-DD)"}, 400)
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if not isinstance(body, dict):
+                return self._send_json({"error": "expected a JSON object"}, 400)
+            entry, err = clean_recovery_entry(body)
+            if err:
+                return self._send_json({"error": err}, 400)
+
+            def mutate(s):
+                log = s.get("recovery-log") or {}
+                if entry:
+                    log[date] = entry
+                else:
+                    log.pop(date, None)
+                s["recovery-log"] = log
+                return s
+            update_store(mutate)
+            return self._send_json({"ok": True, "date": date, "entry": entry or None})
+
+        if path == "/api/recovery/day/delete":
+            date = qs.get("date", [None])[0]
+            if not date:
+                return self._send_json({"error": "missing date"}, 400)
+
+            def mutate(s):
+                log = s.get("recovery-log") or {}
+                log.pop(date, None)
+                s["recovery-log"] = log
+                return s
+            update_store(mutate)
+            return self._send_json({"ok": True, "date": date})
 
         if path == "/api/weight/day/delete":
             date = qs.get("date", [None])[0]

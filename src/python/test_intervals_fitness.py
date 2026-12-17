@@ -48,8 +48,14 @@ class FitnessPointTests(unittest.TestCase):
         p = fit.fitness_point(well("2026-12-01", 50.5, 60, rampRate=2.1, sleepSecs=28000, ctlLoad=55, atlLoad=70))
         self.assertEqual(p, {"ctl": 50.5, "atl": 60.0, "rampRate": 2.1, "ctlLoad": 55.0, "atlLoad": 70.0})
 
-    def test_record_without_load_numbers_is_none(self):
-        self.assertIsNone(fit.fitness_point({"id": "2026-12-01", "restingHR": 48}))
+    def test_recovery_numbers_kept(self):
+        p = fit.fitness_point({"id": "2026-12-01", "ctl": 50, "atl": 40, "hrv": 62.5, "restingHR": 46})
+        self.assertEqual((p["hrv"], p["restingHR"]), (62.5, 46.0))
+        # A record with only recovery numbers is still worth caching.
+        self.assertEqual(fit.fitness_point({"id": "2026-12-01", "restingHR": 48}), {"restingHR": 48.0})
+
+    def test_record_without_any_numbers_is_none(self):
+        self.assertIsNone(fit.fitness_point({"id": "2026-12-01", "sleepSecs": 28000}))
         self.assertIsNone(fit.fitness_point({"id": "2026-12-01", "ctl": "x", "atl": True}))
         self.assertIsNone(fit.fitness_point(None))
 
@@ -103,6 +109,17 @@ class SyncTests(unittest.TestCase):
         _, fetched = run(store, api, "2026-12-10", 30, refresh=True)
         self.assertEqual(fetched, 30)
         self.assertEqual(api.calls, [("2026-11-11", "2026-12-10")])
+
+    def test_old_cache_version_is_reimported(self):
+        api = FakeIntervals({"2026-12-10": (40, 50)})
+        store = Store({"fitness_by_date": {"2026-11-01": {"ctl": 1, "atl": 1}, "2026-12-10": {"ctl": 1, "atl": 1}}})
+        series, fetched = run(store, api, "2026-12-10", 3, live=False)
+        self.assertEqual((fetched, store.cache["fitness_version"]), (3, fit.FITNESS_CACHE_VERSION))
+        self.assertEqual(series[-1]["ctl"], 40)
+        self.assertNotIn("2026-11-01", store.cache["fitness_by_date"])  # stale points dropped
+        api.calls.clear()
+        run(store, api, "2026-12-10", 3, live=False)
+        self.assertEqual(api.calls, [])
 
     def test_days_clamped(self):
         api = FakeIntervals({})
