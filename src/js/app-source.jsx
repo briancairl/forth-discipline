@@ -8943,6 +8943,12 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
   const wUnit = weightUnitLabel(units);
   const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
   const [visibleWeightSeries, setVisibleWeightSeries] = useState({ actual: true, rollingAvg: true, target: true });
+  const [shownCharts, setShownCharts] = useState(readDashCharts);
+  const toggleChart = useCallback((id) => setShownCharts((prev) => {
+    const next = { ...prev, [id]: !prev[id] };
+    localStorage.setItem("dashboard-charts", JSON.stringify(next));
+    return next;
+  }), []);
   const [showFuelingRef, setShowFuelingRef] = useState(false);
   const [showInfoPopout, setShowInfoPopout] = useState(false);
 
@@ -9054,6 +9060,19 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
   const rateToday = [...rateRows].reverse().find((r) => r.actualRate !== null && r.actualRate !== undefined) || null;
   const trendToday = [...weightRows].reverse().find((r) => r.weightTrend !== null) || null;
   const gramsAxis = visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat;
+  const hasRecovery = !!recovery && (Object.keys(recovery.log || {}).length > 0
+    || (recovery.intervalsDays || []).some((d) => d.hrv != null || d.restingHR != null));
+  const chartAvailability = {
+    target: [true], gap: [true],
+    weight: [hasWeight, "No weigh-ins logged yet (Log → Log weight)."],
+    rate: [hasRate, "Needs a few weigh-ins first."],
+    fitness: [!!fitness, "Connect intervals.icu in Setup → Connected Apps."],
+    recovery: [hasRecovery, "No HRV or resting heart rate yet (Log → Log HRV & resting heart rate)."],
+  };
+  const chartToggles = DASH_CHARTS.map((c) => ({
+    ...c, on: shownCharts[c.id], available: chartAvailability[c.id][0], why: chartAvailability[c.id][1],
+  }));
+  const show = (id) => shownCharts[id] && chartAvailability[id][0];
   const currentRate = rateToday ? {
     actual: rateToday.actualRate, goal: rateToday.goalRate ?? 0,
     pct: trendToday ? (rateToday.actualRate / trendToday.weightTrend) * 100 : null,
@@ -9111,8 +9130,12 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </div>
       )}
 
-      <DashViewBar view={view} onViewChange={onViewChange} rangeDays={rangeDays} />
+      <DashViewBar view={view} onViewChange={onViewChange} rangeDays={rangeDays} charts={chartToggles} onToggleChart={toggleChart} />
+      {!DASH_CHARTS.some((c) => show(c.id)) && (
+        <div style={{ fontSize: 12.5, color: dim, padding: "4px 4px" }}>All charts are hidden. Turn them on under Charts above.</div>
+      )}
 
+      {show("target") && (
       <div className="card" style={{ padding: "20px 20px 16px" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, position: "relative" }}>
@@ -9148,7 +9171,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
             {gramsAxis && (
               <YAxis yAxisId="grams" orientation="right" width={DASH_RIGHT_W} tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} label={{ value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 }} />
             )}
-            <Tooltip content={floatingTooltip(<TargetStackTooltip />)} />
+            <Tooltip content={floatingTooltip(<TargetStackTooltip />, axis.pxPerDay / 2)} />
             <Bar isAnimationActive={false} yAxisId="kcal" dataKey="demand" name="Modeled TDEE (kcal)" fill={panel2} stroke={line} strokeWidth={1} radius={[2, 2, 0, 0]} />
             <Line isAnimationActive={false} yAxisId="kcal" type="monotone" dataKey="target" name="Target (kcal)" stroke={cyan} strokeWidth={2} dot={false} strokeDasharray={goalParams.sign !== 0 ? "5 3" : undefined} connectNulls />
             <Line isAnimationActive={false} yAxisId="kcal" type="monotone" dataKey="intake" name="Intake (kcal)" stroke={amber} strokeWidth={2.2} dot={{ r: 2.5, fill: amber }} connectNulls />
@@ -9162,7 +9185,9 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </DashChartScroll>
         {showFuelingRef && <FuelingReferencePanel fuelingByTier={fuelingByTier} recreational={recreationalCarbs} />}
       </div>
+      )}
 
+      {show("gap") && (
       <div className="card" style={{ padding: "20px 20px 8px" }}>
         <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" }}>Daily gap (intake − target)</div>
         <DashChartScroll axis={axis}>
@@ -9171,7 +9196,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
             {dashXAxis(axis)}
             {dashYAxis()}
             <ReferenceLine y={0} stroke={dim} />
-            <Tooltip content={floatingTooltip(<CustomTooltip />)} />
+            <Tooltip content={floatingTooltip(<CustomTooltip />, axis.pxPerDay / 2)} />
             <Bar isAnimationActive={false} dataKey="gap" name="Gap (kcal)" radius={[2, 2, 2, 2]}>
               {energyRows.map((r, i) => (
                 <Cell key={i} fill={r.gap == null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint} />
@@ -9180,10 +9205,9 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
           </ComposedChart>
         </DashChartScroll>
       </div>
+      )}
 
-
-
-      {hasWeight && (
+      {show("weight") && (
         <div className="card" style={{ padding: "20px 20px 8px" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
             <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>Body weight</div>
@@ -9203,7 +9227,8 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
               <CartesianGrid stroke={line} vertical={false} />
               {dashXAxis(axis)}
               {dashYAxis({ domain: [(lo) => Math.floor(lo - 1), (hi) => Math.ceil(hi + 1)] })}
-              <Tooltip content={floatingTooltip(<CustomTooltip />)} />
+              {dashBandAnchor()}
+              <Tooltip content={floatingTooltip(<CustomTooltip />, axis.pxPerDay / 2)} />
               {visibleWeightSeries.actual && <Line type="monotone" dataKey="weight" name={`Weight (${wUnit})`} stroke={dim} strokeWidth={1} dot={{ r: axis.pxPerDay < 5 ? 1.5 : 2.5, fill: dim }} connectNulls={false} isAnimationActive={false} />}
               {visibleWeightSeries.rollingAvg && <Line isAnimationActive={false} type="monotone" dataKey="weightTrend" name={`7-day avg (${wUnit})`} stroke={cyan} strokeWidth={2.2} dot={false} connectNulls />}
               {visibleWeightSeries.target && targetWeightKg !== null && <Line isAnimationActive={false} type="monotone" dataKey="targetWeight" name={`Target (${wUnit})`} stroke={gold} strokeWidth={2} strokeDasharray="6 3" dot={false} connectNulls />}
@@ -9212,7 +9237,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </div>
       )}
 
-      {hasRate && (
+      {show("rate") && (
         <div className="card" style={{ padding: "20px 20px 8px" }}>
           <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" }}>
             <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>Weight-change rate</div>
@@ -9232,7 +9257,8 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
               <CartesianGrid stroke={line} vertical={false} />
               {dashXAxis(axis)}
               {dashYAxis({ tickFormatter: (v) => fmt(v, 2) })}
-              <Tooltip content={floatingTooltip(<CustomTooltip />)} />
+              {dashBandAnchor()}
+              <Tooltip content={floatingTooltip(<CustomTooltip />, axis.pxPerDay / 2)} />
               <ReferenceLine y={0} stroke={dim} />
               <Line isAnimationActive={false} type="monotone" dataKey="actualRate" name={`Actual (${wUnit}/wk)`} stroke={cyan} strokeWidth={2.2} dot={false} connectNulls />
               <Line isAnimationActive={false} type="stepAfter" dataKey="goalRate" name={`Goal (${wUnit}/wk)`} stroke={gold} strokeWidth={2} strokeDasharray="6 3" dot={false} connectNulls />
@@ -9241,8 +9267,8 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
         </div>
       )}
 
-      {fitness && <FitnessFatigueCard {...fitness} axis={axis} />}
-      {recovery && <RecoveryCard {...recovery} axis={axis} viewDays={view} />}
+      {show("fitness") && <FitnessFatigueCard {...fitness} axis={axis} />}
+      {show("recovery") && <RecoveryCard {...recovery} axis={axis} viewDays={view} />}
 
       <div className="card" style={{ padding: 20 }}>
         <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12 }}>Daily breakdown</div>
@@ -9692,7 +9718,10 @@ function FuelingReferencePanel({ fuelingByTier, recreational }) {
 // clones `content` with its props (active, payload, label, coordinate…);
 // FloatingTooltip passes them on to the real tooltip element in `children`.
 // Use as <Tooltip content={floatingTooltip(<CustomTooltip />)} />.
-function FloatingTooltip({ children, ...props }) {
+// `clearance` (px) keeps the box that far clear of the hovered point on each
+// side, on top of the usual gap: the dashboard passes half a day's width so
+// the tooltip never covers any of the hovered day's bar or markers.
+function FloatingTooltip({ children, clearance = 0, ...props }) {
   const anchorRef = useRef(null);
   const boxRef = useRef(null);
   const show = !!(props.active && props.payload && props.payload.length);
@@ -9704,7 +9733,7 @@ function FloatingTooltip({ children, ...props }) {
     const r = chart.getBoundingClientRect();
     const c = props.coordinate || { x: 0, y: 0 };
     const px = r.left + (c.x || 0), py = r.top + (c.y || 0);
-    const w = box.offsetWidth, h = box.offsetHeight, gap = 14, edge = 8;
+    const w = box.offsetWidth, h = box.offsetHeight, gap = 14 + clearance, edge = 8;
     const vw = document.documentElement.clientWidth, vh = window.innerHeight;
     // Right of the point, flipped to the left when it would run off screen;
     // vertically centered on it, then kept inside the viewport.
@@ -9727,7 +9756,7 @@ function FloatingTooltip({ children, ...props }) {
     </>
   );
 }
-const floatingTooltip = (el) => <FloatingTooltip>{el}</FloatingTooltip>;
+const floatingTooltip = (el, clearance = 0) => <FloatingTooltip clearance={clearance}>{el}</FloatingTooltip>;
 
 // ---------- Dashboard time axis (shared by every daily chart) ----------
 // All dashboard charts plot the same dates (dashAxis.dates) at the same
@@ -9771,18 +9800,47 @@ function alignToAxis(dates, rowsByDate) {
 }
 // Recharts finds axes by element type, so axes come from these functions
 // rather than wrapper components.
-// scale="band" always: Recharts gives a ComposedChart without a Bar a point
-// scale, which would put its days half a day left of the bar charts'.
 function dashXAxis(axis) {
-  return <XAxis dataKey="date" scale="band" tickFormatter={fmtCalDate} interval={axis.tickInterval}
+  return <XAxis dataKey="date" tickFormatter={fmtCalDate} interval={axis.tickInterval}
     tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />;
+}
+// Every dashboard chart needs Recharts' band x-scale, so days sit at the same x
+// in bar and line charts. Recharts only picks it for a ComposedChart that has
+// a Bar (without one it uses a point scale, half a day left of the bar
+// charts), so a line-only chart gets this empty, invisible Bar. Don't set
+// scale="band" on the XAxis instead: Recharts then offsets ticks, the cursor
+// and the tooltip anchor by 2px instead of half a day, putting them on the
+// boundary between days while bars and dots stay centred.
+function dashBandAnchor() {
+  return <Bar dataKey="__dashBand" fill="transparent" tooltipType="none" legendType="none" isAnimationActive={false} />;
 }
 function dashYAxis(props = {}) {
   return <YAxis width={DASH_Y_AXIS_W} tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} {...props} />;
 }
-// Sticky (stays at the top while scrolling the dashboard), so the view can be
-// changed from beside any chart.
-function DashViewBar({ view, onViewChange, rangeDays }) {
+// Which dashboard charts are shown: toggled from the View bar, saved per
+// browser (localStorage "dashboard-charts", { id: bool }). A chart missing
+// from the saved object (new, or never toggled) uses its default.
+const DASH_CHARTS = [
+  { id: "target", label: "Target vs. intake", on: true },
+  { id: "gap", label: "Daily gap", on: false },
+  { id: "weight", label: "Body weight", on: true },
+  { id: "rate", label: "Weight-change rate", on: false },
+  { id: "fitness", label: "Fitness & fatigue", on: false },
+  { id: "recovery", label: "HRV & resting HR", on: false },
+];
+function readDashCharts() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("dashboard-charts") || "{}") || {}; } catch (e) { saved = {}; }
+  const out = {};
+  for (const c of DASH_CHARTS) out[c.id] = typeof saved[c.id] === "boolean" ? saved[c.id] : c.on;
+  return out;
+}
+
+// Sticky (stays at the top while scrolling the dashboard), so the view and
+// the shown charts can be changed from beside any chart.
+// charts: [{ id, label, on, available, why }] (available false = no data yet:
+// the chip is disabled and says why).
+function DashViewBar({ view, onViewChange, rangeDays, charts, onToggleChart }) {
   const chip = (on) => on
     ? { padding: "5px 12px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink }
     : { padding: "5px 12px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
@@ -9798,6 +9856,20 @@ function DashViewBar({ view, onViewChange, rangeDays }) {
         <div style={{ fontSize: 11, color: dim, flex: "1 1 260px", lineHeight: 1.45 }}>
           Every chart shares this timeline and scrolls together.
           {view > rangeDays && <> Target, gap and weight-change rate cover the last {rangeDays} days of training data (Setup → Training data).</>}
+        </div>
+        <div style={{ flexBasis: "100%", height: 0 }} />
+        <div style={{ fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.06em", color: dim, fontWeight: 600 }}>Charts</div>
+        <div role="group" aria-label="Dashboard charts shown" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {charts.map((c) => {
+            const on = c.on && c.available;
+            return (
+              <button key={c.id} aria-pressed={on} disabled={!c.available} onClick={() => onToggleChart(c.id)}
+                title={!c.available ? c.why : on ? `Hide ${c.label}` : `Show ${c.label}`}
+                style={{ ...chip(on), ...(c.available ? null : { opacity: 0.45, cursor: "not-allowed" }) }}>
+                {c.label}
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>
@@ -9910,7 +9982,8 @@ function FitnessFatigueCard({ days, fetching, error, axis }) {
               <CartesianGrid stroke={line} vertical={false} />
               {dashXAxis(axis)}
               {dashYAxis({ allowDecimals: false })}
-              <Tooltip content={floatingTooltip(<FitnessTooltip />)} cursor={{ stroke: dim, strokeWidth: 1 }} />
+              {dashBandAnchor()}
+              <Tooltip content={floatingTooltip(<FitnessTooltip />, axis.pxPerDay / 2)} cursor={{ stroke: dim, strokeWidth: 1 }} />
               <Line type="monotone" dataKey="ctl" name="Fitness (CTL)" stroke={cyan} strokeWidth={2.5} dot={false} activeDot={{ r: 4, stroke: panel, strokeWidth: 2 }} isAnimationActive={false} />
               <Line type="monotone" dataKey="atl" name="Fatigue (ATL)" stroke={lavender} strokeWidth={1.5} dot={false} activeDot={{ r: 4, stroke: panel, strokeWidth: 2 }} isAnimationActive={false} />
             </ComposedChart>
@@ -9921,7 +9994,7 @@ function FitnessFatigueCard({ days, fetching, error, axis }) {
               <CartesianGrid stroke={line} vertical={false} />
               {dashXAxis(axis)}
               {dashYAxis({ allowDecimals: false })}
-              <Tooltip content={floatingTooltip(<FitnessTooltip />)} cursor={{ fill: line, opacity: 0.4 }} />
+              <Tooltip content={floatingTooltip(<FitnessTooltip />, axis.pxPerDay / 2)} cursor={{ fill: line, opacity: 0.4 }} />
               <ReferenceLine y={0} stroke={dim} />
               <Bar dataKey="form" name="Form (TSB)" radius={[2, 2, 2, 2]} isAnimationActive={false}>
                 {data.map((r, i) => <Cell key={i} fill={(formZone(r.form) || {}).color || line} />)}
@@ -10041,7 +10114,8 @@ function RecoveryCard({ log, intervalsDays, axis, viewDays }) {
                 <CartesianGrid stroke={line} vertical={false} />
                 {dashXAxis(axis)}
                 {dashYAxis({ allowDecimals: false, domain: [(lo) => Math.floor(lo - 3), (hi) => Math.ceil(hi + 3)] })}
-                <Tooltip content={floatingTooltip(<RecoveryTooltip series={s} />)} cursor={{ stroke: dim, strokeWidth: 1 }} />
+                {dashBandAnchor()}
+                <Tooltip content={floatingTooltip(<RecoveryTooltip series={s} />, axis.pxPerDay / 2)} cursor={{ stroke: dim, strokeWidth: 1 }} />
                 <Line dataKey={`${s.key}Avg`} name="7-day avg" type="monotone" stroke={s.color} strokeWidth={2} dot={false} activeDot={false} connectNulls isAnimationActive={false} />
                 <Line dataKey={s.key} name={s.label} stroke="transparent" strokeWidth={0} dot={dotFor(s)} activeDot={{ r: 5, fill: s.color, stroke: panel, strokeWidth: 2 }} connectNulls={false} isAnimationActive={false} />
               </ComposedChart>
