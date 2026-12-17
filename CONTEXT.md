@@ -41,6 +41,7 @@ index.html    Served as-is from the project root
 | `src/python/google_calendar.py` | Google Calendar API client + OAuth helpers used by `server.py`. |
 | `src/python/auth.py` | The app's own sign-in: one account (hashed password), cookie sessions, setup code, rate limiting. See Auth below. Tests: `test_auth.py` (unit + the real Handler on a throwaway data dir). |
 | `src/python/connectors/` | Connected apps: one `Connector` per provider (`strava.py`, `intervals.py`, `macrosfirst.py`) on a shared `base.py` (credential store, app config, HTTP client, OAuth state). See Connected apps below. Tests: `test_connectors.py`. |
+| `src/python/intervals_fitness.py` | Fitness / fatigue / form import + per-date cache for the dashboard chart (pure logic; tests `test_intervals_fitness.py`). See intervals.icu below. |
 | `src/python/repair_store.py` | One-off recovery tool for a corrupted `secrets/app_store.json` (see Concurrency below). Keep around. |
 | `assets/favicon.ico`, `assets/icon-*.png`, `assets/apple-touch-icon.png`, `assets/logo-header.png`, `configs/manifest.json`, `assets/logo-master.svg` | App icon set + PWA manifest. `logo-master.svg` (rounded icon), `logo-maskable.svg` (full-bleed, mark inside the safe zone) and `logo-small.svg` (favicon: heavier bars) are the editable sources. The mark is four bars leaning forward: three teal (swim, bike, run) and the fourth in amber (fuel). Re-render every PNG with `node assets/render_icons.js` (uses the preinstalled Playwright/Chromium), then rebuild the .ico with `convert assets/favicon-16x16.png assets/favicon-32x32.png assets/favicon.ico`. |
 
@@ -230,6 +231,21 @@ src/js/app.js` confirms the compiled output is valid JS.
   client: none was available. `INTERVALS.api_access()` gives the right headers either way.
 - Used for CTL/ATL/TSB (recovery/fatigue buffer) and as an activity-data fallback on dates
   Strava has nothing for.
+- **Fitness & fatigue chart** (Dashboard, `FitnessFatigueCard`): fitness (CTL), fatigue (ATL) and form
+  (TSB = CTL − ATL, bars colored by intervals.icu's form zones: < −30 high risk, −30…−10 optimal, −10…5
+  grey, 5…25 fresh, > 25 transition) exactly as intervals.icu reports them on its wellness records; the
+  app never recomputes them. `GET /api/intervals/fitness?days=N[&live=false][&refresh=true]&today=` →
+  `intervals_fitness.sync_fitness`, cached per date in `intervals_cache.json` → `fitness_by_date`
+  (`{ctl, atl, rampRate, ctlLoad, atlLoad}`, or `null` = asked, nothing there). Unlike an activity, a past
+  day's CTL/ATL changes when a workout syncs late, so a live call re-fetches the last
+  `FITNESS_LIVE_DAYS` (7) days; older days are fetched once. Page load and window changes use
+  `live=false` (only never-imported days); Dashboard "Sync now" and the first sync after connecting use
+  live. Every gap is fetched in one `wellness.json` request. The activity pull's wellness response also
+  feeds `fitness_by_date`. Window (6 wk / 3 mo / 6 mo / 1 yr, default 3 mo) is independent of
+  `rangeDays`, per browser in `localStorage` `fitness-days`. Hidden while intervals.icu isn't connected.
+- `intervals_cache.json` writes go through `update_intervals_cache(fn)` (reload-merge-save under
+  `_intervals_cache_lock`; network fetches stay outside it): Sync runs the activity and fitness pulls
+  side by side, and a bare load/save pair would drop one of them.
 
 ### MacrosFirst (nutrition) via its personal API
 - MacrosFirst now has its own personal API (`https://my.macrosfirst.com`, OpenAPI spec at

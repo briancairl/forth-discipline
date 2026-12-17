@@ -1565,6 +1565,17 @@
     const [rtCalError, setRtCalError] = useState(null);
     const [rtProjection, setRtProjection] = useState(null);
     const [rtProjectionError, setRtProjectionError] = useState(null);
+    const [fitness, setFitness] = useState({ days: [], fetchedAt: null });
+    const [fitnessFetching, setFitnessFetching] = useState(false);
+    const [fitnessError, setFitnessError] = useState(null);
+    const [fitnessDays, setFitnessDaysState] = useState(() => {
+      const v = parseInt(localStorage.getItem("fitness-days"), 10);
+      return FITNESS_WINDOWS.some((w) => w.days === v) ? v : 90;
+    });
+    function setFitnessDays(v) {
+      localStorage.setItem("fitness-days", String(v));
+      setFitnessDaysState(v);
+    }
     useEffect(() => {
       (async () => {
         const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync] = await Promise.all([
@@ -1745,7 +1756,10 @@
       if (!go.length) return;
       setPendingFirstSync((p) => p.filter((id) => !go.includes(id)));
       if (go.includes("strava")) fetchStrava();
-      if (go.includes("intervals")) fetchIntervals();
+      if (go.includes("intervals")) {
+        fetchIntervals();
+        fetchFitness({ live: true });
+      }
       if (go.includes("macrosfirst")) syncMacrosFirstAndPush();
     }, [loaded, pendingFirstSync, stravaStatus.connected, intervalsStatus.configured, macrosfirstStatus.connected]);
     useEffect(() => {
@@ -1914,6 +1928,25 @@
         return next;
       });
     }
+    async function fetchFitness({ live = false, days = fitnessDays } = {}) {
+      if (!intervalsStatus.configured) return;
+      setFitnessFetching(true);
+      setFitnessError(null);
+      try {
+        const today = toLocalISODate(/* @__PURE__ */ new Date());
+        const res = await fetch(`/api/intervals/fitness?days=${days}&live=${live}&today=${today}`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `intervals.icu fitness request failed (${res.status}).`);
+        setFitness({ days: data.days || [], fetchedAt: (/* @__PURE__ */ new Date()).toISOString() });
+      } catch (e) {
+        setFitnessError(e.message || "Could not load fitness and fatigue from intervals.icu.");
+      } finally {
+        setFitnessFetching(false);
+      }
+    }
+    useEffect(() => {
+      if (loaded && intervalsStatus.configured) fetchFitness({ days: fitnessDays });
+    }, [loaded, intervalsStatus.configured, fitnessDays]);
     async function fetchIntervals(dates) {
       if (!intervalsStatus.configured) return [];
       if (dates && dates.length === 0) return [];
@@ -2012,7 +2045,7 @@
     async function syncAll() {
       setSyncAllRunning(true);
       try {
-        await Promise.all([fetchIntervals(), fetchStrava(), syncMacrosFirst()]);
+        await Promise.all([fetchIntervals(), fetchFitness({ live: true }), fetchStrava(), syncMacrosFirst()]);
         requestMacrosFirstTargetPush();
         if (profile.raceTrainingMode) recalibrateRaceTraining();
       } finally {
@@ -2680,7 +2713,14 @@
         rtProjectionError: profile.raceTrainingMode ? rtProjectionError : null,
         rtCalibrating,
         rtCalError,
-        onRtRecalibrate: recalibrateRaceTraining
+        onRtRecalibrate: recalibrateRaceTraining,
+        fitness: intervalsStatus.configured ? {
+          days: fitness.days,
+          window: fitnessDays,
+          onWindowChange: setFitnessDays,
+          fetching: fitnessFetching,
+          error: fitnessError
+        } : null
       }
     )));
   }
@@ -6631,7 +6671,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       running ? "Syncing\u2026" : "Sync now"
     ), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11.5, fontFamily: mono, color: dim } }, connected.map((s) => /* @__PURE__ */ React.createElement("span", { key: s.name, style: { display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: s.error ? ICONS.warn : ICONS.check, size: 11, color: s.error ? coral : mint }), s.name, " \xB7 ", fmtTime(s.lastSynced)))), !running && finishedAt && errors.length === 0 && connected.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: mint, display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 12, color: mint }), " Synced"), missing.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim, marginLeft: "auto" } }, "Not connected: ", missing.map((s) => s.name).join(", "), " \xB7", " ", /* @__PURE__ */ React.createElement("button", { onClick: onOpenSetup, style: { background: "none", border: "none", padding: 0, color: cyan, cursor: "pointer", fontSize: 11.5 } }, "Setup"))), errors.map((s) => /* @__PURE__ */ React.createElement(Banner, { key: s.name, kind: "error" }, s.name, ": ", s.error)));
   }
-  function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate }) {
+  function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate, fitness }) {
     var _a;
     const wUnit = weightUnitLabel(units);
     const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
@@ -6715,7 +6755,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           style: showFuelingRef ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: amber, color: ink } : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim }
         },
         "Fueling ref"
-      ))), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 280, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), (visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "grams", orientation: "right", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, label: { value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 } }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(TargetStackTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "demand", name: "Modeled TDEE (kcal)", fill: panel2, stroke: line, strokeWidth: 1, radius: [2, 2, 0, 0] }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "target", name: "Target (kcal)", stroke: cyan, strokeWidth: 2, dot: false, strokeDasharray: goalParams.sign !== 0 ? "5 3" : void 0, connectNulls: true }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "intake", name: "Intake (kcal)", stroke: amber, strokeWidth: 2.2, dot: { r: 2.5, fill: amber }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbs", name: "Carbs actual (g)", stroke: mint, strokeWidth: 2, dot: { r: 2, fill: mint }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbTargetG", name: "Carbs target (g)", stroke: mint, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "protein", name: "Protein actual (g)", stroke: lavender, strokeWidth: 2, dot: { r: 2, fill: lavender }, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "proteinTargetG", name: "Protein target (g)", stroke: lavender, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fat", name: "Fat actual (g)", stroke: gold, strokeWidth: 2, dot: { r: 2, fill: gold }, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fatTargetG", name: "Fat target (g)", stroke: gold, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true })))), showFuelingRef && /* @__PURE__ */ React.createElement(FuelingReferencePanel, { fuelingByTier, recreational: recreationalCarbs })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" } }, "Daily gap (intake \u2212 target)"), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 200, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(CustomTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "gap", name: "Gap (kcal)", radius: [2, 2, 2, 2] }, rows.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint }))))))), (rtProjection || rtProjectionError) && /* @__PURE__ */ React.createElement(RaceTrainingProjection, { projection: rtProjection, error: rtProjectionError }), hasWeight && /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Body weight"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["actual", "Actual", dim], ["rollingAvg", "7-day avg", cyan], ...targetWeightKg !== null ? [["target", "Target", gold]] : []].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
+      ))), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 280, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), (visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "grams", orientation: "right", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, label: { value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 } }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(TargetStackTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "demand", name: "Modeled TDEE (kcal)", fill: panel2, stroke: line, strokeWidth: 1, radius: [2, 2, 0, 0] }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "target", name: "Target (kcal)", stroke: cyan, strokeWidth: 2, dot: false, strokeDasharray: goalParams.sign !== 0 ? "5 3" : void 0, connectNulls: true }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "intake", name: "Intake (kcal)", stroke: amber, strokeWidth: 2.2, dot: { r: 2.5, fill: amber }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbs", name: "Carbs actual (g)", stroke: mint, strokeWidth: 2, dot: { r: 2, fill: mint }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbTargetG", name: "Carbs target (g)", stroke: mint, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "protein", name: "Protein actual (g)", stroke: lavender, strokeWidth: 2, dot: { r: 2, fill: lavender }, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "proteinTargetG", name: "Protein target (g)", stroke: lavender, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fat", name: "Fat actual (g)", stroke: gold, strokeWidth: 2, dot: { r: 2, fill: gold }, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fatTargetG", name: "Fat target (g)", stroke: gold, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true })))), showFuelingRef && /* @__PURE__ */ React.createElement(FuelingReferencePanel, { fuelingByTier, recreational: recreationalCarbs })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" } }, "Daily gap (intake \u2212 target)"), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 200, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(CustomTooltip, null)) }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "gap", name: "Gap (kcal)", radius: [2, 2, 2, 2] }, rows.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint }))))))), fitness && /* @__PURE__ */ React.createElement(FitnessFatigueCard, { ...fitness }), (rtProjection || rtProjectionError) && /* @__PURE__ */ React.createElement(RaceTrainingProjection, { projection: rtProjection, error: rtProjectionError }), hasWeight && /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Body weight"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["actual", "Actual", dim], ["rollingAvg", "7-day avg", cyan], ...targetWeightKg !== null ? [["target", "Target", gold]] : []].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
         "button",
         {
           key,
@@ -6845,6 +6885,42 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     ));
   }
   const floatingTooltip = (el) => /* @__PURE__ */ React.createElement(FloatingTooltip, null, el);
+  const FITNESS_WINDOWS = [
+    { days: 42, label: "6 wk" },
+    { days: 90, label: "3 mo" },
+    { days: 180, label: "6 mo" },
+    { days: 365, label: "1 yr" }
+  ];
+  const FORM_ZONES = [
+    { min: 25, label: "Transition", color: amber, blurb: "very fresh: fitness is fading" },
+    { min: 5, label: "Fresh", color: cyan, blurb: "rested, ready to race" },
+    { min: -10, label: "Grey zone", color: dim, blurb: "maintaining" },
+    { min: -30, label: "Optimal", color: mint, blurb: "productive training" },
+    { min: -Infinity, label: "High risk", color: coral, blurb: "deep fatigue: overreaching" }
+  ];
+  function formZone(form) {
+    if (form === null || form === void 0) return null;
+    return FORM_ZONES.find((z) => form >= z.min);
+  }
+  function FitnessTooltip({ active, payload, bare }) {
+    var _a;
+    if (!active || !payload || !payload.length) return null;
+    const r = (_a = payload[0]) == null ? void 0 : _a.payload;
+    if (!r) return null;
+    const zone = formZone(r.form);
+    const row = (label, value, color, digits = 1) => /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", gap: 16 } }, /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: 6 } }, color && /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 2, background: color, display: "inline-block" } }), label), /* @__PURE__ */ React.createElement("span", null, value === null || value === void 0 ? "\u2014" : fmt(value, digits)));
+    return /* @__PURE__ */ React.createElement("div", { style: bare ? { padding: "10px 12px 8px", fontFamily: mono, fontSize: 12, color: paper } : { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper } }, /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginBottom: 6 } }, fmtCalDate(r.date)), row("Fitness (CTL)", r.ctl, cyan), row("Fatigue (ATL)", r.atl, lavender), row("Form (TSB)", r.form, zone && zone.color), zone && /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 2, textAlign: "right" } }, zone.label), r.rampRate !== null && r.rampRate !== void 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}`, color: dim } }, row("Ramp rate", r.rampRate, null)));
+  }
+  function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching, error }) {
+    const data = useMemo(() => days.map((d) => ({ ...d, label: fmtCalDate(d.date) })), [days]);
+    const latest = data.length ? data[data.length - 1] : null;
+    const latestZone = latest ? formZone(latest.form) : null;
+    const tickInterval = Math.max(0, Math.ceil(data.length / 8) - 1);
+    const axisTick = { fill: dim, fontSize: 11, fontFamily: mono };
+    const chip = (on) => on ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink } : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
+    const legendSwatch = (color, thin) => /* @__PURE__ */ React.createElement("span", { style: { width: 14, height: 0, borderTop: `${thin ? 2 : 3}px solid ${color}`, display: "inline-block" } });
+    return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 12px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 6, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "baseline", gap: 8 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Fitness & fatigue"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim } }, "from intervals.icu", fetching ? " \xB7 updating\u2026" : "")), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, FITNESS_WINDOWS.map((w) => /* @__PURE__ */ React.createElement("button", { key: w.days, onClick: () => onWindowChange(w.days), style: chip(windowDays === w.days) }, w.label)))), latest && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 18, flexWrap: "wrap", fontFamily: mono, fontSize: 12, color: dim, margin: "0 4px 12px" } }, /* @__PURE__ */ React.createElement("span", null, legendSwatch(cyan), " Fitness ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(latest.ctl, 0))), /* @__PURE__ */ React.createElement("span", null, legendSwatch(lavender, true), " Fatigue ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(latest.atl, 0))), /* @__PURE__ */ React.createElement("span", null, "Form ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, latest.form !== null ? `${latest.form >= 0 ? "+" : ""}${fmt(latest.form, 0)}` : "\u2014"), latestZone && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 ", /* @__PURE__ */ React.createElement("span", { style: { color: latestZone.color } }, "\u25A0"), " ", latestZone.label)), latest.date !== toLocalISODate(/* @__PURE__ */ new Date()) && /* @__PURE__ */ React.createElement("span", null, "as of ", fmtCalDate(latest.date))), error && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "flex-start", fontSize: 12, color: coral, margin: "0 4px 10px" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 14, color: coral }), " ", /* @__PURE__ */ React.createElement("span", null, error)), !data.length ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, padding: "24px 4px" } }, fetching ? "Importing fitness and fatigue from intervals.icu\u2026" : error ? null : "intervals.icu has no fitness data for this period yet.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { width: "100%", height: 220 } }, /* @__PURE__ */ React.createElement(ResponsiveContainer, { width: "100%", height: "100%" }, /* @__PURE__ */ React.createElement(ComposedChart, { data, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: axisTick, axisLine: { stroke: line }, tickLine: false, interval: tickInterval }), /* @__PURE__ */ React.createElement(YAxis, { tick: axisTick, axisLine: false, tickLine: false, allowDecimals: false }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(FitnessTooltip, null)), cursor: { stroke: dim, strokeWidth: 1 } }), /* @__PURE__ */ React.createElement(Line, { type: "monotone", dataKey: "ctl", name: "Fitness (CTL)", stroke: cyan, strokeWidth: 2.5, dot: false, activeDot: { r: 4, stroke: panel, strokeWidth: 2 }, isAnimationActive: false }), /* @__PURE__ */ React.createElement(Line, { type: "monotone", dataKey: "atl", name: "Fatigue (ATL)", stroke: lavender, strokeWidth: 1.5, dot: false, activeDot: { r: 4, stroke: panel, strokeWidth: 2 }, isAnimationActive: false })))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, margin: "10px 4px 4px" } }, "Form (fitness \u2212 fatigue)"), /* @__PURE__ */ React.createElement("div", { style: { width: "100%", height: 110 } }, /* @__PURE__ */ React.createElement(ResponsiveContainer, { width: "100%", height: "100%" }, /* @__PURE__ */ React.createElement(ComposedChart, { data, margin: { top: 4, right: 12, left: -14, bottom: 0 }, barCategoryGap: data.length > 120 ? 0 : "12%" }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: axisTick, axisLine: { stroke: line }, tickLine: false, interval: tickInterval }), /* @__PURE__ */ React.createElement(YAxis, { tick: axisTick, axisLine: false, tickLine: false, allowDecimals: false }), /* @__PURE__ */ React.createElement(Tooltip, { content: floatingTooltip(/* @__PURE__ */ React.createElement(FitnessTooltip, null)), cursor: { fill: line, opacity: 0.4 } }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "form", name: "Form (TSB)", radius: [2, 2, 2, 2], isAnimationActive: false }, data.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: (formZone(r.form) || {}).color || line })))))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: dim, margin: "8px 4px 0" } }, FORM_ZONES.map((z) => /* @__PURE__ */ React.createElement("span", { key: z.label, title: z.blurb, style: { display: "inline-flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: z.color, display: "inline-block" } }), z.label, " ", /* @__PURE__ */ React.createElement("span", { style: { opacity: 0.75 } }, z.min === -Infinity ? "< \u221230" : z.min === 25 ? "> 25" : `${z.min} to ${FORM_ZONES[FORM_ZONES.indexOf(z) - 1].min}`))))));
+  }
   const RATE_SERIES_KEYS = /* @__PURE__ */ new Set(["actualRate", "goalRate"]);
   function CustomTooltip({ active, payload, label, bare }) {
     var _a;

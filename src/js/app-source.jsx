@@ -1951,6 +1951,22 @@ function App() {
   const [rtProjection, setRtProjection] = useState(null);
   const [rtProjectionError, setRtProjectionError] = useState(null);
 
+  // Fitness (CTL) / fatigue (ATL) / form (TSB) as intervals.icu reports them,
+  // for the dashboard's chart. Imported and cached per date server-side
+  // (GET /api/intervals/fitness, intervals_fitness.py); its window is a
+  // per-browser preference, independent of rangeDays.
+  const [fitness, setFitness] = useState({ days: [], fetchedAt: null });
+  const [fitnessFetching, setFitnessFetching] = useState(false);
+  const [fitnessError, setFitnessError] = useState(null);
+  const [fitnessDays, setFitnessDaysState] = useState(() => {
+    const v = parseInt(localStorage.getItem("fitness-days"), 10);
+    return FITNESS_WINDOWS.some((w) => w.days === v) ? v : 90;
+  });
+  function setFitnessDays(v) {
+    localStorage.setItem("fitness-days", String(v));
+    setFitnessDaysState(v);
+  }
+
   useEffect(() => {
     (async () => {
       const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync] = await Promise.all([
@@ -2186,7 +2202,7 @@ function App() {
     if (!go.length) return;
     setPendingFirstSync((p) => p.filter((id) => !go.includes(id)));
     if (go.includes("strava")) fetchStrava();
-    if (go.includes("intervals")) fetchIntervals();
+    if (go.includes("intervals")) { fetchIntervals(); fetchFitness({ live: true }); }
     if (go.includes("macrosfirst")) syncMacrosFirstAndPush();
   }, [loaded, pendingFirstSync, stravaStatus.connected, intervalsStatus.configured, macrosfirstStatus.connected]);
   // Safety net: if a status check never answers, don't sit on "Loading…".
@@ -2392,6 +2408,30 @@ function App() {
     });
   }
 
+  // live: also re-fetch the last week (intervals.icu recomputes it when a
+  // workout syncs late); without it only never-fetched days are asked for.
+  async function fetchFitness({ live = false, days = fitnessDays } = {}) {
+    if (!intervalsStatus.configured) return;
+    setFitnessFetching(true);
+    setFitnessError(null);
+    try {
+      const today = toLocalISODate(new Date());
+      const res = await fetch(`/api/intervals/fitness?days=${days}&live=${live}&today=${today}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `intervals.icu fitness request failed (${res.status}).`);
+      setFitness({ days: data.days || [], fetchedAt: new Date().toISOString() });
+    } catch (e) {
+      setFitnessError(e.message || "Could not load fitness and fatigue from intervals.icu.");
+    } finally {
+      setFitnessFetching(false);
+    }
+  }
+  // Page load and window changes: cached days come from the server's cache,
+  // only days never imported are fetched. Sync now refreshes the recent ones.
+  useEffect(() => {
+    if (loaded && intervalsStatus.configured) fetchFitness({ days: fitnessDays });
+  }, [loaded, intervalsStatus.configured, fitnessDays]);
+
   async function fetchIntervals(dates) {
     if (!intervalsStatus.configured) return [];
     if (dates && dates.length === 0) return [];
@@ -2511,7 +2551,7 @@ function App() {
   async function syncAll() {
     setSyncAllRunning(true);
     try {
-      await Promise.all([fetchIntervals(), fetchStrava(), syncMacrosFirst()]);
+      await Promise.all([fetchIntervals(), fetchFitness({ live: true }), fetchStrava(), syncMacrosFirst()]);
       requestMacrosFirstTargetPush();
       // New activities / food / weigh-ins: re-fit the personal models now
       // rather than waiting for the server's next poll.
@@ -3334,7 +3374,11 @@ function App() {
             targetWeightKg={parseFloat(profile.targetWeightKg) || null} units={units} targetWindowDays={targetWindowDays}
             rtStatus={rtStatus} rtProjection={profile.raceTrainingMode ? rtProjection : null}
             rtProjectionError={profile.raceTrainingMode ? rtProjectionError : null}
-            rtCalibrating={rtCalibrating} rtCalError={rtCalError} onRtRecalibrate={recalibrateRaceTraining} />
+            rtCalibrating={rtCalibrating} rtCalError={rtCalError} onRtRecalibrate={recalibrateRaceTraining}
+            fitness={intervalsStatus.configured ? {
+              days: fitness.days, window: fitnessDays, onWindowChange: setFitnessDays,
+              fetching: fitnessFetching, error: fitnessError,
+            } : null} />
         )}
       </div>
     </div>
@@ -8648,7 +8692,7 @@ function DashboardSyncBar({ onSync, running, finishedAt, sources, onOpenSetup })
   );
 }
 
-function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate }) {
+function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate, fitness }) {
   const wUnit = weightUnitLabel(units);
   const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
   const [visibleWeightSeries, setVisibleWeightSeries] = useState({ actual: true, rollingAvg: true, target: true });
@@ -8828,6 +8872,8 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, recreationalCarbs, go
           </div>
         </div>
       </div>
+
+      {fitness && <FitnessFatigueCard {...fitness} />}
 
       {(rtProjection || rtProjectionError) && <RaceTrainingProjection projection={rtProjection} error={rtProjectionError} />}
 
@@ -9357,6 +9403,154 @@ function FloatingTooltip({ children, ...props }) {
   );
 }
 const floatingTooltip = (el) => <FloatingTooltip>{el}</FloatingTooltip>;
+
+// ---------- Fitness & fatigue (intervals.icu) ----------
+// CTL (fitness, 42-day load), ATL (fatigue, 7-day load) and form (TSB =
+// CTL − ATL), exactly as intervals.icu computes them — this app doesn't
+// recompute them. Form zones are intervals.icu's own bands.
+const FITNESS_WINDOWS = [
+  { days: 42, label: "6 wk" },
+  { days: 90, label: "3 mo" },
+  { days: 180, label: "6 mo" },
+  { days: 365, label: "1 yr" },
+];
+const FORM_ZONES = [
+  { min: 25, label: "Transition", color: amber, blurb: "very fresh: fitness is fading" },
+  { min: 5, label: "Fresh", color: cyan, blurb: "rested, ready to race" },
+  { min: -10, label: "Grey zone", color: dim, blurb: "maintaining" },
+  { min: -30, label: "Optimal", color: mint, blurb: "productive training" },
+  { min: -Infinity, label: "High risk", color: coral, blurb: "deep fatigue: overreaching" },
+];
+function formZone(form) {
+  if (form === null || form === undefined) return null;
+  return FORM_ZONES.find((z) => form >= z.min);
+}
+
+function FitnessTooltip({ active, payload, bare }) {
+  if (!active || !payload || !payload.length) return null;
+  const r = payload[0]?.payload;
+  if (!r) return null;
+  const zone = formZone(r.form);
+  const row = (label, value, color, digits = 1) => (
+    <div style={{ display: "flex", justifyContent: "space-between", gap: 16 }}>
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+        {color && <span style={{ width: 8, height: 8, borderRadius: 2, background: color, display: "inline-block" }} />}
+        {label}
+      </span>
+      <span>{value === null || value === undefined ? "—" : fmt(value, digits)}</span>
+    </div>
+  );
+  return (
+    <div style={bare
+      ? { padding: "10px 12px 8px", fontFamily: mono, fontSize: 12, color: paper }
+      : { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper }}>
+      <div style={{ color: dim, marginBottom: 6 }}>{fmtCalDate(r.date)}</div>
+      {row("Fitness (CTL)", r.ctl, cyan)}
+      {row("Fatigue (ATL)", r.atl, lavender)}
+      {row("Form (TSB)", r.form, zone && zone.color)}
+      {zone && <div style={{ color: dim, marginTop: 2, textAlign: "right" }}>{zone.label}</div>}
+      {r.rampRate !== null && r.rampRate !== undefined && (
+        <div style={{ marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}`, color: dim }}>
+          {row("Ramp rate", r.rampRate, null)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FitnessFatigueCard({ days, window: windowDays, onWindowChange, fetching, error }) {
+  const data = useMemo(() => days.map((d) => ({ ...d, label: fmtCalDate(d.date) })), [days]);
+  const latest = data.length ? data[data.length - 1] : null;
+  const latestZone = latest ? formZone(latest.form) : null;
+  // About 8 date ticks whatever the window.
+  const tickInterval = Math.max(0, Math.ceil(data.length / 8) - 1);
+  const axisTick = { fill: dim, fontSize: 11, fontFamily: mono };
+  const chip = (on) => on
+    ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: cyan, color: ink }
+    : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim };
+  const legendSwatch = (color, thin) => (
+    <span style={{ width: 14, height: 0, borderTop: `${thin ? 2 : 3}px solid ${color}`, display: "inline-block" }} />
+  );
+  return (
+    <div className="card" style={{ padding: "20px 20px 12px" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 6, padding: "0 4px" }}>
+        <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+          <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14 }}>Fitness &amp; fatigue</div>
+          <div style={{ fontSize: 11, color: dim }}>from intervals.icu{fetching ? " · updating…" : ""}</div>
+        </div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {FITNESS_WINDOWS.map((w) => (
+            <button key={w.days} onClick={() => onWindowChange(w.days)} style={chip(windowDays === w.days)}>{w.label}</button>
+          ))}
+        </div>
+      </div>
+
+      {latest && (
+        <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontFamily: mono, fontSize: 12, color: dim, margin: "0 4px 12px" }}>
+          <span>{legendSwatch(cyan)} Fitness <b style={{ color: paper }}>{fmt(latest.ctl, 0)}</b></span>
+          <span>{legendSwatch(lavender, true)} Fatigue <b style={{ color: paper }}>{fmt(latest.atl, 0)}</b></span>
+          <span>
+            Form <b style={{ color: paper }}>{latest.form !== null ? `${latest.form >= 0 ? "+" : ""}${fmt(latest.form, 0)}` : "—"}</b>
+            {latestZone && <> · <span style={{ color: latestZone.color }}>■</span> {latestZone.label}</>}
+          </span>
+          {latest.date !== toLocalISODate(new Date()) && <span>as of {fmtCalDate(latest.date)}</span>}
+        </div>
+      )}
+
+      {error && (
+        <div style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 12, color: coral, margin: "0 4px 10px" }}>
+          <Icon path={ICONS.warn} size={14} color={coral} /> <span>{error}</span>
+        </div>
+      )}
+
+      {!data.length ? (
+        <div style={{ fontSize: 12.5, color: dim, padding: "24px 4px" }}>
+          {fetching ? "Importing fitness and fatigue from intervals.icu…"
+            : error ? null
+            : "intervals.icu has no fitness data for this period yet."}
+        </div>
+      ) : (
+        <>
+          <div style={{ width: "100%", height: 220 }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={data} margin={{ top: 4, right: 12, left: -14, bottom: 0 }}>
+                <CartesianGrid stroke={line} vertical={false} />
+                <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: line }} tickLine={false} interval={tickInterval} />
+                <YAxis tick={axisTick} axisLine={false} tickLine={false} allowDecimals={false} />
+                <Tooltip content={floatingTooltip(<FitnessTooltip />)} cursor={{ stroke: dim, strokeWidth: 1 }} />
+                <Line type="monotone" dataKey="ctl" name="Fitness (CTL)" stroke={cyan} strokeWidth={2.5} dot={false} activeDot={{ r: 4, stroke: panel, strokeWidth: 2 }} isAnimationActive={false} />
+                <Line type="monotone" dataKey="atl" name="Fatigue (ATL)" stroke={lavender} strokeWidth={1.5} dot={false} activeDot={{ r: 4, stroke: panel, strokeWidth: 2 }} isAnimationActive={false} />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+          <div style={{ fontSize: 11, color: dim, margin: "10px 4px 4px" }}>Form (fitness − fatigue)</div>
+          <div style={{ width: "100%", height: 110 }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={data} margin={{ top: 4, right: 12, left: -14, bottom: 0 }} barCategoryGap={data.length > 120 ? 0 : "12%"}>
+                <CartesianGrid stroke={line} vertical={false} />
+                <XAxis dataKey="label" tick={axisTick} axisLine={{ stroke: line }} tickLine={false} interval={tickInterval} />
+                <YAxis tick={axisTick} axisLine={false} tickLine={false} allowDecimals={false} />
+                <Tooltip content={floatingTooltip(<FitnessTooltip />)} cursor={{ fill: line, opacity: 0.4 }} />
+                <ReferenceLine y={0} stroke={dim} />
+                <Bar dataKey="form" name="Form (TSB)" radius={[2, 2, 2, 2]} isAnimationActive={false}>
+                  {data.map((r, i) => <Cell key={i} fill={(formZone(r.form) || {}).color || line} />)}
+                </Bar>
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: dim, margin: "8px 4px 0" }}>
+            {FORM_ZONES.map((z) => (
+              <span key={z.label} title={z.blurb} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <span style={{ width: 9, height: 9, borderRadius: 2, background: z.color, display: "inline-block" }} />
+                {z.label} <span style={{ opacity: 0.75 }}>{z.min === -Infinity ? "< −30" : z.min === 25 ? "> 25" : `${z.min} to ${FORM_ZONES[FORM_ZONES.indexOf(z) - 1].min}`}</span>
+              </span>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 const RATE_SERIES_KEYS = new Set(["actualRate", "goalRate"]);
 function CustomTooltip({ active, payload, label, bare }) {

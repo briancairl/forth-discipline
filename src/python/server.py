@@ -169,6 +169,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import schedule_sync
 import race_training
+import intervals_fitness
 import expenditure_audit
 import macrosfirst_targets
 import calendar_export
@@ -509,6 +510,22 @@ def load_intervals_cache():
 
 def save_intervals_cache(cache):
     save_json(INTERVALS_CACHE_PATH, cache)
+
+
+# Two requests can write intervals_cache.json at once (the dashboard's Sync
+# runs the activity pull and the fitness pull side by side). save_json is
+# atomic, so the file can't be corrupted, but a bare load/save pair would
+# drop the other request's update. Network fetches happen outside the lock;
+# only the reload-merge-save is held.
+_intervals_cache_lock = threading.Lock()
+
+
+def update_intervals_cache(mutate_fn):
+    with _intervals_cache_lock:
+        cache = load_intervals_cache()
+        mutate_fn(cache)
+        save_intervals_cache(cache)
+        return cache
 
 
 # Connected apps (connectors/): every provider credential lives in
@@ -1929,10 +1946,21 @@ class Handler(BaseHTTPRequestHandler):
                         if d:
                             fetched_wellness_by_date[d] = w
 
-                    for d in dates_to_fetch:
-                        acts_by_date[d] = fetched_acts_by_date.get(d, [])
-                        wellness_by_date[d] = fetched_wellness_by_date.get(d)  # may be None — cached as such
-                    save_intervals_cache(cache)
+                    fetched_span = date_range(oldest_f, newest_f)
+
+                    def _merge(c):
+                        c_acts = c.setdefault("activities_by_date", {})
+                        c_well = c.setdefault("wellness_by_date", {})
+                        for d in dates_to_fetch:
+                            c_acts[d] = fetched_acts_by_date.get(d, [])
+                            c_well[d] = fetched_wellness_by_date.get(d)  # may be None — cached as such
+                        # The same wellness records carry fitness/fatigue
+                        # (CTL/ATL): keep the fitness chart's cache current too.
+                        intervals_fitness.merge_wellness(c, well_data, fetched_span)
+
+                    cache = update_intervals_cache(_merge)
+                    acts_by_date = cache["activities_by_date"]
+                    wellness_by_date = cache["wellness_by_date"]
                 except urllib.error.HTTPError as e:
                     body = e.read().decode()
                     return self._send_json({"error": f"intervals.icu API error {e.code}: {body}"}, 502)
@@ -1952,6 +1980,46 @@ class Handler(BaseHTTPRequestHandler):
                 "fromCache": len(requested_dates) - len(dates_to_fetch),
                 "fetchedFromIntervals": len(dates_to_fetch),
             })
+
+        # Fitness (CTL) / fatigue (ATL) / form (TSB) per day as intervals.icu
+        # computes them, for the dashboard chart. Cached per date in
+        # intervals_cache.json ("fitness_by_date", intervals_fitness.py).
+        #   ?days=N         window ending today (default 90, max 730)
+        #   ?live=false     only fetch dates never fetched (page load); the
+        #                   default also re-fetches the last 7 days, which
+        #                   intervals.icu recomputes when a workout syncs late
+        #   ?refresh=true   re-fetch the whole window
+        if path == "/api/intervals/fitness":
+            cfg = get_intervals_config()
+            if not cfg:
+                return self._send_json({"error": "intervals.icu isn't connected. Connect it in Setup → Connected Apps."}, 409)
+            try:
+                days = int(qs.get("days", ["90"])[0])
+            except ValueError:
+                return self._send_json({"error": "days must be an integer"}, 400)
+            live = qs.get("live", ["true"])[0].lower() != "false"
+            force_refresh = qs.get("refresh", ["false"])[0].lower() == "true"
+            # The browser's date, like the other "today"s (the Docker image's
+            # clock is UTC); the server's local date otherwise.
+            today = qs.get("today", [""])[0]
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today or ""):
+                today = time.strftime("%Y-%m-%d", time.localtime())
+
+            def fetch(oldest, newest):
+                url = (f"{INTERVALS_API}/athlete/{cfg['athlete_id']}/wellness.json"
+                       f"?oldest={oldest}&newest={newest}")
+                return http_get_json_headers(url, cfg["headers"]) or []
+
+            try:
+                series, fetched = intervals_fitness.sync_fitness(
+                    load_intervals_cache, update_intervals_cache, fetch, today, days,
+                    live=live, refresh=force_refresh)
+            except urllib.error.HTTPError as e:
+                body = e.read().decode(errors="replace")
+                return self._send_json({"error": f"intervals.icu API error {e.code}: {body}"}, 502)
+            except (urllib.error.URLError, OSError) as e:
+                return self._send_json({"error": f"Couldn't reach intervals.icu: {e}"}, 502)
+            return self._send_json({"days": series, "today": today, "fetchedDays": fetched})
 
         if path == "/api/strava/activities":
             tokens = strava_tokens()
