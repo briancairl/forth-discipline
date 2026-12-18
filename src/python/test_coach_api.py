@@ -123,6 +123,25 @@ class CoachApiTests(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/api/schedule/history/version?id={before['id']}")[1]["schedule"], mine)
         self.assertEqual(self.call("POST", "/api/schedule/history/restore", {"id": "nope"})[0], 404)
 
+    def test_feedback_and_protect(self):
+        st, out = self.call("POST", "/api/coach/feedback/parse", {"text": "at least keep the swim on Monday"})
+        self.assertEqual((out["protect"][0]["sport"], out["protect"][0]["weekday"]), ("Swim", 1))
+        st, out = self.call("POST", "/api/coach/feedback", {"text": "at least keep the swim on Monday",
+                                                             "protect": [{"sport": "Swim", "weekday": 1}]})
+        self.assertEqual(st, 200)
+        self.assertEqual(out["feedback"][-1]["text"], "at least keep the swim on Monday")
+        self.assertEqual(out["protected"][-1]["sport"], "Swim")
+        st, out = self.call("POST", "/api/coach/protect", {"entryId": "rec1"})
+        self.assertEqual(out["protected"][-1]["entryId"], "rec1")
+        self.assertEqual(self.call("POST", "/api/coach/protect", {"entryId": "race1"})[0], 400)
+        self.assertEqual(self.call("POST", "/api/coach/feedback", {"text": " "})[0], 400)
+        ov = self.call("GET", "/api/coach")[1]
+        self.assertEqual(len(ov["protected"]), 2)
+        st, out = self.call("POST", "/api/coach/protect/delete", {"id": ov["protected"][0]["id"]})
+        self.assertEqual(len(out["protected"]), 1)
+        st, out = self.call("POST", "/api/coach/feedback/delete", {"id": ov["feedback"][0]["id"]})
+        self.assertEqual(out["feedback"], [])
+
     def test_answers(self):
         st, out = self.call("POST", "/api/coach/answer", {"question": "Hilly course?", "answer": "Yes, 1200 m"})
         self.assertEqual(st, 200)

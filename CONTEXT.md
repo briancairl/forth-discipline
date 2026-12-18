@@ -831,6 +831,19 @@ stance). Two layers over one digest (`build_digest`):
   `beforeLiveMin` (`coachBlockApplicable`), with `adjustOccurrences` (the Designer's split rules, for duration and
   zone), quantized to 5 min and capped at the day limits when a week grows; `add_weekly` adds one recurring entry.
   Same Apply / Dismiss / Undo / applied-key bookkeeping and schedule-history tagging as session changes.
+- **The athlete's instructions** ("Your instructions to the coach" on the tab): free-text notes (`coach-feedback`,
+  max 30) go to Claude with every review (`digest.athleteInstructions`) as the athlete's own decisions; **keep-as-
+  planned rules** (`coach-protected`, max 50: `{entryId}` = a session series, or `{sport?, weekday?}` with 0 =
+  Sunday) are enforced in code: `occ_protected` makes `validate_schedule_change` drop any change to such a session
+  and `validate_block_change` leave such sessions out (the browser's `coachKeptRule` skips them when applying a
+  block change too). Created from a "Keep" button on a proposed change (protects that entry; a recurring one
+  every week), from the "Always keep <sport> on <day>" picker, or from a note: `parse_feedback` turns a keep word
+  plus a sport and/or weekday ("at least keep the swim on Monday") into suggested rules the athlete ticks.
+  **Revise**: under an AI review, feedback text re-runs the review with the previous one and the feedback
+  (`POST /api/coach/review {ai, feedback, reviseOf}` → `run_agent(revision=…)`, `<revision_request>` in the
+  prompt); the revised review carries `revisionOf` / `revisionFeedback`, and "remember" also saves it as a note
+  (with any keep rules it names). Endpoints: `POST /api/coach/feedback {text, protect}`, `/feedback/parse`,
+  `/feedback/delete`, `/protect`, `/protect/delete`.
 - **Race goals**: on the race entry (`goalTime` "H:MM:SS", `goalPriority` A/B/C, `goalNotes`, optional
   `raceDistanceKm` for names that don't say the distance), set from the coach's question, "Set goal" on a race
   row, or the race editor (`RaceGoalFields`; `scheduleEntryFromForm` carries them). `race_profile` reads the
@@ -839,7 +852,8 @@ stance). Two layers over one digest (`build_digest`):
   speed, swim pace, a run fade and transitions for triathlon), leaning slow because training isn't all-out.
   Feasibility = the goal's gap to that estimate vs per-stance bands. Claude's own judgement replaces it, except
   that it can't call a race with a goal "no_goal" (or the reverse).
-- **Storage / endpoints**: `coach-reviews` (newest first, max 20), `coach-answers` (max 50), `coach-schedule-applied` (max 300). `GET /api/coach[?stance=]`
+- **Storage / endpoints**: `coach-reviews` (newest first, max 20), `coach-answers` (max 50), `coach-schedule-applied` (max 300),
+  `coach-feedback` (max 30), `coach-protected` (max 50). `GET /api/coach[?stance=]`
   (tab state + live rule review), `POST /api/coach/review` `{stance, ai, targets, tzOffsetMin}` → background
   thread (`_coach_job`, the tab polls), `GET /api/coach/review?id=`, `POST /api/coach/answer[/delete]`.
 - **Strava distance/power**: new fetches keep `STRAVA_PERF_FIELDS` (distance, average_speed, elevation,

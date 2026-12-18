@@ -823,6 +823,7 @@ def predict_race_time(race, sessions, evidence, today):
 
 
 def build_digest(store, today=None, fitness_by_date=None, targets=None, answers=None, plans=None):
+    # The athlete's instructions and keep-as-planned rules come from the store.
     """Everything the coach looks at, summarized. Pure: the server passes
     the store (with Strava's cached HR/distance/power merged in), the
     intervals.icu fitness cache, the plan files ([(tag, plan)], oldest
@@ -866,6 +867,9 @@ def build_digest(store, today=None, fitness_by_date=None, targets=None, answers=
         "plan": _plan_stats(schedule, sessions, today),
         "block": block_view(schedule, plans, sessions, today, ws, target),
         "evidence": evidence,
+        "athleteInstructions": [f.get("text") for f in (store.get(FEEDBACK_KEY) or []) if isinstance(f, dict)],
+        "keepAsPlanned": [{k: r.get(k) for k in ("id", "entryId", "sport", "weekday", "label")}
+                          for r in (store.get(PROTECTED_KEY) or []) if isinstance(r, dict)],
         "answers": [{"question": a.get("question"), "answer": a.get("answer"), "at": a.get("at"),
                      "raceId": a.get("raceId")} for a in (answers or [])[-20:]],
         "dataCoverage": {
@@ -964,6 +968,139 @@ def validate_suggestion(s, store, source):
             "reason": reason[:600], "source": source, "goalHistory": bool(spec.get("goalHistory"))}
 
 
+# ------------------------------------------- the athlete's instructions
+# Two kinds, both kept server-side:
+# - instructions (`coach-feedback`): free text ("at least keep the swim on
+#   Monday", "no runs two days in a row"), given to Claude in every AI review
+#   as the athlete's own decisions;
+# - keep-as-planned rules (`coach-protected`), enforced here for the rules and
+#   Claude alike: a session series (entryId), or a sport and/or weekday, that
+#   no proposal may remove, move or change, and that block changes skip.
+FEEDBACK_KEY = "coach-feedback"
+PROTECTED_KEY = "coach-protected"
+MAX_FEEDBACK = 30
+MAX_PROTECTED = 50
+WEEKDAY_FULL = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+SPORT_WORDS = [(r"\bswim\w*", "Swim"), (r"\b(ride|rides|riding|bike|bikes|biking|cycl\w*)\b", "Ride"),
+               (r"\b(run|runs|running)\b", "Run"), (r"\b(strength|gym|lift\w*|weights)\b", "Strength")]
+WEEKDAY_WORDS = [(r"\bsun(day)?s?\b", 0), (r"\bmon(day)?s?\b", 1), (r"\btue(s|sday)?s?\b", 2), (r"\bwed(nesday)?s?\b", 3),
+                 (r"\bthu(rs|rsday)?s?\b", 4), (r"\bfri(day)?s?\b", 5), (r"\bsat(urday)?s?\b", 6)]
+KEEP_WORDS = r"\b(keep|kept|leave|protect|preserve|always|never (drop|remove|move|cut|touch)|don'?t (drop|remove|move|cut|touch|skip))\b"
+
+
+def _entry_of_ref(ref):
+    return str(ref).rsplit("@", 1)[0] if "@" in str(ref) else None
+
+
+def protection_label(rule, schedule=None):
+    if rule.get("entryId"):
+        e = next((x for x in schedule or [] if isinstance(x, dict) and str(x.get("id")) == str(rule["entryId"])), None)
+        what = (e or {}).get("notes") or (e or {}).get("activityType") or "this session"
+        when = ""
+        if e and e.get("kind") != "single" and e.get("daysOfWeek"):
+            when = " on " + "/".join(WEEKDAY_FULL[d] + "s" for d in e["daysOfWeek"] if 0 <= d <= 6)
+        elif e and e.get("date"):
+            when = f" on {e['date']}"
+        return f"Keep {what}{when} as planned"
+    sport = rule.get("sport")
+    wd = rule.get("weekday")
+    if sport and wd is not None:
+        return f"Keep {sport.lower()} sessions on {WEEKDAY_FULL[wd]}s as planned"
+    if sport:
+        return f"Keep every {sport.lower()} session as planned"
+    return f"Keep {WEEKDAY_FULL[wd]}s as planned"
+
+
+def clean_protection(body, schedule):
+    """{entryId} or {sport?, weekday?} (at least one) → a stored rule, or
+    raises ValueError."""
+    if not isinstance(body, dict):
+        raise ValueError("expected an object")
+    rule = {}
+    if body.get("entryId"):
+        eid = str(body["entryId"])
+        e = next((x for x in schedule or [] if isinstance(x, dict) and str(x.get("id")) == eid), None)
+        if not e or e.get("kind") == "race":
+            raise ValueError("no such session")
+        rule["entryId"] = eid
+    else:
+        sport = body.get("sport")
+        if sport is not None and sport not in SPORTS:
+            raise ValueError("unknown sport")
+        wd = body.get("weekday")
+        if wd is not None:
+            wd = int(fnum(wd, -1)) if fnum(wd) is not None else -1
+            if not 0 <= wd <= 6:
+                raise ValueError("weekday must be 0 (Sunday) .. 6")
+        if sport is None and wd is None:
+            raise ValueError("name a session, a sport or a weekday")
+        rule["sport"], rule["weekday"] = sport, wd
+    rule["label"] = str(body.get("label") or "").strip()[:160] or protection_label(rule, schedule)
+    rule["id"] = f"k{int(time.time() * 1000)}"
+    rule["at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    return rule
+
+
+def occ_protected(occ, protected):
+    """Whether a planned occurrence ({ref, sport, date}) is kept as planned."""
+    if not protected:
+        return None
+    eid = _entry_of_ref(occ.get("ref"))
+    wd = (s2d(occ["date"]).weekday() + 1) % 7
+    for r in protected:
+        if r.get("entryId"):
+            if eid is not None and str(r["entryId"]) == eid:
+                return r
+        elif (r.get("sport") in (None, occ.get("sport"))) and (r.get("weekday") in (None, wd)):
+            return r
+    return None
+
+
+def parse_feedback(text):
+    """Keep-as-planned rules a free-text instruction clearly asks for ("at
+    least keep the swim on Monday" → swim on Mondays): a keep word plus a
+    sport and/or a weekday. Suggestions only; the athlete confirms them."""
+    t = (text or "").lower()
+    if not re.search(KEEP_WORDS, t):
+        return []
+    sports = [sp for pat, sp in SPORT_WORDS if re.search(pat, t)]
+    days = [wd for pat, wd in WEEKDAY_WORDS if re.search(pat, t)]
+    out = []
+    for sp in sports or [None]:
+        for wd in days or [None]:
+            if sp is None and wd is None:
+                continue
+            rule = {"sport": sp, "weekday": wd}
+            out.append({**rule, "label": protection_label(rule)})
+    return out[:4]
+
+
+def add_feedback(store, text):
+    text = str(text or "").strip()
+    if not text:
+        raise ValueError("write an instruction first")
+    items = [f for f in (store.get(FEEDBACK_KEY) or []) if isinstance(f, dict)]
+    items.append({"id": f"f{int(time.time() * 1000)}", "text": text[:600],
+                  "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
+    store[FEEDBACK_KEY] = items[-MAX_FEEDBACK:]
+    return store
+
+
+def add_protection(store, rule):
+    rules = [r for r in (store.get(PROTECTED_KEY) or []) if isinstance(r, dict)]
+    same = lambda r: (r.get("entryId"), r.get("sport"), r.get("weekday")) == \
+        (rule.get("entryId"), rule.get("sport"), rule.get("weekday"))
+    if not any(same(r) for r in rules):
+        rules.append(rule)
+    store[PROTECTED_KEY] = rules[-MAX_PROTECTED:]
+    return store
+
+
+def drop_by_id(store, key, item_id):
+    store[key] = [x for x in (store.get(key) or []) if isinstance(x, dict) and x.get("id") != item_id]
+    return store
+
+
 # ----------------------------------------------------------- schedule changes
 # The coach may propose changes to the planned sessions of the next
 # SCHEDULE_HORIZON_DAYS days: modify (duration / zone / sport / notes), move,
@@ -993,7 +1130,7 @@ def _session_view(sport, zone, minutes, notes, date):
     return {"date": date, "sport": sport, "zone": zone, "minutes": minutes, "notes": notes}
 
 
-def validate_schedule_change(ch, schedule, today, source):
+def validate_schedule_change(ch, schedule, today, source, protected=None):
     """A proposed schedule change checked against the live schedule, with
     the session as it is (`before`) and as it would be (`after`), or None
     when it doesn't apply: unknown op or session, outside today ..
@@ -1029,7 +1166,7 @@ def validate_schedule_change(ch, schedule, today, source):
         if not in_window(date):
             return None
         occ = next((o for o in _planned(schedule, date) if o["ref"] == ref), None)
-        if not occ:
+        if not occ or occ_protected(occ, protected):
             return None
         before = _session_view(occ["sport"], occ["zone"], occ["minutes"], occ["notes"], date)
         if op == "remove":
@@ -1067,12 +1204,13 @@ def validate_schedule_change(ch, schedule, today, source):
     return out
 
 
-def clean_schedule_changes(changes, schedule, today, source):
-    """Validated changes, at most one per session (the first wins), capped."""
+def clean_schedule_changes(changes, schedule, today, source, protected=None):
+    """Validated changes, at most one per session (the first wins), capped;
+    a change to a kept-as-planned session is dropped."""
     out, seen = [], set()
     dropped = 0
     for ch in changes or []:
-        v = validate_schedule_change(ch, schedule, today, source)
+        v = validate_schedule_change(ch, schedule, today, source, protected)
         if not v or (v.get("ref") and v["ref"] in seen) or v["key"] in {x["key"] for x in out}:
             dropped += 1
             continue
@@ -1317,8 +1455,9 @@ def _week_key(v, block):
     return k if any(w["weekStart"] == k for w in block["weeks"]) else None
 
 
-def _live_week_items(schedule, week_start_s, sports=None, zones=None, today=None):
-    """Planned sessions of one week, from today on (past days are history)."""
+def _live_week_items(schedule, week_start_s, sports=None, zones=None, today=None, protected=None):
+    """Planned sessions of one week, from today on (past days are history),
+    minus kept-as-planned ones."""
     a = s2d(week_start_s)
     out = []
     for i in range(7):
@@ -1326,12 +1465,14 @@ def _live_week_items(schedule, week_start_s, sports=None, zones=None, today=None
         if today and day < today:
             continue
         for o in _planned(schedule, d2s(day)):
+            if occ_protected(o, protected):
+                continue
             if (not sports or o["sport"] in sports) and (not zones or o["zone"] in zones):
                 out.append(o)
     return out
 
 
-def validate_block_change(ch, schedule, block, today, stance, source):
+def validate_block_change(ch, schedule, block, today, stance, source, protected=None):
     """A block change normalized to per-week actions, with each week's live
     minutes now (`beforeLiveMin`, the browser's staleness check) and after.
     None when it doesn't apply (unknown op, weeks outside the block, nothing
@@ -1414,7 +1555,7 @@ def validate_block_change(ch, schedule, block, today, stance, source):
             return None
         zones = [zf]
         actions = [{"weekStart": k, "zoneFrom": zf, "zoneTo": zt} for k in span
-                   if _live_week_items(schedule, k, sports, zones, today)]
+                   if _live_week_items(schedule, k, sports, zones, today, protected)]
         label = f"{', '.join(sports) if sports else 'Sessions'} in Z{zf} → Z{zt}"
     else:  # add_weekly
         wd = ch.get("weekday")
@@ -1444,13 +1585,13 @@ def validate_block_change(ch, schedule, block, today, stance, source):
     for act in actions:
         k = act["weekStart"]
         if "factor" in act:
-            items = _live_week_items(schedule, k, sports, zones, today)
+            items = _live_week_items(schedule, k, sports, zones, today, protected)
             if not items:
                 continue
             delta = sum(o["minutes"] for o in items) * (act["factor"] - 1)
             rows.append({**act, "beforeLiveMin": wk_by[k]["liveMin"], "afterLiveMin": round(wk_by[k]["liveMin"] + delta)})
         elif "zoneFrom" in act:
-            n = len(_live_week_items(schedule, k, sports, [act["zoneFrom"]], today))
+            n = len(_live_week_items(schedule, k, sports, [act["zoneFrom"]], today, protected))
             rows.append({**act, "beforeLiveMin": wk_by[k]["liveMin"], "afterLiveMin": wk_by[k]["liveMin"], "sessions": n})
         else:
             rows.append({**act, "beforeLiveMin": wk_by[k]["liveMin"], "afterLiveMin": wk_by[k]["liveMin"] + act["addMin"]})
@@ -1466,10 +1607,10 @@ def validate_block_change(ch, schedule, block, today, stance, source):
     return out
 
 
-def clean_block_changes(changes, schedule, block, today, stance, source):
+def clean_block_changes(changes, schedule, block, today, stance, source, protected=None):
     out, dropped = [], 0
     for ch in changes or []:
-        v = validate_block_change(ch, schedule, block, today, stance, source)
+        v = validate_block_change(ch, schedule, block, today, stance, source, protected)
         if not v or v["key"] in {x["key"] for x in out}:
             dropped += 1
             continue
@@ -1841,9 +1982,9 @@ def rules_review(digest, stance=DEFAULT_STANCE, store=None):
     findings.extend(bf)
     store = store or {}
     block_changes, _ = clean_block_changes(bc, digest["_schedule"], digest.get("block"), s2d(digest["today"]),
-                                           stance, "rules")
+                                           stance, "rules", digest.get("keepAsPlanned"))
     changes, _ = clean_schedule_changes(rule_schedule_changes(digest, stance, findings, status),
-                                        digest["_schedule"], s2d(digest["today"]), "rules")
+                                        digest["_schedule"], s2d(digest["today"]), "rules", digest.get("keepAsPlanned"))
     suggestions = [v for v in (validate_suggestion(s, store, "rules") for s in sugg) if v]
     order = {"warn": 0, "watch": 1, "info": 2, "good": 3}
     findings.sort(key=lambda f: order[f["severity"]])
@@ -1983,6 +2124,8 @@ Block changes (blockChanges): high-level changes over ranges of weeks, for struc
 - {"op": "shift_zone", "fromWeek", "toWeek", "fromZone", "toZone", optional "sports"}: e.g. turn Z3 into Z2 for a base block.
 - {"op": "add_weekly", "fromWeek", "toWeek", "weekday" (0 = Sunday), "activityType", "zone", "durationMin", "notes"}: a weekly session through a block (a brick run, a long-run progression day, a strength session).
 Weeks are given as any date in them. Prefer a few structural changes over many single-session edits; leave weeks far out alone unless their structure is the problem. Use scheduleChanges for the next days and blockChanges for the shape of the block.
+
+The athlete's own instructions (digest.athleteInstructions) and keep-as-planned rules (digest.keepAsPlanned) are their decisions about their training: follow them. A keep-as-planned session (by entryId, i.e. the part of a ref before "@", or by sport and/or weekday, 0 = Sunday) can't be removed, moved or changed, and block changes leave it alone; proposals that touch one are dropped. If an instruction costs something against the goal, follow it anyway and say what it costs and how you've compensated elsewhere.
 
 You are not a doctor. If the data suggests illness, injury or RED-S, say so plainly and recommend seeing a professional.
 
@@ -2156,7 +2299,24 @@ def http_send(api_key, body, timeout=REQUEST_TIMEOUT, retries=2):
     raise CoachError("Anthropic API: out of retries")
 
 
-def _user_message(digest, rules, stance):
+def _revision_block(revision):
+    """The athlete's feedback on a previous review, asking for a revised one."""
+    if not revision or not revision.get("feedback"):
+        return ""
+    prev = revision.get("previous") or {}
+    compact = {k: prev.get(k) for k in ("verdict", "summary", "recommendations") if prev.get(k) is not None}
+    for k, fields in (("scheduleChanges", ("op", "ref", "date", "toDate", "before", "after", "reason")),
+                      ("blockChanges", ("op", "label", "fromWeek", "toWeek", "reason")),
+                      ("settingSuggestions", ("key", "raceId", "value", "reason"))):
+        compact[k] = [{f: c.get(f) for f in fields if c.get(f) is not None} for c in prev.get(k) or []]
+    return ("<revision_request>\nThe athlete read your previous review and asks you to revise it. Their feedback, "
+            "in their words:\n<athlete_feedback>\n" + str(revision["feedback"])[:1500] + "\n</athlete_feedback>\n"
+            "<previous_review>\n" + json.dumps(compact, separators=(",", ":"), default=str) + "\n</previous_review>\n"
+            "Revise the review to follow the feedback: keep what still holds, change what it asks, and say in the "
+            "summary what you changed and what (if anything) it costs.\n</revision_request>\n\n")
+
+
+def _user_message(digest, rules, stance, revision=None):
     return (f"Today is {digest['today']}. Coaching stance: {STANCE_GUIDE[stance]}\n\n"
             "<digest>\n" + json.dumps(public_digest(digest), separators=(",", ":"), default=str) + "\n</digest>\n\n"
             "<rule_findings>\n" + json.dumps({"verdict": rules["verdict"], "findings": rules["findings"],
@@ -2165,6 +2325,7 @@ def _user_message(digest, rules, stance):
                                               "blockChanges": rules.get("blockChanges", []),
                                               "goalChecks": rules["raceOutlook"]},
                                              separators=(",", ":"), default=str) + "\n</rule_findings>\n\n"
+            + _revision_block(revision) +
             "Review this athlete now, then call submit_review.")
 
 
@@ -2226,10 +2387,11 @@ def finish_agent_review(inp, digest, rules, store, stance, meta):
         if str(o["raceId"]) not in seen:
             outlook.append(o)
     outlook.sort(key=lambda o: o["date"])
+    keep = digest.get("keepAsPlanned")
     changes, dropped_changes = clean_schedule_changes(inp.get("scheduleChanges"), digest["_schedule"],
-                                                      s2d(digest["today"]), "coach")
+                                                      s2d(digest["today"]), "coach", keep)
     block_changes, dropped_block = clean_block_changes(inp.get("blockChanges"), digest["_schedule"],
-                                                       digest.get("block"), s2d(digest["today"]), stance, "coach")
+                                                       digest.get("block"), s2d(digest["today"]), stance, "coach", keep)
     sugg, dropped = [], 0
     for s in inp.get("settingSuggestions") or []:
         v = validate_suggestion(s, store, "coach")
@@ -2271,12 +2433,12 @@ def finish_agent_review(inp, digest, rules, store, stance, meta):
 
 
 def run_agent(digest, rules, store, stance, api_key, send=None, model=DEFAULT_MODEL, effort=DEFAULT_EFFORT,
-              progress=None):
+              progress=None, revision=None):
     """The tool-use loop. `send(body) -> response dict` is injectable for
     tests (default: http_send with api_key). Returns the finished review."""
     stance = normalize_stance(stance)
     send = send or (lambda body: http_send(api_key, body))
-    messages = [{"role": "user", "content": _user_message(digest, rules, stance)}]
+    messages = [{"role": "user", "content": _user_message(digest, rules, stance, revision)}]
     tools = _tool_defs()
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
     served = set()
@@ -2342,6 +2504,9 @@ def run_agent(digest, rules, store, stance, api_key, send=None, model=DEFAULT_MO
                 results.append({"type": "tool_result", "tool_use_id": c["id"], "is_error": True, "content": str(e)})
         if submitted is not None:
             meta = {"model": ", ".join(sorted(served)) or model, "usage": usage, "turns": turn + 1}
+            if revision and revision.get("feedback"):
+                meta["revisionOf"] = (revision.get("previous") or {}).get("id")
+                meta["revisionFeedback"] = str(revision["feedback"])[:1500]
             return finish_agent_review(submitted, digest, rules, store, stance, meta)
         if bad_submits > 2:
             raise CoachError("Claude's review didn't validate after several tries.")
