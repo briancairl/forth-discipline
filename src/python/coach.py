@@ -55,6 +55,8 @@ DEFAULT_STANCE = "balanced"
 STANCE_PARAMS = {
     "conservative": {
         "label": "Conservative",
+        "block_ramp_pct": 8, "max_build_weeks": 3, "taper_first_pct": 0.8, "race_week_pct": 0.5,
+        "recovery_pct": 0.65,
         "blurb": "Protect health and consistency first: back off early, build slowly, fuel generously.",
         "ctl_ramp_watch": 3, "ctl_ramp_warn": 5,
         "tsb_watch": -10, "tsb_warn": -20,
@@ -72,6 +74,8 @@ STANCE_PARAMS = {
     },
     "balanced": {
         "label": "Balanced",
+        "block_ramp_pct": 10, "max_build_weeks": 4, "taper_first_pct": 0.85, "race_week_pct": 0.55,
+        "recovery_pct": 0.7,
         "blurb": "Steady progression with sensible risk: push when recovered, hold when signals disagree.",
         "ctl_ramp_watch": 5, "ctl_ramp_warn": 7,
         "tsb_watch": -20, "tsb_warn": -30,
@@ -89,6 +93,8 @@ STANCE_PARAMS = {
     },
     "aggressive": {
         "label": "Aggressive",
+        "block_ramp_pct": 13, "max_build_weeks": 5, "taper_first_pct": 0.9, "race_week_pct": 0.6,
+        "recovery_pct": 0.75,
         "blurb": "Chase fitness: tolerate deeper fatigue and faster ramps, flag only clear red lines.",
         "ctl_ramp_watch": 7, "ctl_ramp_warn": 10,
         "tsb_watch": -25, "tsb_warn": -40,
@@ -369,18 +375,25 @@ def build_sessions(store, today):
     return out, max_hr, athlete
 
 
-def _week_start(d):
-    return d - dt.timedelta(days=d.weekday())
+def _week_start(d, week_start=1):
+    """The first day of d's week; week_start is the app's profile.weekStart
+    (0 = Sunday, 1 = Monday)."""
+    js_day = (d.weekday() + 1) % 7          # 0 = Sunday, like JS getDay()
+    return d - dt.timedelta(days=(js_day - week_start) % 7)
 
 
-def weekly_summary(sessions, today, weeks=HISTORY_WEEKS):
-    """Monday-start weeks, oldest first, ending with the current (partial)
-    week."""
-    cur = _week_start(today)
+def profile_week_start(profile):
+    return 1 if (profile or {}).get("weekStart") == 1 else 0
+
+
+def weekly_summary(sessions, today, weeks=HISTORY_WEEKS, week_start=1):
+    """Weeks (starting on the athlete's week-start day), oldest first,
+    ending with the current (partial) week."""
+    cur = _week_start(today, week_start)
     starts = [cur - dt.timedelta(weeks=i) for i in range(weeks - 1, -1, -1)]
     by_week = {d2s(w): [] for w in starts}
     for s in sessions:
-        k = d2s(_week_start(s2d(s["date"])))
+        k = d2s(_week_start(s2d(s["date"]), week_start))
         if k in by_week:
             by_week[k].append(s)
     out = []
@@ -809,12 +822,14 @@ def predict_race_time(race, sessions, evidence, today):
     return None
 
 
-def build_digest(store, today=None, fitness_by_date=None, targets=None, answers=None):
+def build_digest(store, today=None, fitness_by_date=None, targets=None, answers=None, plans=None):
     """Everything the coach looks at, summarized. Pure: the server passes
     the store (with Strava's cached HR/distance/power merged in), the
-    intervals.icu fitness cache and, optionally, the browser's daily targets."""
+    intervals.icu fitness cache, the plan files ([(tag, plan)], oldest
+    first) and, optionally, the browser's daily targets."""
     today = today or dt.date.today()
     profile = store.get("profile") or {}
+    ws = profile_week_start(profile)
     sessions, max_hr, athlete = build_sessions(store, today)
     fit = fitness_series(store, fitness_by_date)
     rec = recovery_series(store, fit)
@@ -839,7 +854,8 @@ def build_digest(store, today=None, fitness_by_date=None, targets=None, answers=
         "raceTrainingMode": bool(rt.mode_enabled(profile)),
         "races": races, "targetRaceId": target["id"] if target else None,
         "phase": target["phase"] if target else None,
-        "weeks": weekly_summary(sessions, today),
+        "weekStartsOn": ws,
+        "weeks": weekly_summary(sessions, today, week_start=ws),
         "fitness": _fitness_now(fit, today),
         "loadBalance": _acwr_and_monotony(rows),
         "intensity28d": _intensity(sessions, today),
@@ -848,6 +864,7 @@ def build_digest(store, today=None, fitness_by_date=None, targets=None, answers=
         "nutrition": _nutrition_stats(rows, sessions, wkg, athlete["sex"]),
         "nutrition28d": _nutrition_stats(rows, sessions, wkg, athlete["sex"], days=28),
         "plan": _plan_stats(schedule, sessions, today),
+        "block": block_view(schedule, plans, sessions, today, ws, target),
         "evidence": evidence,
         "answers": [{"question": a.get("question"), "answer": a.get("answer"), "at": a.get("at"),
                      "raceId": a.get("raceId")} for a in (answers or [])[-20:]],
@@ -1112,6 +1129,402 @@ def rule_schedule_changes(d, stance, findings, status):
                         "notes": f"Easy {sport.lower()} (coach)",
                         "reason": f"{target['name']} includes {sport.lower()}ing and there's been none in 3 weeks."})
     return out
+
+
+# ------------------------------------------------------------ the block view
+# Every week from this one to the target race's week (or the next
+# BLOCK_DEFAULT_WEEKS without one): planned volume by sport, intensity, long
+# and key sessions, from the live schedule and, past its last session, the
+# plan files (the importer only brings ~8 weeks of a plan into the schedule).
+# Plus the block's shape: recovery weeks, the peak week, the taper, and the
+# ramp it takes to get from recent training to the peak.
+BLOCK_DEFAULT_WEEKS = 12
+BLOCK_MAX_WEEKS = 40
+RECOVERY_DIP = 0.8       # a week under 80% of the bigger neighbour is a recovery week
+
+
+def _plan_file_items(plans, lo, hi):
+    """Sessions of the plan files dated lo..hi (newest file wins a plan week)."""
+    by_week = {}
+    for tag, plan in plans or []:
+        for wk in (plan or {}).get("weeks", []) or []:
+            if isinstance(wk, dict) and wk.get("weekStart"):
+                by_week[wk["weekStart"]] = (tag, wk)
+    out = []
+    for wstart, (tag, wk) in by_week.items():
+        try:
+            base = s2d(wstart)
+        except ValueError:
+            continue
+        for sess in wk.get("sessions", []) or []:
+            if not isinstance(sess, dict) or sess.get("day") not in rt.DAY_NAMES:
+                continue
+            date = d2s(base + dt.timedelta(days=rt.DAY_NAMES.index(sess["day"])))
+            sport = rt.PLAN_DISC_TO_DISC.get(str(sess.get("disc") or "").lower())
+            mins = fnum(sess.get("mins"), 0) or 0
+            if lo <= date <= hi and sport and mins > 0:
+                out.append({"date": date, "sport": sport, "zone": _zone(sess.get("zone")), "minutes": round(mins),
+                            "key": bool(sess.get("key")), "source": tag})
+    return out
+
+
+def block_view(schedule, plans, sessions, today, week_start, race):
+    first = _week_start(today, week_start)
+    if race:
+        last = _week_start(s2d(race["date"]), week_start)
+    else:
+        last = first + dt.timedelta(weeks=BLOCK_DEFAULT_WEEKS - 1)
+    last = min(last, first + dt.timedelta(weeks=BLOCK_MAX_WEEKS - 1))
+    lo, hi = d2s(first), d2s(last + dt.timedelta(days=6))
+    live = []
+    d = today        # what's left of this week onward (what's done this week comes from the activities)
+    while d2s(d) <= hi:
+        for o in _planned(schedule, d2s(d)):
+            live.append({**o, "source": "schedule"})
+        d += dt.timedelta(days=1)
+    live_through = max((o["date"] for o in live), default=None)
+    filed = [o for o in _plan_file_items(plans, lo, hi) if not live_through or o["date"] > live_through]
+    items = live + filed
+    weeks = []
+    w = first
+    while w <= last:
+        a, b = d2s(w), d2s(w + dt.timedelta(days=6))
+        its = [o for o in items if a <= o["date"] <= b]
+        per_day = {}
+        for o in its:
+            per_day[o["date"]] = per_day.get(o["date"], 0) + o["minutes"]
+        sources = sorted({o["source"] for o in its})
+        to_race = (s2d(race["date"]) - w).days // 7 if race else None
+        weeks.append({
+            "weekStart": a, "weeksToRace": to_race, "isRaceWeek": bool(race and a <= race["date"] <= b),
+            "plannedMin": sum(o["minutes"] for o in its),
+            "liveMin": sum(o["minutes"] for o in its if o["source"] == "schedule"),
+            "bySportMin": {sp: sum(o["minutes"] for o in its if o["sport"] == sp) for sp in SPORTS
+                           if any(o["sport"] == sp for o in its)},
+            "hardMin": sum(o["minutes"] for o in its if o["zone"] >= 4),
+            "longestBySportMin": {sp: max(o["minutes"] for o in its if o["sport"] == sp) for sp in SPORTS
+                                  if any(o["sport"] == sp for o in its)},
+            "longestDayMin": max(per_day.values()) if per_day else 0,
+            "keySessions": sum(1 for o in its if o["key"]), "sessions": len(its),
+            "source": "schedule" if sources == ["schedule"] else ("none" if not sources else
+                                                                    "plan file" if "schedule" not in sources else "mixed"),
+            "planFiles": [x for x in sources if x != "schedule"],
+        })
+        w += dt.timedelta(weeks=1)
+    # This week is partly over: its volume is what's been done so far plus
+    # what's still planned, and it's labelled as such, not as build/recovery.
+    if weeks:
+        done = sum(x["minutes"] for x in sessions if weeks[0]["weekStart"] <= x["date"] < d2s(today))
+        weeks[0]["doneMin"] = round(done)
+        weeks[0]["plannedMin"] += round(done)
+    # shape
+    pre_race = [wk for wk in weeks if not wk["isRaceWeek"]]
+    peak = max(pre_race, key=lambda wk: wk["plannedMin"], default=None) if pre_race else None
+    if peak and peak["plannedMin"] <= 0:
+        peak = None
+    for i, wk in enumerate(weeks):
+        prev = weeks[i - 1]["plannedMin"] if i else None
+        nxt = weeks[i + 1]["plannedMin"] if i + 1 < len(weeks) else None
+        before_peak = peak is not None and wk["weekStart"] < peak["weekStart"]
+        neigh = max([x for x in (prev, nxt) if x is not None] or [0])
+        if wk["isRaceWeek"]:
+            wk["phase"] = "race_week"
+        elif i == 0 and not (peak is not None and wk["weekStart"] == peak["weekStart"]):
+            wk["phase"] = "this_week"
+        elif peak is not None and wk["weekStart"] == peak["weekStart"]:
+            wk["phase"] = "peak"
+        elif peak is not None and wk["weekStart"] > peak["weekStart"] and race:
+            wk["phase"] = "taper"
+        elif wk["plannedMin"] == 0:
+            wk["phase"] = "empty"
+        elif before_peak and neigh and wk["plannedMin"] < RECOVERY_DIP * neigh:
+            wk["phase"] = "recovery"
+        else:
+            wk["phase"] = "build"
+        wk["pctOfPeak"] = round(wk["plannedMin"] / peak["plannedMin"], 2) if peak else None
+    recent = [w2 for w2 in weekly_summary(sessions, today, 5, week_start) if not w2["partial"]][-4:]
+    recent_min = round(60 * _mean([w2["hours"] for w2 in recent])) if recent else 0
+    streak = longest = 0
+    for wk in weeks:
+        if peak is None or wk["weekStart"] > peak["weekStart"]:
+            break
+        if wk["phase"] in ("build", "peak"):
+            streak += 1
+            longest = max(longest, streak)
+        else:
+            streak = 0
+    weeks_to_peak = (s2d(peak["weekStart"]) - first).days // 7 if peak else None
+    ramp = None
+    if peak and recent_min > 60 and weeks_to_peak and weeks_to_peak > 0:
+        ramp = round(100 * ((peak["plannedMin"] / recent_min) ** (1.0 / weeks_to_peak) - 1), 1)
+    taper = [wk for wk in weeks if wk["phase"] in ("taper", "race_week")]
+    return {
+        "raceId": race["id"] if race else None, "weekStartsOn": week_start,
+        "weeks": weeks,
+        "liveThrough": live_through,
+        "recentWeeklyMin": recent_min,
+        "peakWeek": peak["weekStart"] if peak else None, "peakMin": peak["plannedMin"] if peak else None,
+        "peakWeeksToRace": peak["weeksToRace"] if peak else None,
+        "weeksToPeak": weeks_to_peak, "impliedRampPctPerWeek": ramp,
+        "longestBuildStreak": longest,
+        "recoveryWeeks": [wk["weekStart"] for wk in weeks if wk["phase"] == "recovery"],
+        "taperWeeks": len(taper),
+        "taperPctOfPeak": [wk["pctOfPeak"] for wk in taper],
+        "emptyWeeks": [wk["weekStart"] for wk in weeks if wk["plannedMin"] == 0 and not wk["isRaceWeek"]],
+    }
+
+
+def taper_weeks_wanted(race_min, stance):
+    """Taper length (weeks, race week included) for a race of race_min."""
+    if race_min >= 240:
+        return 2 if stance == "aggressive" else 3
+    if race_min >= 120:
+        return 2
+    return 1
+
+
+# ---------------------------------------------------------- block changes
+# High-level, repeatable changes over ranges of weeks (proposed only; never
+# auto-applied). Each is normalized here into concrete per-week actions on
+# the LIVE schedule (plan-file-only weeks can't be edited until imported):
+#   scale_weeks     {fromWeek, toWeek, pct, sports?, zones?}
+#   cap_ramp        {fromWeek, toWeek, ratePct}: each week at most recent
+#                   weekly volume × (1 + rate)^n, n weeks from now
+#   recovery_weeks  {fromWeek, toWeek, every, pct}: every `every`-th week down
+#                   to pct of the weeks before it
+#   taper           {startWeek, firstPct, raceWeekPct}: from startWeek through
+#                   race week, linearly from firstPct to raceWeekPct of the peak
+#   shift_zone      {fromWeek, toWeek, fromZone, toZone, sports?}
+#   add_weekly      {fromWeek, toWeek, weekday 0-6 (0 = Sunday), activityType,
+#                   zone, durationMin, notes}: a recurring session for the block
+BLOCK_OPS = ("scale_weeks", "cap_ramp", "recovery_weeks", "taper", "shift_zone", "add_weekly")
+MAX_BLOCK_CHANGES = 6
+WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+
+def _week_key(v, block):
+    """A week given as any date in it → its week start, if it's in the block."""
+    if not isinstance(v, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        return None
+    try:
+        k = d2s(_week_start(s2d(v), block["weekStartsOn"]))
+    except ValueError:
+        return None
+    return k if any(w["weekStart"] == k for w in block["weeks"]) else None
+
+
+def _live_week_items(schedule, week_start_s, sports=None, zones=None, today=None):
+    """Planned sessions of one week, from today on (past days are history)."""
+    a = s2d(week_start_s)
+    out = []
+    for i in range(7):
+        day = a + dt.timedelta(days=i)
+        if today and day < today:
+            continue
+        for o in _planned(schedule, d2s(day)):
+            if (not sports or o["sport"] in sports) and (not zones or o["zone"] in zones):
+                out.append(o)
+    return out
+
+
+def validate_block_change(ch, schedule, block, today, stance, source):
+    """A block change normalized to per-week actions, with each week's live
+    minutes now (`beforeLiveMin`, the browser's staleness check) and after.
+    None when it doesn't apply (unknown op, weeks outside the block, nothing
+    to change, bad values)."""
+    if not isinstance(ch, dict) or ch.get("op") not in BLOCK_OPS or not block or not block.get("weeks"):
+        return None
+    op = ch["op"]
+    weeks = block["weeks"]
+    wk_by = {w["weekStart"]: w for w in weeks}
+    this_week = weeks[0]["weekStart"]
+    sports = [x for x in (ch.get("sports") or []) if x in SPORTS] or None
+    zones = sorted({_zone(z) for z in (ch.get("zones") or [])}) or None
+    reason = str(ch.get("reason") or "").strip()[:600]
+    if op == "taper":
+        a = _week_key(ch.get("startWeek") or ch.get("fromWeek"), block)
+        race_wk = next((w["weekStart"] for w in weeks if w["isRaceWeek"]), None)
+        b = race_wk
+    else:
+        a, b = _week_key(ch.get("fromWeek"), block), _week_key(ch.get("toWeek"), block)
+    if not a or not b or b < a:
+        return None
+    span = [w["weekStart"] for w in weeks if a <= w["weekStart"] <= b]
+    actions = []   # {weekStart, factor} or {weekStart, zoneFrom, zoneTo}
+
+    def pct(v, lo, hi):
+        x = fnum(v)
+        if x is None or isinstance(v, bool):
+            return None
+        x = x / 100.0 if x > 3 else x          # 70 or 0.7
+        return min(hi, max(lo, x))
+
+    if op == "scale_weeks":
+        f = pct(ch.get("pct"), 0.3, 1.5)
+        if f is None or abs(f - 1) < 0.02:
+            return None
+        actions = [{"weekStart": k, "factor": round(f, 3)} for k in span]
+        label = f"{', '.join(sports) if sports else 'All sessions'}{' in Z' + '/'.join(map(str, zones)) if zones else ''} at {round(f * 100)}%"
+    elif op == "cap_ramp":
+        rate = pct(ch.get("ratePct"), 0.0, 0.3)
+        base = block.get("recentWeeklyMin") or 0
+        if rate is None or base <= 60:
+            return None
+        for k in span:
+            n = (s2d(k) - s2d(this_week)).days // 7
+            cap = base * (1 + rate) ** max(1, n)
+            planned = wk_by[k]["liveMin"]
+            if planned > cap * 1.02:
+                actions.append({"weekStart": k, "factor": round(cap / planned, 3)})
+        label = f"Ramp capped at +{round(rate * 100)}%/week from ~{round(base / 60, 1)} h"
+    elif op == "recovery_weeks":
+        every = int(fnum(ch.get("every"), 0) or 0)
+        f = pct(ch.get("pct"), 0.4, 0.95)
+        if every < 2 or every > 6 or f is None:
+            return None
+        for i, k in enumerate(span):
+            if (i + 1) % every:
+                continue
+            prev = [wk_by[x]["liveMin"] for x in span[max(0, i - every + 1):i]]
+            ref = _mean(prev) or 0
+            planned = wk_by[k]["liveMin"]
+            if planned and ref and planned > f * ref * 1.03:
+                actions.append({"weekStart": k, "factor": round(f * ref / planned, 3)})
+        label = f"Every {every}{'nd' if every == 2 else 'rd' if every == 3 else 'th'} week a recovery week at {round(f * 100)}%"
+    elif op == "taper":
+        first = pct(ch.get("firstPct"), 0.4, 1.0)
+        last = pct(ch.get("raceWeekPct"), 0.2, 0.9)
+        peak = block.get("peakMin")
+        if first is None or last is None or not peak:
+            return None
+        n = len(span)
+        for i, k in enumerate(span):
+            target = peak * (first + (last - first) * (i / (n - 1) if n > 1 else 1))
+            planned = wk_by[k]["liveMin"]
+            if planned > target * 1.03:
+                actions.append({"weekStart": k, "factor": round(target / planned, 3)})
+        label = f"{n}-week taper: {round(first * 100)}% → {round(last * 100)}% of the peak week"
+    elif op == "shift_zone":
+        zf, zt = _zone(ch.get("fromZone"), 0), _zone(ch.get("toZone"), 0)
+        if not zf or not zt or zf == zt:
+            return None
+        zones = [zf]
+        actions = [{"weekStart": k, "zoneFrom": zf, "zoneTo": zt} for k in span
+                   if _live_week_items(schedule, k, sports, zones, today)]
+        label = f"{', '.join(sports) if sports else 'Sessions'} in Z{zf} → Z{zt}"
+    else:  # add_weekly
+        wd = ch.get("weekday")
+        if isinstance(wd, str) and wd[:3].title() in WEEKDAY_NAMES:
+            wd = WEEKDAY_NAMES.index(wd[:3].title())
+        wd = int(fnum(wd, -1)) if fnum(wd) is not None else -1
+        sport = ch.get("activityType")
+        mins = fnum(ch.get("durationMin"))
+        if not 0 <= wd <= 6 or sport not in SPORTS or not mins:
+            return None
+        mins = int(min(SESSION_MAX, max(SESSION_MIN, round(mins / 5) * 5)))
+        start = max(s2d(a), today)
+        end = s2d(b) + dt.timedelta(days=6)
+        race_days = _race_dates(schedule)
+        first_day = next((start + dt.timedelta(days=i) for i in range(7)
+                          if (start + dt.timedelta(days=i)).weekday() == (wd - 1) % 7), None)
+        if not first_day or first_day > end:
+            return None
+        entry = {"activityType": sport, "zone": _zone(ch.get("zone")), "durationMin": mins, "daysOfWeek": [wd],
+                 "startDate": d2s(start), "endDate": d2s(end), "notes": str(ch.get("notes") or "").strip()[:200],
+                 "skipDates": sorted(x for x in race_days if x and d2s(start) <= x <= d2s(end))}
+        actions = [{"weekStart": k, "addMin": mins} for k in span if k >= d2s(_week_start(start, block["weekStartsOn"]))]
+        label = f"Every {WEEKDAY_NAMES[wd]}: {sport} Z{entry['zone']} · {mins} min"
+    if not actions:
+        return None
+    rows = []
+    for act in actions:
+        k = act["weekStart"]
+        if "factor" in act:
+            items = _live_week_items(schedule, k, sports, zones, today)
+            if not items:
+                continue
+            delta = sum(o["minutes"] for o in items) * (act["factor"] - 1)
+            rows.append({**act, "beforeLiveMin": wk_by[k]["liveMin"], "afterLiveMin": round(wk_by[k]["liveMin"] + delta)})
+        elif "zoneFrom" in act:
+            n = len(_live_week_items(schedule, k, sports, [act["zoneFrom"]], today))
+            rows.append({**act, "beforeLiveMin": wk_by[k]["liveMin"], "afterLiveMin": wk_by[k]["liveMin"], "sessions": n})
+        else:
+            rows.append({**act, "beforeLiveMin": wk_by[k]["liveMin"], "afterLiveMin": wk_by[k]["liveMin"] + act["addMin"]})
+    if not rows:
+        return None
+    out = {"op": op, "fromWeek": a, "toWeek": b, "label": label, "sports": sports, "zones": zones,
+           "weeks": rows, "reason": reason, "source": source,
+           "planFileWeeks": [k for k in span if wk_by[k]["source"] == "plan file"]}
+    if op == "add_weekly":
+        out["entry"] = entry
+    out["key"] = "b" + hashlib.sha1(json.dumps([op, a, b, label, rows, out.get("entry")], sort_keys=True,
+                                               default=str).encode()).hexdigest()[:12]
+    return out
+
+
+def clean_block_changes(changes, schedule, block, today, stance, source):
+    out, dropped = [], 0
+    for ch in changes or []:
+        v = validate_block_change(ch, schedule, block, today, stance, source)
+        if not v or v["key"] in {x["key"] for x in out}:
+            dropped += 1
+            continue
+        out.append(v)
+    return out[:MAX_BLOCK_CHANGES], dropped + max(0, len(out) - MAX_BLOCK_CHANGES)
+
+
+def block_findings(d, stance):
+    """Checks of the block's shape against the target race → (findings,
+    proposed block changes)."""
+    P = STANCE_PARAMS[stance]
+    b = d.get("block") or {}
+    race = next((r for r in d["races"] if r["id"] == d.get("targetRaceId")), None)
+    F, C = [], []
+    if not race or not b.get("weeks"):
+        return F, C
+    weeks = b["weeks"]
+    want_taper = taper_weeks_wanted(race["durationMin"], stance)
+    if b.get("impliedRampPctPerWeek") is not None and b["impliedRampPctPerWeek"] > P["block_ramp_pct"]:
+        F.append(_finding("plan", "warn" if b["impliedRampPctPerWeek"] > P["block_ramp_pct"] + 5 else "watch",
+                          f"Peak week is a steep climb (+{b['impliedRampPctPerWeek']}%/week)",
+                          f"Getting from ~{round(b['recentWeeklyMin'] / 60, 1)} h/week now to the "
+                          f"{round(b['peakMin'] / 60, 1)} h peak on {b['peakWeek']} takes "
+                          f"{b['impliedRampPctPerWeek']}% more every week; this stance allows about {P['block_ramp_pct']}%."))
+        C.append({"op": "cap_ramp", "fromWeek": weeks[0]["weekStart"], "toWeek": b["peakWeek"],
+                  "ratePct": P["block_ramp_pct"],
+                  "reason": f"Grows volume at most {P['block_ramp_pct']}% a week toward the peak, so the peak is reachable."})
+    if b.get("longestBuildStreak", 0) > P["max_build_weeks"] and b.get("peakWeek"):
+        F.append(_finding("plan", "watch", f"{b['longestBuildStreak']} build weeks in a row before the peak",
+                          f"No lighter week for {b['longestBuildStreak']} weeks; this stance wants one at least every "
+                          f"{P['max_build_weeks'] + 1}."))
+        C.append({"op": "recovery_weeks", "fromWeek": weeks[0]["weekStart"],
+                  "toWeek": d2s(s2d(b["peakWeek"]) - dt.timedelta(weeks=1)), "every": P["max_build_weeks"] + 1,
+                  "pct": P["recovery_pct"] * 100,
+                  "reason": f"A recovery week every {P['max_build_weeks'] + 1} weeks lets the build stick."})
+    if b.get("peakWeeksToRace") is not None and race["daysOut"] > 14:
+        if b["peakWeeksToRace"] < want_taper:
+            F.append(_finding("plan", "warn", f"Peak week is too close to {race['name']}",
+                              f"The biggest week is {b['peakWeeksToRace']} week(s) before race week; a "
+                              f"{race['durationMin'] // 60} h race wants about {want_taper} weeks of taper after it."))
+        taper_pcts = [x for x in b.get("taperPctOfPeak") or [] if x is not None]
+        no_taper = len(taper_pcts) < want_taper or (taper_pcts and taper_pcts[0] > P["taper_first_pct"] + 0.05)
+        shallow = taper_pcts and taper_pcts[-1] > P["race_week_pct"] + 0.1
+        if no_taper or shallow:
+            F.append(_finding("plan", "watch", f"Taper for {race['name']} isn't there yet",
+                              f"Planned taper: {len(taper_pcts)} week(s) at "
+                              f"{', '.join(str(round(x * 100)) + '%' for x in taper_pcts) or 'nothing'} of the peak; "
+                              f"this stance wants ~{want_taper} weeks ending near {round(P['race_week_pct'] * 100)}%."))
+            race_wk = next(w["weekStart"] for w in weeks if w["isRaceWeek"])
+            start = d2s(s2d(race_wk) - dt.timedelta(weeks=want_taper - 1))
+            if start > weeks[0]["weekStart"]:
+                C.append({"op": "taper", "startWeek": start, "firstPct": P["taper_first_pct"] * 100,
+                          "raceWeekPct": P["race_week_pct"] * 100,
+                          "reason": f"Shed fatigue before {race['name']} while keeping some intensity."})
+    if b.get("emptyWeeks"):
+        F.append(_finding("plan", "info", f"{len(b['emptyWeeks'])} week(s) before the race have nothing planned",
+                          "Weeks from " + b["emptyWeeks"][0] + (" on" if len(b["emptyWeeks"]) > 1 else "")
+                          + ": the coach can only judge (and change) what's on the schedule or in a plan file."))
+    return F, C
 
 
 # --------------------------------------------------------------- rule checks
@@ -1414,7 +1827,11 @@ def rules_review(digest, stance=DEFAULT_STANCE, store=None):
     stance = normalize_stance(stance)
     findings, sugg, goals = rule_findings(digest, stance)
     status, headline = _verdict(findings, stance, digest)
+    bf, bc = block_findings(digest, stance)
+    findings.extend(bf)
     store = store or {}
+    block_changes, _ = clean_block_changes(bc, digest["_schedule"], digest.get("block"), s2d(digest["today"]),
+                                           stance, "rules")
     changes, _ = clean_schedule_changes(rule_schedule_changes(digest, stance, findings, status),
                                         digest["_schedule"], s2d(digest["today"]), "rules")
     suggestions = [v for v in (validate_suggestion(s, store, "rules") for s in sugg) if v]
@@ -1432,8 +1849,18 @@ def rules_review(digest, stance=DEFAULT_STANCE, store=None):
             "verdict": {"status": status, "headline": headline},
             "summary": _summary_text(digest, findings, status),
             "raceOutlook": outlook, "findings": findings, "recommendations": recs,
-            "settingSuggestions": suggestions, "scheduleChanges": changes, "questions": _questions(digest),
+            "settingSuggestions": suggestions, "scheduleChanges": changes, "blockChanges": block_changes,
+            "block": _block_summary(digest), "questions": _questions(digest),
             "metrics": _metrics(digest)}
+
+
+def _block_summary(d):
+    """The block view as the Coach tab draws it (no per-sport detail)."""
+    b = d.get("block") or {}
+    keep = ("weekStart", "weeksToRace", "isRaceWeek", "plannedMin", "liveMin", "doneMin", "hardMin", "longestDayMin",
+            "keySessions", "source", "phase", "pctOfPeak", "bySportMin")
+    return {**{k: v for k, v in b.items() if k != "weeks"},
+            "weeks": [{k: w.get(k) for k in keep} for w in b.get("weeks", [])]}
 
 
 def _rule_recommendations(findings, status):
@@ -1536,6 +1963,17 @@ Schedule changes (scheduleChanges): concrete edits to planned sessions from toda
 - {"op": "add", "date", "activityType", "zone", "durationMin", "notes"}: a new single session.
 Races can't be changed. Propose changes only where they follow from your review (backing off, fixing a ramp, adding specificity, a taper, a missing discipline, moving hard days apart), keep them few and specific, and give each a reason. Respect what the athlete's plan is built around (key sessions, the weekly rhythm) unless that is the problem. The rule findings include the rules' own proposals; keep, change or drop them. An empty list is fine.
 
+The block (digest.block): every week from this one to the target race's week, with planned minutes (liveMin = what's in the schedule; weeks marked "plan file" are only in an imported plan file and can't be edited yet), sport split, hard (Z4+) minutes, longest day, key sessions, a phase guess (build / recovery / peak / taper / race_week / empty), % of the peak week, the recent actual weekly volume, the ramp it implies to reach the peak, the longest run of build weeks without a lighter one, and the taper so far. Use it to square current training with the peak week and the taper: is the peak reachable from where the athlete is, placed sensibly (long races peak ~3 weeks out), separated by recovery weeks, and followed by a real taper (volume down progressively, intensity kept)? Is race-specific work (long sessions, bricks, race-pace intensity) growing toward the peak?
+
+Block changes (blockChanges): high-level changes over ranges of weeks, for structure that repeats through the block. They're proposed only (the athlete applies each), and act on the sessions already in the schedule:
+- {"op": "scale_weeks", "fromWeek", "toWeek", "pct", optional "sports", "zones"}: those weeks' (matching) sessions at pct %.
+- {"op": "cap_ramp", "fromWeek", "toWeek", "ratePct"}: each week at most recent weekly volume × (1 + rate)^n.
+- {"op": "recovery_weeks", "fromWeek", "toWeek", "every", "pct"}: every Nth week down to pct % of the weeks before it.
+- {"op": "taper", "startWeek", "firstPct", "raceWeekPct"}: weeks from startWeek through race week stepped down linearly from firstPct to raceWeekPct % of the peak week.
+- {"op": "shift_zone", "fromWeek", "toWeek", "fromZone", "toZone", optional "sports"}: e.g. turn Z3 into Z2 for a base block.
+- {"op": "add_weekly", "fromWeek", "toWeek", "weekday" (0 = Sunday), "activityType", "zone", "durationMin", "notes"}: a weekly session through a block (a brick run, a long-run progression day, a strength session).
+Weeks are given as any date in them. Prefer a few structural changes over many single-session edits; leave weeks far out alone unless their structure is the problem. Use scheduleChanges for the next days and blockChanges for the shape of the block.
+
 You are not a doctor. If the data suggests illness, injury or RED-S, say so plainly and recommend seeing a professional.
 
 When you're done, call submit_review exactly once with the full review. Don't write the review as plain text."""
@@ -1615,13 +2053,31 @@ def _tool_defs():
                  "durationMin": {"type": "integer", "minimum": SESSION_MIN, "maximum": SESSION_MAX},
                  "notes": {"type": "string"},
                  "reason": {"type": "string"}}, "required": ["op", "reason"]}},
+             "blockChanges": {"type": "array", "description": "High-level changes over ranges of weeks up to the race.",
+                              "items": {"type": "object", "properties": {
+                 "op": {"type": "string", "enum": list(BLOCK_OPS)},
+                 "fromWeek": {"type": "string", "description": "YYYY-MM-DD, any day of the first week."},
+                 "toWeek": {"type": "string", "description": "YYYY-MM-DD, any day of the last week."},
+                 "startWeek": {"type": "string", "description": "taper only: first taper week."},
+                 "pct": {"type": "number", "description": "scale_weeks / recovery_weeks: % of planned (e.g. 85)."},
+                 "ratePct": {"type": "number", "description": "cap_ramp: max weekly growth %."},
+                 "every": {"type": "integer", "minimum": 2, "maximum": 6},
+                 "firstPct": {"type": "number"}, "raceWeekPct": {"type": "number"},
+                 "fromZone": {"type": "integer"}, "toZone": {"type": "integer"},
+                 "sports": {"type": "array", "items": {"type": "string", "enum": list(SPORTS)}},
+                 "zones": {"type": "array", "items": {"type": "integer"}},
+                 "weekday": {"type": "integer", "minimum": 0, "maximum": 6, "description": "add_weekly: 0 = Sunday."},
+                 "activityType": {"type": "string", "enum": list(SPORTS)},
+                 "zone": {"type": "integer", "minimum": 1, "maximum": 5},
+                 "durationMin": {"type": "integer"}, "notes": {"type": "string"},
+                 "reason": {"type": "string"}}, "required": ["op", "reason"]}},
              "questions": {"type": "array", "items": {"type": "object", "properties": {
                  "question": {"type": "string"}, "why": {"type": "string"},
                  "raceId": {"type": "string", "description": "Set when asking for a race's goal time."},
                  "kind": {"type": "string", "enum": ["goal_time", "text"]}},
                  "required": ["question", "why", "kind"]}}},
              "required": ["verdict", "summary", "raceOutlook", "findings", "recommendations", "settingSuggestions",
-                          "scheduleChanges", "questions"]}},
+                          "scheduleChanges", "blockChanges", "questions"]}},
     ]
 
 
@@ -1635,7 +2091,7 @@ def run_tool(name, args, digest):
     today = s2d(digest["today"])
     if name == "get_weekly_summary":
         weeks = int(min(52, max(1, fnum(args.get("weeks"), 12) or 12)))
-        return weekly_summary(digest["_sessions"], today, weeks)
+        return weekly_summary(digest["_sessions"], today, weeks, digest["weekStartsOn"])
     if name == "get_activities":
         lo = _clip_date(args.get("from"), d2s(today - dt.timedelta(days=14)))
         hi = _clip_date(args.get("to"), d2s(today))
@@ -1696,6 +2152,7 @@ def _user_message(digest, rules, stance):
             "<rule_findings>\n" + json.dumps({"verdict": rules["verdict"], "findings": rules["findings"],
                                               "settingSuggestions": rules["settingSuggestions"],
                                               "scheduleChanges": rules.get("scheduleChanges", []),
+                                              "blockChanges": rules.get("blockChanges", []),
                                               "goalChecks": rules["raceOutlook"]},
                                              separators=(",", ":"), default=str) + "\n</rule_findings>\n\n"
             "Review this athlete now, then call submit_review.")
@@ -1711,7 +2168,8 @@ def _validate_submission(inp):
         return "verdict.status must be one of " + ", ".join(VERDICTS) + " and verdict.headline a string"
     if not isinstance(inp.get("summary"), str):
         return "summary must be a string"
-    for k in ("raceOutlook", "findings", "recommendations", "settingSuggestions", "scheduleChanges", "questions"):
+    for k in ("raceOutlook", "findings", "recommendations", "settingSuggestions", "scheduleChanges", "blockChanges",
+              "questions"):
         if not isinstance(inp.get(k, []), list):
             return f"{k} must be an array"
     return None
@@ -1760,6 +2218,8 @@ def finish_agent_review(inp, digest, rules, store, stance, meta):
     outlook.sort(key=lambda o: o["date"])
     changes, dropped_changes = clean_schedule_changes(inp.get("scheduleChanges"), digest["_schedule"],
                                                       s2d(digest["today"]), "coach")
+    block_changes, dropped_block = clean_block_changes(inp.get("blockChanges"), digest["_schedule"],
+                                                       digest.get("block"), s2d(digest["today"]), stance, "coach")
     sugg, dropped = [], 0
     for s in inp.get("settingSuggestions") or []:
         v = validate_suggestion(s, store, "coach")
@@ -1794,7 +2254,9 @@ def finish_agent_review(inp, digest, rules, store, stance, meta):
             "summary": inp["summary"].strip()[:4000],
             "raceOutlook": outlook, "findings": findings, "recommendations": recs,
             "settingSuggestions": sugg, "droppedSuggestions": dropped,
-            "scheduleChanges": changes, "droppedScheduleChanges": dropped_changes, "questions": questions,
+            "scheduleChanges": changes, "droppedScheduleChanges": dropped_changes,
+            "blockChanges": block_changes, "droppedBlockChanges": dropped_block, "block": rules.get("block"),
+            "questions": questions,
             "metrics": rules["metrics"], "rulesVerdict": rules["verdict"]}
 
 
@@ -1936,6 +2398,7 @@ def main(argv=None):
     ap.add_argument("--store", required=True)
     ap.add_argument("--stance", default=DEFAULT_STANCE, choices=STANCES)
     ap.add_argument("--fitness-cache", help="caches/intervals_cache.json (for CTL/ATL/HRV)")
+    ap.add_argument("--plan", action="append", help="a plan file (configs/schedule_sources/*.json), repeatable")
     ap.add_argument("--digest", action="store_true", help="print the digest instead of the review")
     args = ap.parse_args(argv)
     with open(args.store) as f:
@@ -1944,7 +2407,11 @@ def main(argv=None):
     if args.fitness_cache:
         with open(args.fitness_cache) as f:
             fit = (json.load(f) or {}).get("fitness_by_date")
-    digest = build_digest(store, fitness_by_date=fit, answers=store.get(ANSWERS_KEY))
+    plans = []
+    for path in args.plan or []:
+        with open(path) as f:
+            plans.append((path.rsplit("/", 1)[-1].rsplit(".", 1)[0], json.load(f)))
+    digest = build_digest(store, fitness_by_date=fit, answers=store.get(ANSWERS_KEY), plans=plans)
     out = public_digest(digest) if args.digest else rules_review(digest, args.stance, store)
     print(json.dumps(out, indent=2, default=str))
 
