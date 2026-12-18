@@ -9783,12 +9783,12 @@ function applyCoachScheduleChange(schedule, ch) {
 }
 // Applies several in order (session changes and block changes alike);
 // returns { schedule, applied: [keys], skipped: n }.
-function applyCoachScheduleChanges(schedule, changes, profile = null) {
+function applyCoachScheduleChanges(schedule, changes, profile = null, kept = []) {
   let cur = schedule;
   const applied = [];
   let skipped = 0;
   for (const ch of changes) {
-    const next = ch.weeks ? applyCoachBlockChange(cur, ch, profile) : applyCoachScheduleChange(cur, ch);
+    const next = ch.weeks ? applyCoachBlockChange(cur, ch, profile, kept) : applyCoachScheduleChange(cur, ch);
     if (next) { cur = next; applied.push(ch.key); } else skipped += 1;
   }
   return { schedule: cur, applied, skipped };
@@ -9804,7 +9804,7 @@ const COACH_OP = {
   remove: { label: "Drop", color: coral }, add: { label: "Add", color: mint },
 };
 
-function CoachScheduleChange({ ch, onApply, onDismiss }) {
+function CoachScheduleChange({ ch, onApply, onDismiss, onKeep }) {
   const op = COACH_OP[ch.op] || COACH_OP.modify;
   let what;
   if (ch.op === "add") what = <>{fmtCoachDay(ch.date)}: <b>{fmtCoachSession(ch.after)}</b></>;
@@ -9824,6 +9824,12 @@ function CoachScheduleChange({ ch, onApply, onDismiss }) {
         {ch.reason && <div style={{ color: dim, marginTop: 3, lineHeight: 1.45 }}>{ch.reason}</div>}
       </div>
       <button className="btn-primary" onClick={() => onApply([ch])} style={{ padding: "4px 10px", fontSize: 12 }}>Apply</button>
+      {ch.op !== "add" && onKeep && (
+        <button className="btn-ghost" onClick={() => onKeep(ch)} style={{ padding: "4px 10px", fontSize: 12 }}
+          title={ch.recurring ? "Keep this session (every week it repeats) as planned: the coach won't change it again" : "Keep this session as planned: the coach won't change it again"}>
+          Keep
+        </button>
+      )}
       <button className="btn-ghost" onClick={() => onDismiss(ch)} style={{ padding: "4px 10px", fontSize: 12 }}>Dismiss</button>
     </div>
   );
@@ -9836,6 +9842,14 @@ function CoachScheduleChange({ ch, onApply, onDismiss }) {
 // minutes from today on at review time; a week that no longer matches means the plan changed since, and the
 // change isn't offered. Durations are scaled with the Designer's split rules, quantized to 5 min, and (when a
 // week grows) capped at the day limits.
+// Keep-as-planned rules (server: coach.occ_protected): { entryId } or { sport?, weekday? (0 = Sunday) }.
+function coachKeptRule(occ, rules) {
+  if (!rules || !rules.length) return null;
+  const id = String(occ.id ?? String(occ.key || "").split("@")[0]);
+  const sport = normalizeActivityType(occ.activityType), wd = weekdayOfKey(occ.date);
+  return rules.find((r) => (r.entryId ? String(r.entryId) === id
+    : (r.sport == null || r.sport === sport) && (r.weekday == null || r.weekday === wd))) || null;
+}
 function coachWeekOccs(schedule, weekStart, todayKey) {
   const from = weekStart > todayKey ? weekStart : todayKey;
   return expandPlannedOccurrences(schedule, from, shiftDateKey(weekStart, 6)).filter((o) => o.durationMin > 0);
@@ -9868,13 +9882,13 @@ function adjustOccurrences(schedule, occs, patchFn) {
   });
   return out.concat(added);
 }
-function applyCoachBlockChange(schedule, ch, profile) {
+function applyCoachBlockChange(schedule, ch, profile, kept = []) {
   if (!coachBlockApplicable(schedule, ch)) return null;
   const today = toLocalISODate(new Date());
   if (ch.op === "add_weekly") {
     return [...schedule, { id: newScheduleId(), kind: "recurring", ...ch.entry }];
   }
-  const match = (o) => (!ch.sports || ch.sports.includes(normalizeActivityType(o.activityType)))
+  const match = (o) => !coachKeptRule(o, kept) && (!ch.sports || ch.sports.includes(normalizeActivityType(o.activityType)))
     && (!ch.zones || ch.zones.includes(parseInt(o.zone, 10) || 2));
   const limits = getDayLimitsMin(profile || {});
   let cur = schedule;
@@ -10008,6 +10022,122 @@ function CoachBlockChange({ ch, onApply, onDismiss }) {
   );
 }
 
+// The athlete's instructions to the coach (free text, given to Claude in every AI review) and
+// keep-as-planned rules (enforced on the server for the rules and Claude alike; block changes skip
+// those sessions). Typing an instruction that clearly asks to keep a sport and/or day offers the
+// matching rule, ticked.
+function CoachInstructions({ feedback, kept, onChanged }) {
+  const [text, setText] = useState("");
+  const [detected, setDetected] = useState([]);
+  const [ticked, setTicked] = useState({});
+  const [manual, setManual] = useState({ sport: "", weekday: "" });
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!text.trim()) { setDetected([]); return; }
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetch("/api/coach/feedback/parse", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }) });
+        const data = await res.json();
+        setDetected(data.protect || []);
+        setTicked(Object.fromEntries((data.protect || []).map((r, i) => [i, true])));
+      } catch { setDetected([]); }
+    }, 400);
+    return () => clearTimeout(t);
+  }, [text]);
+  const post = async (path, body) => {
+    setBusy(true); setError(null);
+    try {
+      const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
+      onChanged();
+      return true;
+    } catch (e) { setError(e.message); return false; } finally { setBusy(false); }
+  };
+  const save = async () => {
+    const protect = detected.filter((_, i) => ticked[i]).map(({ sport, weekday }) => ({ sport, weekday }));
+    if (await post("/api/coach/feedback", { text, protect })) { setText(""); setDetected([]); }
+  };
+  const addManual = async () => {
+    const body = { sport: manual.sport || null, weekday: manual.weekday === "" ? null : parseInt(manual.weekday, 10) };
+    if (await post("/api/coach/protect", body)) setManual({ sport: "", weekday: "" });
+  };
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+        <textarea className="inp" rows={2} value={text} onChange={(e) => setText(e.target.value)} style={{ flex: 1, resize: "vertical" }}
+          placeholder={"e.g. At least keep the swim on Monday · No runs two days in a row · I can't train before 6am on weekdays"} />
+        <button className="btn-primary" onClick={save} disabled={busy || (!text.trim() && !detected.some((_, i) => ticked[i]))}>Save</button>
+      </div>
+      {detected.length > 0 && (
+        <div style={{ display: "grid", gap: 4, marginTop: 6 }}>
+          {detected.map((r, i) => (
+            <label key={i} style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12, cursor: "pointer" }}>
+              <input type="checkbox" checked={!!ticked[i]} onChange={(e) => setTicked((t) => ({ ...t, [i]: e.target.checked }))} />
+              Enforce it: <b>{r.label}</b> <span style={{ color: dim }}>(the coach can't drop, move or change those sessions)</span>
+            </label>
+          ))}
+        </div>
+      )}
+      {error && <Banner kind="error">{error}</Banner>}
+      {(feedback.length > 0 || kept.length > 0) && (
+        <div style={{ display: "grid", gap: 4, marginTop: 10 }}>
+          {feedback.map((f) => (
+            <div key={f.id} style={{ display: "flex", gap: 8, alignItems: "baseline", fontSize: 12.5 }}>
+              <CoachChip color={cyan}>NOTE</CoachChip>
+              <span style={{ flex: 1 }}>{f.text}</span>
+              <button className="btn-link" onClick={() => post("/api/coach/feedback/delete", { id: f.id })} style={{ fontSize: 11.5 }}>Remove</button>
+            </div>
+          ))}
+          {kept.map((r) => (
+            <div key={r.id} style={{ display: "flex", gap: 8, alignItems: "baseline", fontSize: 12.5 }}>
+              <CoachChip color={mint}>KEEP</CoachChip>
+              <span style={{ flex: 1 }}>{r.label}</span>
+              <button className="btn-link" onClick={() => post("/api/coach/protect/delete", { id: r.id })} style={{ fontSize: 11.5 }}>Remove</button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 10, fontSize: 12, color: dim, flexWrap: "wrap" }}>
+        Always keep
+        <select className="inp" value={manual.sport} onChange={(e) => setManual((m) => ({ ...m, sport: e.target.value }))} style={{ width: "auto", fontSize: 12, padding: "3px 6px" }}>
+          <option value="">any sport</option>
+          {ACTIVITY_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+        </select>
+        on
+        <select className="inp" value={manual.weekday} onChange={(e) => setManual((m) => ({ ...m, weekday: e.target.value }))} style={{ width: "auto", fontSize: 12, padding: "3px 6px" }}>
+          <option value="">any day</option>
+          {WEEKDAY_LABELS.map((d, i) => <option key={d} value={i}>{d}</option>)}
+        </select>
+        as planned
+        <button className="btn-ghost" disabled={busy || (!manual.sport && manual.weekday === "")} onClick={addManual} style={{ padding: "3px 10px", fontSize: 12 }}>Add</button>
+      </div>
+    </div>
+  );
+}
+
+function CoachRevise({ onRevise, busy }) {
+  const [text, setText] = useState("");
+  const [remember, setRemember] = useState(false);
+  return (
+    <div style={{ marginTop: 14, padding: "10px 12px", border: `1px dashed ${line}`, borderRadius: 5 }}>
+      <div style={{ fontSize: 12.5, fontWeight: 600 }}>Not quite right? Tell the coach what to change</div>
+      <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+        <input className="inp" value={text} onChange={(e) => setText(e.target.value)} style={{ flex: 1 }}
+          placeholder="e.g. That drops too much. At least keep the swim on Monday and the long ride." />
+        <button className="btn-primary" disabled={!text.trim() || busy}
+          onClick={async () => { if (await onRevise(text.trim(), remember)) setText(""); }}>Revise</button>
+      </div>
+      <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: dim, marginTop: 6, cursor: "pointer" }}>
+        <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+        Also keep this as a standing instruction (and enforce any "keep" it names)
+      </label>
+    </div>
+  );
+}
+
 function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSchedule, onScheduleRestored, rows, onOpenSetup }) {
   const [ov, setOv] = useState(null);
   const [error, setError] = useState(null);
@@ -10044,7 +10174,7 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
     return () => clearTimeout(pollRef.current);
   }, [ov, load]);
 
-  const runReview = async (ai) => {
+  const runReview = async (ai, extra = {}) => {
     setError(null);
     const todayKey = toLocalISODate(new Date());
     const targets = (rows || []).filter((r) => !r.blank && r.date < todayKey && r.target != null)
@@ -10053,11 +10183,32 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
     try {
       const res = await fetch("/api/coach/review", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ stance, ai, targets, tzOffsetMin: -new Date().getTimezoneOffset() }),
+        body: JSON.stringify({ stance, ai, targets, tzOffsetMin: -new Date().getTimezoneOffset(), ...extra }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok && res.status !== 409) throw new Error(data.error || `Request failed (${res.status}).`);
       setShown(null); setView(ai ? "review" : null);
+      await load();
+      return true;
+    } catch (e) { setError(e.message); return false; }
+  };
+  const revise = async (text, remember) => {
+    if (remember) {
+      try {
+        const parsed = await (await fetch("/api/coach/feedback/parse", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }) })).json();
+        await fetch("/api/coach/feedback", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, protect: (parsed.protect || []).map(({ sport, weekday }) => ({ sport, weekday })) }) });
+      } catch { /* the revision still goes ahead */ }
+    }
+    return runReview(true, { feedback: text, reviseOf: review?.id });
+  };
+  const keepSession = async (ch) => {
+    const entryId = String(ch.ref || "").split("@")[0];
+    try {
+      const res = await fetch("/api/coach/protect", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entryId }) });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "Couldn't keep it.");
       await load();
     } catch (e) { setError(e.message); }
   };
@@ -10124,7 +10275,7 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
     } catch { /* the local mark still hides them in this browser */ }
   };
   const applyChanges = (changes, reviewId, auto = false) => {
-    const res = applyCoachScheduleChanges(schedule, changes, profile);
+    const res = applyCoachScheduleChanges(schedule, changes, profile, ov?.protected || []);
     if (!res.applied.length) {
       if (!auto) setError("Those sessions have changed since the review; nothing was applied.");
       return;
@@ -10160,8 +10311,11 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
     : !answeredQs.has(q.question)));
   const suggestions = (review?.settingSuggestions || []).filter((s) => !dismissed[coachSuggestionKey(s)] && !isApplied(s));
   const appliedKeys = new Set([...(ov?.scheduleApplied || []), ...appliedLocal]);
+  const keptRules = ov?.protected || [];
+  const changeKept = (c) => c.op !== "add" && keptRules.some((r) => (r.entryId ? String(r.entryId) === String(c.ref || "").split("@")[0]
+    : (r.sport == null || r.sport === c.before?.sport) && (r.weekday == null || r.weekday === weekdayOfKey(c.date))));
   const pendingChanges = (rev) => (rev?.scheduleChanges || []).filter((c) => !appliedKeys.has(c.key)
-    && !dismissed[c.key] && coachChangeApplicable(schedule, c));
+    && !dismissed[c.key] && !changeKept(c) && coachChangeApplicable(schedule, c));
   const changes = pendingChanges(review);
   const blockChanges = (review?.blockChanges || []).filter((c) => !appliedKeys.has(c.key) && !dismissed[c.key]
     && coachBlockApplicable(schedule, c));
@@ -10245,12 +10399,16 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
         {review && (
           <>
             <div style={{ marginTop: 14, fontSize: 13.5, fontWeight: 600 }}>{review.verdict?.headline}</div>
+            {review.revisionFeedback && (
+              <div style={{ fontSize: 11.5, color: lavender, marginTop: 4 }}>Revised on your feedback: “{review.revisionFeedback}”</div>
+            )}
             <div style={{ fontSize: 12.5, marginTop: 6, lineHeight: 1.55 }}>{review.summary}</div>
             <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
               {review.mode === "agent"
                 ? `AI review · ${new Date(review.createdAt).toLocaleString()} · ${review.model || ""} · ${(ov?.stances?.[review.stance] || {}).label || review.stance}`
                 : `Live checks · ${(ov?.stances?.[review.stance] || {}).label || review.stance} stance`}
             </div>
+            {review.mode === "agent" && !shown && ov?.agent?.connected && <CoachRevise onRevise={revise} busy={running} />}
 
             {questions.length > 0 && (
               <div style={{ display: "grid", gap: 12, marginTop: 14, padding: "12px 14px", border: `1px solid ${lavender}`, borderRadius: 5 }}>
@@ -10260,6 +10418,20 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
                   : <CoachTextQuestion key={q.id || q.question} q={q} onAnswer={answer} />))}
               </div>
             )}
+
+            <details style={{ marginTop: 14 }} open={(ov?.feedback || []).length + (ov?.protected || []).length === 0 ? undefined : true}>
+              <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 600 }}>
+                Your instructions to the coach{(ov?.feedback || []).length + (ov?.protected || []).length
+                  ? ` (${(ov?.feedback || []).length + (ov?.protected || []).length})` : ""}
+              </summary>
+              <div style={{ marginTop: 8 }}>
+                <div style={{ fontSize: 11.5, color: dim, marginBottom: 6 }}>
+                  Notes go to the AI coach with every review. “Keep” rules are enforced: no proposal, AI or rule-based, may drop,
+                  move or change those sessions, and block changes leave them as they are.
+                </div>
+                <CoachInstructions feedback={ov?.feedback || []} kept={ov?.protected || []} onChanged={load} />
+              </div>
+            </details>
 
             {(review.raceOutlook || []).length > 0 && (
               <div style={{ marginTop: 16 }}>
@@ -10328,7 +10500,7 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
                 )}
                 <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
                   {changes.map((ch) => (
-                    <CoachScheduleChange key={ch.key} ch={ch} onApply={(list) => applyChanges(list, review.id)} onDismiss={dismissChange} />
+                    <CoachScheduleChange key={ch.key} ch={ch} onApply={(list) => applyChanges(list, review.id)} onDismiss={dismissChange} onKeep={keepSession} />
                   ))}
                 </div>
               </div>

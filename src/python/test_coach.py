@@ -506,6 +506,83 @@ class BlockPlan(unittest.TestCase):
         self.assertIn("block", json.loads(json.dumps(rv)))
 
 
+class AthleteInstructions(unittest.TestCase):
+    def test_parse_feedback(self):
+        p = coach.parse_feedback("At least keep the swim on Monday")
+        self.assertEqual([(r["sport"], r["weekday"]) for r in p], [("Swim", 1)])
+        self.assertIn("swim sessions on Mondays", p[0]["label"])
+        self.assertEqual([(r["sport"], r["weekday"]) for r in coach.parse_feedback("don't drop my Tues and Thurs runs")],
+                         [("Run", 2), ("Run", 4)])
+        self.assertEqual(coach.parse_feedback("Leave Saturdays alone")[0]["weekday"], 6)
+        self.assertEqual(coach.parse_feedback("I prefer shorter swims"), [])   # no keep word
+        self.assertEqual(coach.parse_feedback("keep it easy"), [])            # no sport / day
+
+    def test_clean_protection(self):
+        sched = make_store()["training-schedule"]
+        r = coach.clean_protection({"entryId": "rec1"}, sched)
+        self.assertEqual(r["entryId"], "rec1")
+        self.assertIn("Tuesdays/Thursdays/Saturdays", r["label"])
+        with self.assertRaises(ValueError):
+            coach.clean_protection({"entryId": "race1"}, sched)
+        with self.assertRaises(ValueError):
+            coach.clean_protection({}, sched)
+        with self.assertRaises(ValueError):
+            coach.clean_protection({"sport": "Rowing"}, sched)
+        self.assertEqual(coach.clean_protection({"sport": "Swim", "weekday": "1"}, sched)["weekday"], 1)
+
+    def test_kept_sessions_are_untouchable(self):
+        store = make_store()
+        occ = rec1_ref(store)
+        js_wd = (dt.date.fromisoformat(occ["date"]).weekday() + 1) % 7   # 0 = Sunday
+        for rule in ({"entryId": "rec1"}, {"sport": "Run", "weekday": js_wd}, {"weekday": js_wd}, {"sport": "Run"}):
+            keep = [coach.clean_protection(rule, store["training-schedule"])]
+            self.assertIsNone(coach.validate_schedule_change({"op": "remove", "ref": occ["ref"]},
+                                                             store["training-schedule"], TODAY, "coach", keep), rule)
+        keep = [coach.clean_protection({"sport": "Swim"}, store["training-schedule"])]
+        self.assertIsNotNone(coach.validate_schedule_change({"op": "remove", "ref": occ["ref"]},
+                                                            store["training-schedule"], TODAY, "coach", keep))
+
+    def test_rules_and_blocks_respect_kept_sessions(self):
+        store = make_store(hrv_drop=15, rhr_rise=7, weight_drift_kg_per_day=-0.12)
+        store["training-schedule"].append({"id": "hard1", "kind": "single", "activityType": "Run", "zone": 4,
+                                           "durationMin": 60, "date": day(1)})
+        store["coach-protected"] = [coach.clean_protection({"entryId": "hard1"}, store["training-schedule"])]
+        rv = coach.rules_review(digest_of(store), "balanced", store)
+        self.assertFalse([c for c in rv["scheduleChanges"] if c.get("ref", "").startswith("hard1@")])
+        bstore = block_store(STEEP)
+        bstore["coach-protected"] = [{"id": "k1", "sport": "Swim", "weekday": None, "label": "swims"}]
+        d = digest_of(bstore)
+        self.assertEqual(d["keepAsPlanned"][0]["sport"], "Swim")
+        wk = d["block"]["weeks"]
+        c = coach.validate_block_change({"op": "scale_weeks", "fromWeek": wk[2]["weekStart"], "toWeek": wk[2]["weekStart"],
+                                         "pct": 50}, bstore["training-schedule"], d["block"], TODAY, "balanced", "coach",
+                                        d["keepAsPlanned"])
+        # 800 min week: 15% swim (120) kept, the other 680 halved
+        self.assertEqual(c["weeks"][0]["afterLiveMin"], 800 - 340)
+        self.assertIsNone(coach.validate_block_change(
+            {"op": "scale_weeks", "fromWeek": wk[2]["weekStart"], "toWeek": wk[2]["weekStart"], "pct": 50,
+             "sports": ["Swim"]}, bstore["training-schedule"], d["block"], TODAY, "balanced", "coach", d["keepAsPlanned"]))
+
+    def test_instructions_and_revision_reach_claude(self):
+        store = make_store()
+        store["coach-feedback"] = [{"id": "f1", "text": "At least keep the swim on Monday"}]
+        d = digest_of(store)
+        self.assertEqual(d["athleteInstructions"], ["At least keep the swim on Monday"])
+        rules = coach.rules_review(d, "balanced", store)
+        prev = {"id": "r9", "verdict": {"status": "back_off", "headline": "x"}, "summary": "dropped everything",
+                "scheduleChanges": [{"op": "remove", "ref": "rec1@" + day(1), "date": day(1), "reason": "rest",
+                                     "key": "c1", "before": {"sport": "Run"}}]}
+        fake = FakeClaude([resp([tool_use("t", "submit_review", SUBMISSION)])])
+        rv = coach.run_agent(d, rules, store, "balanced", "k", send=fake,
+                             revision={"feedback": "Too much rest. Keep Monday swims.", "previous": prev})
+        msg = fake.bodies[0]["messages"][0]["content"]
+        self.assertIn("At least keep the swim on Monday", msg)
+        self.assertIn("<athlete_feedback>\nToo much rest. Keep Monday swims.", msg)
+        self.assertIn("dropped everything", msg)
+        self.assertNotIn('"key"', msg.split("<previous_review>")[1].split("</previous_review>")[0])
+        self.assertEqual((rv["revisionOf"], rv["revisionFeedback"]), ("r9", "Too much rest. Keep Monday swims."))
+
+
 class FakeClaude:
     """Scripted Messages API: each call pops the next response. Records
     request bodies."""

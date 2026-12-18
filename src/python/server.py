@@ -76,9 +76,13 @@ Coach (the Coach tab, coach.py): rule-based checks of load, recovery
     GET  /api/coach                     panel state: latest review, history,
                                         running job, live rule checks
     GET  /api/coach/review?id=          one saved review
-    POST /api/coach/review              {stance, ai, targets, tzOffsetMin}:
-                                        run a review in the background
+    POST /api/coach/review              {stance, ai, targets, tzOffsetMin,
+                                        feedback?, reviseOf?}: run a review in
+                                        the background (feedback = revise one)
     POST /api/coach/answer[/delete]     answers to the coach's questions
+    POST /api/coach/feedback[/delete|/parse], /api/coach/protect[/delete]
+                                        the athlete's instructions and
+                                        keep-as-planned rules (enforced)
     POST /api/coach/schedule-applied    {keys, reviewId[, undo]}: schedule
                                         changes the browser applied (or undid)
   Schedule history (schedule_history.py): every training-schedule write
@@ -1172,19 +1176,21 @@ def _coach_job_update(**kw):
         _coach_job.update(kw)
 
 
-def start_coach_review(stance, use_agent, targets):
-    """Starts a review in the background; False if one is already running."""
+def start_coach_review(stance, use_agent, targets, revision=None):
+    """Starts a review in the background; False if one is already running.
+    revision = {"feedback", "previousId"}: an AI review revised on the
+    athlete's feedback about an earlier one."""
     with _coach_lock:
         if _coach_job.get("state") == "running":
             return False
         _coach_job.clear()
         _coach_job.update(state="running", stage="reading your data", startedAt=int(time.time()),
                           useAgent=use_agent, stance=stance)
-    threading.Thread(target=_run_coach_review, args=(stance, use_agent, targets), daemon=True).start()
+    threading.Thread(target=_run_coach_review, args=(stance, use_agent, targets, revision), daemon=True).start()
     return True
 
 
-def _run_coach_review(stance, use_agent, targets):
+def _run_coach_review(stance, use_agent, targets, revision=None):
     try:
         key = ANTHROPIC.api_key(CONNECTOR_CTX) if use_agent else None
         if use_agent and not key:
@@ -1196,8 +1202,13 @@ def _run_coach_review(stance, use_agent, targets):
         if use_agent:
             model, effort = coach_config()
             _coach_job_update(stage="asking the coach")
+            rev = None
+            if revision and revision.get("feedback"):
+                prev = next((r for r in snapshot.get(coach.REVIEWS_KEY) or []
+                             if isinstance(r, dict) and r.get("id") == revision.get("previousId")), None)
+                rev = {"feedback": revision["feedback"], "previous": prev}
             review = coach.run_agent(digest, review, snapshot, stance, key, model=model, effort=effort,
-                                     progress=lambda m: _coach_job_update(stage=m))
+                                     progress=lambda m: _coach_job_update(stage=m), revision=rev)
         update_store(lambda s: coach.add_review(s, review))
         _coach_job_update(state="done", stage=None, finishedAt=int(time.time()), reviewId=review["id"])
         print(f"[coach] {review['mode']} review saved: {review['verdict']['status']}")
@@ -1236,6 +1247,8 @@ def coach_overview(stance=None):
         "live": live, "liveError": live_error,
         "answers": [a for a in (snapshot.get(coach.ANSWERS_KEY) or []) if isinstance(a, dict)][-20:],
         "scheduleApplied": sorted((snapshot.get(coach.APPLIED_KEY) or {}).keys()),
+        "feedback": [f for f in (snapshot.get(coach.FEEDBACK_KEY) or []) if isinstance(f, dict)],
+        "protected": [r for r in (snapshot.get(coach.PROTECTED_KEY) or []) if isinstance(r, dict)],
         "scheduleHorizonDays": coach.SCHEDULE_HORIZON_DAYS,
     }
 
@@ -2796,7 +2809,9 @@ class Handler(BaseHTTPRequestHandler):
                     st[RACE_TRAINING_TZ_KEY] = o
                     return st
                 update_store(save_off)
-            if not start_coach_review(stance, bool(body.get("ai")), targets[-COACH_MAX_TARGET_DAYS:]):
+            fb = str(body.get("feedback") or "").strip()[:1500]
+            revision = {"feedback": fb, "previousId": body.get("reviseOf")} if fb and body.get("ai") else None
+            if not start_coach_review(stance, bool(body.get("ai")), targets[-COACH_MAX_TARGET_DAYS:], revision):
                 return self._send_json({"error": "a review is already running", "job": coach_job_status()}, 409)
             return self._send_json({"ok": True, "job": coach_job_status()}, 202)
 
@@ -2840,6 +2855,48 @@ class Handler(BaseHTTPRequestHandler):
             keys = [k for k in body["keys"] if isinstance(k, str)][:100]
             store = update_store(lambda st: coach.mark_applied(st, keys, body.get("reviewId"), bool(body.get("undo"))))
             return self._send_json({"ok": True, "scheduleApplied": sorted((store.get(coach.APPLIED_KEY) or {}).keys())})
+
+        # The athlete's instructions to the coach and keep-as-planned rules:
+        #   /api/coach/feedback {text, protect: [{entryId} | {sport?, weekday?}]}
+        #   /api/coach/feedback/parse {text} -> keep-as-planned rules the text asks for
+        #   /api/coach/protect {entryId} | {sport?, weekday?}
+        #   /api/coach/feedback/delete, /api/coach/protect/delete {id}
+        if path in ("/api/coach/feedback", "/api/coach/feedback/parse", "/api/coach/protect",
+                    "/api/coach/feedback/delete", "/api/coach/protect/delete"):
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if not isinstance(body, dict):
+                return self._send_json({"error": "expected a JSON object"}, 400)
+            if path == "/api/coach/feedback/parse":
+                return self._send_json({"protect": coach.parse_feedback(body.get("text"))})
+            schedule = load_store().get("training-schedule") or []
+            try:
+                if path == "/api/coach/feedback":
+                    rules = [coach.clean_protection(r, schedule) for r in (body.get("protect") or [])
+                             if isinstance(r, dict)]
+                    text = str(body.get("text") or "").strip()
+                    if not text and not rules:
+                        raise ValueError("write an instruction first")
+
+                    def save_fb(st):
+                        if text:
+                            coach.add_feedback(st, text)
+                        for r in rules:
+                            coach.add_protection(st, r)
+                        return st
+                    store = update_store(save_fb)
+                elif path == "/api/coach/protect":
+                    rule = coach.clean_protection(body, schedule)
+                    store = update_store(lambda st: coach.add_protection(st, rule))
+                else:
+                    key = coach.FEEDBACK_KEY if path == "/api/coach/feedback/delete" else coach.PROTECTED_KEY
+                    store = update_store(lambda st: coach.drop_by_id(st, key, body.get("id")))
+            except ValueError as e:
+                return self._send_json({"error": str(e)}, 400)
+            return self._send_json({"ok": True, "feedback": store.get(coach.FEEDBACK_KEY) or [],
+                                    "protected": store.get(coach.PROTECTED_KEY) or []})
 
         # Answers to the coach's questions: {question, answer, raceId?}, and
         # /api/coach/answer/delete {id}.
