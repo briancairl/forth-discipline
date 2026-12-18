@@ -13,5 +13,7 @@
   "macrosfirst_sync_time": "04:00",
   "macrosfirst_push_targets": false,
   "google_client_id": "",
-  "google_client_secret": ""
+  "google_client_secret": "",
+  "coach_model": "claude-opus-5-5",
+  "coach_effort": "high"
 }

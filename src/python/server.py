@@ -67,6 +67,19 @@ replaced IronMan mode):
        [--plan configs/schedule_sources/<plan>.json] [--out out.json]
   Tests: python3 -m unittest discover -s src/python -p 'test_*.py'
 
+Coach (the Coach tab, coach.py): rule-based checks of load, recovery
+  (HRV / resting HR), weight, fueling, intensity, plan and race goals, tuned
+  by a stance (conservative / balanced / aggressive), with suggested app
+  settings (fueling first). Optionally an AI review by Claude: connect an
+  Anthropic API key in Setup -> Connected apps; a review sends a summary of
+  the data to the Anthropic API (config.json coach_model / coach_effort).
+    GET  /api/coach                     panel state: latest review, history,
+                                        running job, live rule checks
+    GET  /api/coach/review?id=          one saved review
+    POST /api/coach/review              {stance, ai, targets, tzOffsetMin}:
+                                        run a review in the background
+    POST /api/coach/answer[/delete]     answers to the coach's questions
+
 Expenditure audit (Setup -> Model tuning -> "Estimate from my data"):
   expenditure_audit.py measures non-exercise expenditure (BMR + NEAT + EPOC +
   TEF) as logged intake minus the smoothed weight change minus device workout
@@ -173,6 +186,7 @@ import intervals_fitness
 import expenditure_audit
 import macrosfirst_targets
 import calendar_export
+import coach
 import google_calendar
 import connectors
 import auth
@@ -543,6 +557,7 @@ CONNECTORS = connectors.Registry(connectors.default_connectors())
 STRAVA = CONNECTORS["strava"]
 INTERVALS = CONNECTORS["intervals"]
 MACROSFIRST = CONNECTORS["macrosfirst"]
+ANTHROPIC = CONNECTORS["anthropic"]
 _oauth_states = connectors.OAuthStates()
 
 
@@ -908,41 +923,47 @@ RACE_TRAINING_KEY = "race-training-calibration"
 RACE_TRAINING_TZ_KEY = "race-training-tz-offset"
 RACE_TRAINING_POLL_SECONDS = 5 * 60
 STRAVA_HR_FIELDS = ("average_heartrate", "max_heartrate")
+# Coach (coach.py): paces, speeds, power. Stored on new fetches; older cache
+# entries are backfilled the same way as heart rate.
+STRAVA_PERF_FIELDS = ("distance", "average_speed", "total_elevation_gain", "average_watts",
+                      "weighted_average_watts", "device_watts")
 _race_training_lock = threading.Lock()
 
 
-def strava_hr_from_disk_cache():
-    """{activity id: {average_heartrate, max_heartrate}} from the server's
-    own Strava cache, for activities whose heart rate has been fetched."""
+def strava_hr_from_disk_cache(fields=STRAVA_HR_FIELDS):
+    """{activity id: {field: value}} from the server's own Strava cache, for
+    activities whose `fields` (default: heart rate) have been fetched."""
     out = {}
     for acts in (load_cache().get("by_date") or {}).values():
         for a in acts or []:
-            if any(k in a for k in STRAVA_HR_FIELDS):
-                out[str(a.get("id"))] = {k: a.get(k) for k in STRAVA_HR_FIELDS}
+            if any(k in a for k in fields):
+                out[str(a.get("id"))] = {k: a.get(k) for k in fields}
     return out
 
 
-def merge_strava_hr(activities, hr_by_id):
-    """Adds cached heart rate to store-side Strava activities that lack it.
-    Returns how many changed. (The browser writes the store's strava-cache
-    from its own in-memory copy, which may predate a backfill.)"""
+def merge_strava_hr(activities, hr_by_id, fields=STRAVA_HR_FIELDS):
+    """Adds cached heart rate (or other `fields`) to store-side Strava
+    activities that lack it. Returns how many changed. (The browser writes
+    the store's strava-cache from its own in-memory copy, which may predate
+    a backfill.)"""
     n = 0
     for a in activities or []:
         hr = hr_by_id.get(str(a.get("id")))
-        if hr and any(a.get(k) is None and hr.get(k) is not None for k in STRAVA_HR_FIELDS):
-            for k in STRAVA_HR_FIELDS:
+        if hr and any(a.get(k) is None and hr.get(k) is not None for k in fields):
+            for k in fields:
                 if a.get(k) is None:
                     a[k] = hr.get(k)
             n += 1
     return n
 
 
-def backfill_strava_heart_rate(max_pages=30):
+def backfill_strava_heart_rate(max_pages=30, fields=STRAVA_HR_FIELDS):
     """Strava activities cached before heart rate was stored have no HR
     fields. Their date range is re-listed from /athlete/activities (the
     summary carries average/max HR, 100 activities a request — no detail
     calls), and the fields are merged into the disk cache; an activity
     Strava reports without HR gets None, so it isn't asked about again.
+    The coach uses the same path for STRAVA_PERF_FIELDS.
     Returns {"updated": n, "pending": n} or {"error": ...}."""
     tokens = strava_tokens()
     if not tokens:
@@ -950,7 +971,7 @@ def backfill_strava_heart_rate(max_pages=30):
     cache = load_cache()
     by_date = cache.get("by_date") or {}
     missing_dates = sorted(d for d, acts in by_date.items()
-                           if any(not any(k in a for k in STRAVA_HR_FIELDS) for a in acts or []))
+                           if any(not any(k in a for k in fields) for a in acts or []))
     if not missing_dates:
         return {"updated": 0, "pending": 0}
     after_ts = int(time.mktime(time.strptime(missing_dates[0], "%Y-%m-%d")))
@@ -975,13 +996,13 @@ def backfill_strava_heart_rate(max_pages=30):
         updated = pending = 0
         for d in missing_dates:
             for a in (c.get("by_date") or {}).get(d) or []:
-                if any(k in a for k in STRAVA_HR_FIELDS):
+                if any(k in a for k in fields):
                     continue
                 x = summaries.get(str(a.get("id")))
                 if x is None:
                     pending += 1
                     continue
-                for k in STRAVA_HR_FIELDS:
+                for k in fields:
                     a[k] = x.get(k)
                 updated += 1
         return c
@@ -1071,6 +1092,124 @@ def race_training_auto_loop(poll_seconds=RACE_TRAINING_POLL_SECONDS):
         except Exception as e:
             print(f"[race-training] auto re-fit failed: {e}")
         time.sleep(poll_seconds)
+
+
+# ---------- coach (coach.py) ----------
+# Rule-based checks always; the AI coach (Claude, via the `anthropic`
+# connector's API key) when asked. A review runs in a background thread (an
+# AI review takes a minute or two) and is saved at `coach-reviews` (newest
+# first); the browser polls GET /api/coach for the job's stage. Answers to the
+# coach's questions are at `coach-answers`; race goal times live on the race
+# entries in `training-schedule` (goalTime / goalPriority / goalNotes).
+COACH_MAX_TARGET_DAYS = 120
+_coach_lock = threading.Lock()
+_coach_job = {"state": "idle"}
+
+
+def coach_config():
+    """Model and effort for the AI coach (config.json coach_model /
+    coach_effort, defaults in coach.py)."""
+    model = CONNECTOR_CTX.app_config.get("coach_model") or coach.DEFAULT_MODEL
+    effort = CONNECTOR_CTX.app_config.get("coach_effort") or coach.DEFAULT_EFFORT
+    if effort not in ("low", "medium", "high", "xhigh", "max"):
+        effort = coach.DEFAULT_EFFORT
+    return str(model), effort
+
+
+def coach_snapshot(backfill=False):
+    """The store as the coach should see it: store-side Strava activities
+    topped up with heart rate and distance/speed/power from the server's disk
+    cache (backfilled from Strava's activity list first when asked), plus the
+    intervals.icu fitness cache (CTL/ATL/HRV/resting HR)."""
+    fields = STRAVA_HR_FIELDS + STRAVA_PERF_FIELDS
+    if backfill:
+        with _race_training_lock:
+            for f in (STRAVA_HR_FIELDS, STRAVA_PERF_FIELDS):
+                res = backfill_strava_heart_rate(fields=f)
+                if res.get("error") and res["error"] != "Strava not connected":
+                    print(f"[coach] Strava backfill skipped: {res['error']}")
+    snapshot = load_store()
+    sc = snapshot.get("strava-cache")
+    if isinstance(sc, dict):
+        merge_strava_hr(sc.get("activities"), strava_hr_from_disk_cache(fields), fields)
+    fitness = (load_intervals_cache() or {}).get("fitness_by_date") or {}
+    return snapshot, fitness
+
+
+def coach_job_status():
+    with _coach_lock:
+        return dict(_coach_job)
+
+
+def _coach_job_update(**kw):
+    with _coach_lock:
+        _coach_job.update(kw)
+
+
+def start_coach_review(stance, use_agent, targets):
+    """Starts a review in the background; False if one is already running."""
+    with _coach_lock:
+        if _coach_job.get("state") == "running":
+            return False
+        _coach_job.clear()
+        _coach_job.update(state="running", stage="reading your data", startedAt=int(time.time()),
+                          useAgent=use_agent, stance=stance)
+    threading.Thread(target=_run_coach_review, args=(stance, use_agent, targets), daemon=True).start()
+    return True
+
+
+def _run_coach_review(stance, use_agent, targets):
+    try:
+        key = ANTHROPIC.api_key(CONNECTOR_CTX) if use_agent else None
+        if use_agent and not key:
+            raise coach.CoachError("Claude isn't connected: add an API key in Setup → Connected apps.")
+        snapshot, fitness = coach_snapshot(backfill=True)
+        digest = coach.build_digest(snapshot, race_training_today(snapshot), fitness, targets,
+                                    snapshot.get(coach.ANSWERS_KEY))
+        review = coach.rules_review(digest, stance, snapshot)
+        if use_agent:
+            model, effort = coach_config()
+            _coach_job_update(stage="asking the coach")
+            review = coach.run_agent(digest, review, snapshot, stance, key, model=model, effort=effort,
+                                     progress=lambda m: _coach_job_update(stage=m))
+        update_store(lambda s: coach.add_review(s, review))
+        _coach_job_update(state="done", stage=None, finishedAt=int(time.time()), reviewId=review["id"])
+        print(f"[coach] {review['mode']} review saved: {review['verdict']['status']}")
+    except coach.CoachError as e:
+        _coach_job_update(state="error", stage=None, error=str(e), finishedAt=int(time.time()))
+    except Exception as e:
+        print(f"[coach] review failed: {e!r}")
+        _coach_job_update(state="error", stage=None, error=f"Review failed: {e}", finishedAt=int(time.time()))
+
+
+def coach_overview(stance=None):
+    """GET /api/coach[?stance=]: settings, the latest review and history,
+    the job, and a live rule-based check (cheap, no network) with the given
+    stance, else the saved one (profile.coachStance)."""
+    snapshot, fitness = coach_snapshot()
+    profile = snapshot.get("profile") or {}
+    stance = coach.normalize_stance(stance or profile.get("coachStance"))
+    live, live_error = None, None
+    try:
+        digest = coach.build_digest(snapshot, race_training_today(snapshot), fitness, None,
+                                    snapshot.get(coach.ANSWERS_KEY))
+        live = coach.rules_review(digest, stance, snapshot)
+    except Exception as e:
+        live_error = f"Couldn't run the checks: {e}"
+    reviews = [r for r in (snapshot.get(coach.REVIEWS_KEY) or []) if isinstance(r, dict)]
+    model, effort = coach_config()
+    return {
+        "stance": stance,
+        "stances": {k: {"label": v["label"], "blurb": v["blurb"]} for k, v in coach.STANCE_PARAMS.items()},
+        "settings": coach.settings_spec(),
+        "agent": {"connected": bool(ANTHROPIC.api_key(CONNECTOR_CTX)), "model": model, "effort": effort},
+        "job": coach_job_status(),
+        "latest": reviews[0] if reviews else None,
+        "history": [{"id": r.get("id"), "createdAt": r.get("createdAt"), "mode": r.get("mode"),
+                     "stance": r.get("stance"), "status": (r.get("verdict") or {}).get("status")} for r in reviews],
+        "live": live, "liveError": live_error,
+        "answers": [a for a in (snapshot.get(coach.ANSWERS_KEY) or []) if isinstance(a, dict)][-20:],
+    }
 
 
 # ---------- calendar export (Google Calendar + .ics) ----------
@@ -1908,6 +2047,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": f"audit failed: {e}"}, 500)
             return self._send_json(result)
 
+        # Coach (the Coach tab): GET /api/coach is the tab's state;
+        # GET /api/coach/review?id= one saved review.
+        if path == "/api/coach":
+            try:
+                return self._send_json(coach_overview(qs.get("stance", [None])[0]))
+            except Exception as e:
+                return self._send_json({"error": f"coach unavailable: {e}"}, 500)
+        if path == "/api/coach/review":
+            rid = qs.get("id", [None])[0]
+            for r in load_store().get(coach.REVIEWS_KEY) or []:
+                if isinstance(r, dict) and r.get("id") == rid:
+                    return self._send_json(r)
+            return self._send_json({"error": "no such review"}, 404)
+
         if path == "/api/intervals/status":
             cfg = get_intervals_config()
             acct = INTERVALS.status(CONNECTOR_CTX).get("account") or {}
@@ -2114,6 +2267,8 @@ class Handler(BaseHTTPRequestHandler):
                             # Race Training Mode's heart-rate zone models.
                             "average_heartrate": s.get("average_heartrate") or detail.get("average_heartrate"),
                             "max_heartrate": s.get("max_heartrate") or detail.get("max_heartrate"),
+                            # The coach's paces / speeds / power (summary fields, no extra calls).
+                            **{k: s.get(k) for k in STRAVA_PERF_FIELDS},
                         })
 
                     for d, acts in fetched_by_date.items():
@@ -2573,6 +2728,53 @@ class Handler(BaseHTTPRequestHandler):
                 return s
             update_store(save)
             return self._send_json({"ok": True, "feedPath": f"/calendar/feed/{token}.ics" if token else None})
+
+        # Starts a coach review in the background. Body {stance, ai: bool,
+        # targets: [{date, target, carbTargetG, proteinTargetG, demand}] (the
+        # app's own daily targets, computed in the browser), tzOffsetMin}.
+        # 202 when started, 409 when one is already running.
+        if path == "/api/coach/review":
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if not isinstance(body, dict):
+                return self._send_json({"error": "expected a JSON object"}, 400)
+            stance = coach.normalize_stance(body.get("stance"))
+            targets = body.get("targets") if isinstance(body.get("targets"), list) else []
+            targets = [t for t in targets if isinstance(t, dict) and DATE_RE.match(str(t.get("date") or ""))]
+            off = body.get("tzOffsetMin")
+            if isinstance(off, (int, float)) and not isinstance(off, bool) and abs(off) <= 14 * 60:
+                def save_off(st, o=off):
+                    st[RACE_TRAINING_TZ_KEY] = o
+                    return st
+                update_store(save_off)
+            if not start_coach_review(stance, bool(body.get("ai")), targets[-COACH_MAX_TARGET_DAYS:]):
+                return self._send_json({"error": "a review is already running", "job": coach_job_status()}, 409)
+            return self._send_json({"ok": True, "job": coach_job_status()}, 202)
+
+        # Answers to the coach's questions: {question, answer, raceId?}, and
+        # /api/coach/answer/delete {id}.
+        if path in ("/api/coach/answer", "/api/coach/answer/delete"):
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if path == "/api/coach/answer":
+                try:
+                    ans = coach.clean_answer(body)
+                except ValueError as e:
+                    return self._send_json({"error": str(e)}, 400)
+                store = update_store(lambda st: coach.add_answer(st, ans))
+            else:
+                aid = (body or {}).get("id") if isinstance(body, dict) else None
+
+                def drop(st):
+                    st[coach.ANSWERS_KEY] = [a for a in (st.get(coach.ANSWERS_KEY) or [])
+                                             if isinstance(a, dict) and a.get("id") != aid]
+                    return st
+                store = update_store(drop)
+            return self._send_json({"ok": True, "answers": (store.get(coach.ANSWERS_KEY) or [])[-20:]})
 
         # Re-fits the Race Training models now (Setup -> Goal -> "Re-fit
         # now", the toggle, and after a dashboard Sync). Optional body

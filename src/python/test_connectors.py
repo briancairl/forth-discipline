@@ -268,6 +268,39 @@ class MacrosFirstTests(unittest.TestCase):
         self.assertIsNone(self.c.token(env.ctx))
 
 
+class AnthropicTests(unittest.TestCase):
+    URL = "https://api.anthropic.com/v1/models"
+
+    def setUp(self):
+        self.c = connectors.AnthropicConnector()
+
+    def test_key_checked_against_models_endpoint(self):
+        def answer(headers, _form):
+            if headers.get("x-api-key") == "sk-ant-good-1234" and headers.get("anthropic-version"):
+                return {"data": [{"id": "claude-opus-5-5"}]}
+            return HttpError(401, '{"error":{"message":"invalid x-api-key"}}')
+        env = Env({}, routes={("GET", self.URL): answer})
+        with self.assertRaises(ConnectorError):
+            self.c.connect_fields(env.ctx, "api_key", {"api_key": "sk-ant-bad"})
+        with self.assertRaises(ConnectorError):
+            self.c.connect_fields(env.ctx, "api_key", {"api_key": " "})
+        acct = self.c.connect_fields(env.ctx, "api_key", {"api_key": " sk-ant-good-1234 "})
+        self.assertEqual(acct["name"], "key ending …1234")
+        self.assertEqual(self.c.api_key(env.ctx), "sk-ant-good-1234")
+        blob = json.dumps(self.c.describe(env.ctx, "http://localhost:8081"))
+        self.assertNotIn("sk-ant-good", blob)
+        self.assertTrue(self.c.status(env.ctx)["connected"])
+
+    def test_server_error_is_502_and_disconnect_forgets(self):
+        env = Env({}, routes={("GET", self.URL): HttpError(500, "")})
+        with self.assertRaises(ConnectorError) as cm:
+            self.c.connect_fields(env.ctx, "api_key", {"api_key": "sk-ant-x"})
+        self.assertEqual(cm.exception.status, 502)
+        env.ctx.credentials.put("anthropic", {"method": "api_key", "secret": {"api_key": "k"}})
+        self.c.disconnect(env.ctx)
+        self.assertIsNone(self.c.api_key(env.ctx))
+
+
 class OAuthStateTests(unittest.TestCase):
     def test_single_use_and_bound_to_connector(self):
         states = connectors.OAuthStates()
