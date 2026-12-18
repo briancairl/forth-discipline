@@ -352,6 +352,160 @@ class ScheduleChanges(unittest.TestCase):
         self.assertEqual(sorted(st[coach.APPLIED_KEY]), ["cb"])
 
 
+def block_store(week_minutes, race_weeks_out=None, stance_profile=None):
+    """make_store() with its schedule replaced by a plan of single sessions:
+    week i (from this week, Sunday weeks) totals week_minutes[i], split
+    Tue run 25% (Z2) / Wed swim 15% (Z2) / Thu ride 30% (Z4) / Sat ride 30% (Z2).
+    The 70.3 sits in the last week."""
+    store = make_store()
+    ws = TODAY - dt.timedelta(days=(TODAY.weekday() + 1) % 7)   # Sunday
+    sched = []
+    for i, total in enumerate(week_minutes):
+        for off, sport, share, zone in ((2, "Run", 0.25, 2), (3, "Swim", 0.15, 2), (4, "Ride", 0.30, 4),
+                                        (6, "Ride", 0.30, 2)):
+            dte = ws + dt.timedelta(weeks=i, days=off)
+            if dte < TODAY:
+                continue
+            sched.append({"id": f"w{i}{sport}{off}", "kind": "single", "activityType": sport, "zone": zone,
+                          "durationMin": round(total * share), "date": dte.isoformat()})
+    weeks_out = race_weeks_out if race_weeks_out is not None else len(week_minutes) - 1
+    race_day = ws + dt.timedelta(weeks=weeks_out, days=6)
+    sched.append({"id": "race1", "kind": "race", "raceDate": race_day.isoformat(), "notes": "Ironman 70.3 Lake Town",
+                  "durationMin": 330, "activityType": "Other", "carbLoadDays": 2, "goalTime": "5:30:00"})
+    store["training-schedule"] = sched
+    store["profile"].update(stance_profile or {})
+    return store
+
+
+STEEP = [600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1400]   # minutes/week, race in the last week
+
+
+class BlockPlan(unittest.TestCase):
+    def setUp(self):
+        self.store = block_store(STEEP)
+        self.d = digest_of(self.store)
+        self.b = self.d["block"]
+
+    def test_view_and_shape(self):
+        b = self.b
+        self.assertEqual(len(b["weeks"]), 10)
+        self.assertEqual(b["weekStartsOn"], 0)
+        self.assertEqual(b["weeks"][0]["weekStart"], "2026-12-13")
+        self.assertTrue(b["weeks"][-1]["isRaceWeek"])
+        self.assertEqual(b["peakWeek"], b["weeks"][8]["weekStart"])
+        self.assertEqual(b["weeks"][8]["phase"], "peak")
+        self.assertEqual(b["weeks"][-1]["phase"], "race_week")
+        self.assertEqual(b["weeks"][0]["phase"], "this_week")
+        self.assertGreater(b["weeks"][0]["doneMin"], 0)
+        self.assertEqual(b["longestBuildStreak"], 8)
+        self.assertGreater(b["impliedRampPctPerWeek"], 0)
+        self.assertEqual(b["weeks"][3]["bySportMin"]["Swim"], 135)
+
+    def test_light_plan_ahead_doesnt_make_this_week_the_peak(self):
+        store = make_store()            # ~10 h/week done, only 3 x 60 min runs planned ahead
+        d = digest_of(store)
+        b = d["block"]
+        self.assertEqual(b["weeks"][0]["phase"], "this_week")
+        self.assertNotEqual(b["peakWeek"], b["weeks"][0]["weekStart"])
+        far = [w for w in b["weeks"] if w["weeksToRace"] is not None and w["weeksToRace"] > coach.TAPER_WINDOW_WEEKS]
+        self.assertFalse([w for w in far if w["phase"] == "taper"])
+        titles = " | ".join(f["title"] for f in coach.rules_review(d, "balanced", store)["findings"])
+        self.assertIn("The plan peaks", titles)
+
+    def test_monday_weeks(self):
+        b = digest_of(block_store(STEEP, stance_profile={"weekStart": 1}))["block"]
+        self.assertEqual(b["weeks"][0]["weekStart"], "2026-12-14")
+        self.assertEqual(digest_of(block_store(STEEP, stance_profile={"weekStart": 1}))["weeks"][-1]["weekStart"],
+                         "2026-12-14")
+
+    def test_rules_flag_ramp_streak_and_taper_and_propose_blocks(self):
+        rv = coach.rules_review(self.d, "balanced", self.store)
+        titles = " | ".join(f["title"] for f in rv["findings"])
+        self.assertIn("build weeks in a row", titles)
+        self.assertIn("Taper for Ironman 70.3 Lake Town", titles)
+        ops = {c["op"]: c for c in rv["blockChanges"]}
+        self.assertIn("recovery_weeks", ops)
+        self.assertIn("taper", ops)
+        taper = ops["taper"]
+        self.assertEqual([w["weekStart"] for w in taper["weeks"]][-1], self.b["weeks"][-1]["weekStart"])
+        self.assertTrue(all(w["afterLiveMin"] < w["beforeLiveMin"] for w in taper["weeks"]))
+        # race week ends near the stance's race-week share of the peak
+        last = taper["weeks"][-1]
+        self.assertAlmostEqual(last["afterLiveMin"] / self.b["peakMin"], 0.55, delta=0.05)
+        rec = ops["recovery_weeks"]
+        self.assertTrue(all(w["factor"] < 1 for w in rec["weeks"]))
+        self.assertTrue(rec["label"].startswith("Every 5th week"))
+
+    def test_good_block_is_quiet(self):
+        good = [600, 650, 700, 500, 750, 800, 850, 600, 900, 950, 700, 500, 400]  # recovery every 4th, peak 4 out
+        store = block_store(good)
+        rv = coach.rules_review(digest_of(store), "balanced", store)
+        plan_warn = [f for f in rv["findings"] if f["area"] == "plan" and f["severity"] in ("warn", "watch")
+                     and "Taper" not in f["title"] and "build weeks" not in f["title"]]
+        self.assertFalse([c for c in rv["blockChanges"] if c["op"] == "recovery_weeks"], rv["blockChanges"])
+        self.assertFalse(plan_warn, plan_warn)
+
+    def v(self, ch):
+        return coach.validate_block_change(ch, self.store["training-schedule"], self.b, TODAY, "balanced", "coach")
+
+    def test_scale_weeks_with_sport_filter(self):
+        wk = self.b["weeks"]
+        c = self.v({"op": "scale_weeks", "fromWeek": wk[2]["weekStart"], "toWeek": wk[3]["weekStart"], "pct": 80,
+                    "sports": ["Ride"], "reason": "less bike"})
+        self.assertEqual(len(c["weeks"]), 2)
+        self.assertEqual(c["weeks"][0]["afterLiveMin"], 800 - round(0.6 * 800 * 0.2))
+        self.assertIn("Ride at 80%", c["label"])
+        self.assertIsNone(self.v({"op": "scale_weeks", "fromWeek": wk[2]["weekStart"], "toWeek": wk[3]["weekStart"],
+                                  "pct": 100}))
+        self.assertIsNone(self.v({"op": "scale_weeks", "fromWeek": "2030-01-01", "toWeek": "2030-02-01", "pct": 80}))
+
+    def test_cap_ramp_shift_zone_and_add_weekly(self):
+        wk = self.b["weeks"]
+        cap = self.v({"op": "cap_ramp", "fromWeek": wk[0]["weekStart"], "toWeek": wk[8]["weekStart"], "ratePct": 5})
+        self.assertTrue(cap and all(w["factor"] < 1 for w in cap["weeks"]))
+        z = self.v({"op": "shift_zone", "fromWeek": wk[1]["weekStart"], "toWeek": wk[2]["weekStart"],
+                    "fromZone": 4, "toZone": 3, "sports": ["Ride"]})
+        self.assertEqual([(w["zoneFrom"], w["zoneTo"], w["sessions"]) for w in z["weeks"]], [(4, 3, 1), (4, 3, 1)])
+        self.assertIsNone(self.v({"op": "shift_zone", "fromWeek": wk[1]["weekStart"], "toWeek": wk[2]["weekStart"],
+                                  "fromZone": 5, "toZone": 3}))
+        a = self.v({"op": "add_weekly", "fromWeek": wk[1]["weekStart"], "toWeek": wk[7]["weekStart"], "weekday": "Sat",
+                    "activityType": "Run", "zone": 2, "durationMin": 22, "notes": "Brick run"})
+        self.assertEqual(a["entry"]["daysOfWeek"], [6])
+        self.assertEqual(a["entry"]["durationMin"], 20)
+        self.assertEqual(a["entry"]["startDate"], wk[1]["weekStart"])
+        self.assertEqual(len(a["weeks"]), 7)
+        self.assertIsNone(self.v({"op": "add_weekly", "fromWeek": wk[1]["weekStart"], "toWeek": wk[2]["weekStart"],
+                                  "weekday": 9, "activityType": "Run", "durationMin": 20}))
+
+    def test_plan_file_weeks_fill_the_view(self):
+        store = block_store(STEEP[:4], race_weeks_out=9)
+        later = (TODAY - dt.timedelta(days=TODAY.weekday()) + dt.timedelta(weeks=6)).isoformat()   # a Monday
+        plan = {"weeks": [{"weekStart": later, "sessions": [{"day": "Sat", "disc": "bike", "mins": 240, "zone": 2},
+                                                             {"day": "Sun", "disc": "run", "mins": 120}]}]}
+        b = digest_of(store, plans=[("road_plan", plan)])["block"]
+        filed = [w for w in b["weeks"] if w["source"] == "plan file"]
+        self.assertTrue(filed)
+        self.assertEqual(sum(w["plannedMin"] for w in filed), 360)
+        self.assertEqual(sum(w["liveMin"] for w in filed), 0)
+
+    def test_agent_block_changes(self):
+        rules = coach.rules_review(self.d, "balanced", self.store)
+        wk = self.b["weeks"]
+        sub = copy.deepcopy(SUBMISSION)
+        sub["raceOutlook"] = []
+        sub["blockChanges"] = [
+            {"op": "recovery_weeks", "fromWeek": wk[0]["weekStart"], "toWeek": wk[7]["weekStart"], "every": 4, "pct": 70,
+             "reason": "3:1"},
+            {"op": "taper", "startWeek": wk[7]["weekStart"], "firstPct": 80, "raceWeekPct": 50, "reason": "taper"},
+            {"op": "explode", "reason": "?"}]
+        rv = coach.run_agent(self.d, rules, self.store, "balanced", "k",
+                             send=FakeClaude([resp([tool_use("t", "submit_review", sub)])]))
+        self.assertEqual([c["op"] for c in rv["blockChanges"]], ["recovery_weeks", "taper"])
+        self.assertEqual(rv["droppedBlockChanges"], 1)
+        self.assertEqual(len(rv["block"]["weeks"]), 10)
+        self.assertIn("block", json.loads(json.dumps(rv)))
+
+
 class FakeClaude:
     """Scripted Messages API: each call pops the next response. Records
     request bodies."""

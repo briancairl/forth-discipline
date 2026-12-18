@@ -9781,13 +9781,14 @@ function applyCoachScheduleChange(schedule, ch) {
   return schedule.map((s) => (s.id === occ.id
     ? { ...detachFromSource(s), activityType: a.sport, zone: a.zone, durationMin: a.minutes, notes: a.notes || "" } : s));
 }
-// Applies several in order; returns { schedule, applied: [keys], skipped: n }.
-function applyCoachScheduleChanges(schedule, changes) {
+// Applies several in order (session changes and block changes alike);
+// returns { schedule, applied: [keys], skipped: n }.
+function applyCoachScheduleChanges(schedule, changes, profile = null) {
   let cur = schedule;
   const applied = [];
   let skipped = 0;
   for (const ch of changes) {
-    const next = applyCoachScheduleChange(cur, ch);
+    const next = ch.weeks ? applyCoachBlockChange(cur, ch, profile) : applyCoachScheduleChange(cur, ch);
     if (next) { cur = next; applied.push(ch.key); } else skipped += 1;
   }
   return { schedule: cur, applied, skipped };
@@ -9824,6 +9825,185 @@ function CoachScheduleChange({ ch, onApply, onDismiss }) {
       </div>
       <button className="btn-primary" onClick={() => onApply([ch])} style={{ padding: "4px 10px", fontSize: 12 }}>Apply</button>
       <button className="btn-ghost" onClick={() => onDismiss(ch)} style={{ padding: "4px 10px", fontSize: 12 }}>Dismiss</button>
+    </div>
+  );
+}
+
+// ---- coach block changes (high-level, over ranges of weeks; never auto-applied) ----
+// A review's blockChanges come normalized from the server (coach.validate_block_change):
+// { key, op, label, fromWeek, toWeek, sports, zones, weeks: [{ weekStart, factor | zoneFrom+zoneTo | addMin,
+// beforeLiveMin, afterLiveMin }], entry (add_weekly), reason, source }. beforeLiveMin is each week's planned
+// minutes from today on at review time; a week that no longer matches means the plan changed since, and the
+// change isn't offered. Durations are scaled with the Designer's split rules, quantized to 5 min, and (when a
+// week grows) capped at the day limits.
+function coachWeekOccs(schedule, weekStart, todayKey) {
+  const from = weekStart > todayKey ? weekStart : todayKey;
+  return expandPlannedOccurrences(schedule, from, shiftDateKey(weekStart, 6)).filter((o) => o.durationMin > 0);
+}
+function coachWeekLiveMin(schedule, weekStart, todayKey) {
+  return coachWeekOccs(schedule, weekStart, todayKey).reduce((t, o) => t + Math.round(o.durationMin), 0);
+}
+function coachBlockApplicable(schedule, ch) {
+  const today = toLocalISODate(new Date());
+  return (ch.weeks || []).every((w) => Math.abs(coachWeekLiveMin(schedule, w.weekStart, today) - w.beforeLiveMin) <= 2);
+}
+// Like designerAdjust, for any of { durationMin, zone } (patchFn(occ) -> patch | null).
+function adjustOccurrences(schedule, occs, patchFn) {
+  const singles = new Map(), skips = new Map(), added = [];
+  for (const o of occs) {
+    const p = patchFn(o);
+    if (!p) continue;
+    const d = p.durationMin ?? o.durationMin, z = p.zone ?? o.zone;
+    if (d === o.durationMin && Number(z) === Number(o.zone)) continue;
+    if (o.recurring) {
+      (skips.get(o.id) || skips.set(o.id, []).get(o.id)).push(o.date);
+      added.push({ ...singleFromOccurrence(o, o.date, d), zone: z });
+    } else singles.set(o.id, { durationMin: d, zone: z });
+  }
+  const out = schedule.map((s) => {
+    if (s.kind === "race") return s;
+    if (singles.has(s.id)) return { ...detachFromSource(s), ...singles.get(s.id) };
+    if (skips.has(s.id)) return addSkipDates(s, skips.get(s.id));
+    return s;
+  });
+  return out.concat(added);
+}
+function applyCoachBlockChange(schedule, ch, profile) {
+  if (!coachBlockApplicable(schedule, ch)) return null;
+  const today = toLocalISODate(new Date());
+  if (ch.op === "add_weekly") {
+    return [...schedule, { id: newScheduleId(), kind: "recurring", ...ch.entry }];
+  }
+  const match = (o) => (!ch.sports || ch.sports.includes(normalizeActivityType(o.activityType)))
+    && (!ch.zones || ch.zones.includes(parseInt(o.zone, 10) || 2));
+  const limits = getDayLimitsMin(profile || {});
+  let cur = schedule;
+  for (const w of ch.weeks) {
+    const occs = coachWeekOccs(cur, w.weekStart, today);
+    if (w.zoneTo) {
+      const hit = occs.filter((o) => match(o) && (parseInt(o.zone, 10) || 2) === w.zoneFrom);
+      cur = adjustOccurrences(cur, hit, () => ({ zone: w.zoneTo }));
+      continue;
+    }
+    const next = new Map(occs.map((o) => [o.key, match(o) ? quantizeMinutes(o.durationMin * w.factor, 5) : o.durationMin]));
+    if (w.factor > 1) {
+      const items = occs.map((o) => ({ date: o.date, activityType: o.activityType, durationMin: next.get(o.key) }));
+      capDayDurations(items, limits, 5).forEach((d, i) => next.set(occs[i].key, Math.min(d, next.get(occs[i].key))));
+    }
+    cur = adjustOccurrences(cur, occs, (o) => ({ durationMin: next.get(o.key) }));
+  }
+  return cur;
+}
+const COACH_PHASE_LABEL = { this_week: "this week", build: "build", recovery: "recovery", peak: "PEAK", taper: "taper",
+  race_week: "RACE WEEK", empty: "nothing planned" };
+const BLOCK_OP = { scale_weeks: "Scale", cap_ramp: "Ramp", recovery_weeks: "Recovery", taper: "Taper",
+  shift_zone: "Intensity", add_weekly: "Weekly" };
+
+// The block to the target race, one row per week: planned hours as a bar (one series, so one hue; the phase
+// is text, so the rows double as the table view), the sport split, hard minutes and where the week comes from.
+function CoachBlockView({ block, raceName }) {
+  if (!block || !(block.weeks || []).length) return null;
+  const max = Math.max(...block.weeks.map((w) => w.plannedMin), block.recentWeeklyMin || 0, 1);
+  const recentPct = block.recentWeeklyMin ? (100 * block.recentWeeklyMin) / max : null;
+  return (
+    <div>
+      <div style={{ fontSize: 12, color: dim, lineHeight: 1.5 }}>
+        Recent training ~<b style={{ color: "inherit" }}>{fmtHours(block.recentWeeklyMin || 0)}</b>/week
+        {block.peakWeek && <> · peak {fmtHours(block.peakMin)} the week of {fmtCoachDay(block.peakWeek)}
+          {block.impliedRampPctPerWeek != null && (block.impliedRampPctPerWeek >= 0
+            ? ` (+${block.impliedRampPctPerWeek}%/week to get there)`
+            : " (below your recent training)")}</>}
+        {raceName && block.peakWeeksToRace != null && <> · {block.peakWeeksToRace} week(s) before {raceName}</>}
+        {block.liveThrough && <> · schedule runs to {fmtCoachDay(block.liveThrough)}</>}
+      </div>
+      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, marginTop: 8 }}>
+        <thead>
+          <tr style={{ color: dim, textAlign: "left", fontSize: 11 }}>
+            <th style={{ padding: "4px 6px", fontWeight: 500 }}>Week of</th>
+            <th style={{ padding: "4px 6px", fontWeight: 500 }}>To race</th>
+            <th style={{ padding: "4px 6px", fontWeight: 500 }}>Phase</th>
+            <th style={{ padding: "4px 6px", fontWeight: 500, width: "34%" }}>Planned</th>
+            <th style={{ padding: "4px 6px", fontWeight: 500 }}>Split</th>
+            <th style={{ padding: "4px 6px", fontWeight: 500 }}>Z4+</th>
+          </tr>
+        </thead>
+        <tbody>
+          {block.weeks.map((w) => {
+            const pct = (100 * w.plannedMin) / max;
+            const split = Object.entries(w.bySportMin || {}).map(([sp, m]) => `${sp} ${fmtHours(m)}`).join(" · ");
+            const strong = w.phase === "peak" || w.phase === "race_week";
+            return (
+              <tr key={w.weekStart} style={{ borderTop: `1px solid ${line}` }}
+                title={`${fmtHours(w.plannedMin)} planned${w.doneMin ? ` (${fmtHours(w.doneMin)} done so far)` : ""}${w.pctOfPeak != null ? ` · ${Math.round(w.pctOfPeak * 100)}% of peak` : ""} · longest day ${fmtHours(w.longestDayMin || 0)}${w.keySessions ? ` · ${w.keySessions} key` : ""}`}>
+                <td style={{ padding: "4px 6px", whiteSpace: "nowrap" }}>{fmtCoachDay(w.weekStart)}</td>
+                <td style={{ padding: "4px 6px", color: dim }}>{w.weeksToRace != null ? (w.isRaceWeek ? "race" : `${w.weeksToRace} wk`) : ""}</td>
+                <td style={{ padding: "4px 6px", fontWeight: strong ? 700 : 400, color: strong ? "inherit" : dim, whiteSpace: "nowrap" }}>
+                  {COACH_PHASE_LABEL[w.phase] || w.phase}
+                </td>
+                <td style={{ padding: "4px 6px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div style={{ position: "relative", flex: 1, height: 10 }}>
+                      <div style={{ position: "absolute", left: 0, top: 1, height: 8, width: `${pct}%`, background: cyan,
+                        borderRadius: "0 4px 4px 0", opacity: w.source === "plan file" ? 0.45 : 1 }} />
+                      {recentPct != null && <div title="recent weekly average" style={{ position: "absolute", left: `${recentPct}%`, top: -2, bottom: -2, width: 1, background: dim }} />}
+                    </div>
+                    <span style={{ minWidth: 52, textAlign: "right", fontFamily: mono, fontSize: 11 }}>{fmtHours(w.plannedMin)}</span>
+                  </div>
+                </td>
+                <td style={{ padding: "4px 6px", color: dim, fontSize: 11 }}>
+                  {split}{w.source === "plan file" ? " · plan file" : w.source === "mixed" ? " · partly plan file" : ""}
+                </td>
+                <td style={{ padding: "4px 6px", color: dim, fontFamily: mono, fontSize: 11 }}>{w.hardMin ? fmtHours(w.hardMin) : "–"}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
+        Bars: planned hours per week (this week: done so far + still planned); faded = only in a plan file, not yet
+        on the schedule; the thin line is your recent weekly average.
+      </div>
+    </div>
+  );
+}
+
+function CoachBlockChange({ ch, onApply, onDismiss }) {
+  const [open, setOpen] = useState(false);
+  const moved = ch.weeks.filter((w) => w.afterLiveMin !== w.beforeLiveMin || w.zoneTo);
+  return (
+    <div style={{ padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 }}>
+      <div style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+        <CoachChip color={lavender}>{(BLOCK_OP[ch.op] || ch.op).toUpperCase()}</CoachChip>
+        <div style={{ flex: 1, fontSize: 12.5 }}>
+          <div>
+            <b>{ch.label}</b> <span style={{ color: dim }}>· {fmtCoachDay(ch.fromWeek)} → week of {fmtCoachDay(ch.toWeek)}
+              {" "}· {ch.weeks.length} week{ch.weeks.length === 1 ? "" : "s"}</span>
+            <span style={{ fontSize: 10.5, color: dim, marginLeft: 6 }}>{ch.source === "coach" ? "AI coach" : "rule"}</span>
+          </div>
+          {ch.reason && <div style={{ color: dim, marginTop: 3, lineHeight: 1.45 }}>{ch.reason}</div>}
+          {(ch.planFileWeeks || []).length > 0 && (
+            <div style={{ color: dim, marginTop: 3, fontSize: 11.5 }}>
+              {ch.planFileWeeks.length} week(s) in this range are only in a plan file and aren't changed until they're on the schedule.
+            </div>
+          )}
+          <button className="btn-link" onClick={() => setOpen((o) => !o)} style={{ fontSize: 11.5, marginTop: 4 }}>
+            {open ? "Hide weeks" : "Show weeks"}
+          </button>
+          {open && (
+            <div style={{ display: "grid", gap: 2, marginTop: 4, fontFamily: mono, fontSize: 11 }}>
+              {moved.map((w) => (
+                <div key={w.weekStart}>
+                  {fmtCoachDay(w.weekStart)}: {w.zoneTo
+                    ? `${w.sessions} session(s) Z${w.zoneFrom} → Z${w.zoneTo}`
+                    : `${fmtHours(w.beforeLiveMin)} → ${fmtHours(w.afterLiveMin)}`}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        <button className="btn-primary" onClick={() => onApply([ch])} style={{ padding: "4px 10px", fontSize: 12 }}>Apply</button>
+        <button className="btn-ghost" onClick={() => onDismiss(ch)} style={{ padding: "4px 10px", fontSize: 12 }}>Dismiss</button>
+      </div>
     </div>
   );
 }
@@ -9944,14 +10124,16 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
     } catch { /* the local mark still hides them in this browser */ }
   };
   const applyChanges = (changes, reviewId, auto = false) => {
-    const res = applyCoachScheduleChanges(schedule, changes);
+    const res = applyCoachScheduleChanges(schedule, changes, profile);
     if (!res.applied.length) {
       if (!auto) setError("Those sessions have changed since the review; nothing was applied.");
       return;
     }
     const n = res.applied.length;
+    const blocks = changes.filter((c) => c.weeks && res.applied.includes(c.key));
     onReplaceSchedule(res.schedule, { source: "coach",
-      note: `${n} change${n === 1 ? "" : "s"} from the coach${auto ? " (applied automatically)" : ""}` });
+      note: blocks.length === 1 && n === 1 ? `Block change from the coach: ${blocks[0].label}`
+        : `${n} change${n === 1 ? "" : "s"} from the coach${auto ? " (applied automatically)" : ""}` });
     setSchedUndo({ before: schedule, after: res.schedule, keys: res.applied, auto, skipped: res.skipped, reviewId });
     markApplied(res.applied, reviewId);
   };
@@ -9981,6 +10163,9 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
   const pendingChanges = (rev) => (rev?.scheduleChanges || []).filter((c) => !appliedKeys.has(c.key)
     && !dismissed[c.key] && coachChangeApplicable(schedule, c));
   const changes = pendingChanges(review);
+  const blockChanges = (review?.blockChanges || []).filter((c) => !appliedKeys.has(c.key) && !dismissed[c.key]
+    && coachBlockApplicable(schedule, c));
+  const targetRace = review?.block?.raceId ? races.get(review.block.raceId) : null;
   const undoable = schedUndo && schedule === schedUndo.after;
 
   // Auto mode: a new AI review's schedule changes are applied as soon as it
@@ -10100,6 +10285,26 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {review.block && (review.block.weeks || []).length > 0 && (
+              <div style={{ marginTop: 16 }}>
+                <div className="fieldlabel">{targetRace ? `The block to ${targetRace.notes || "your race"}` : "The next weeks"}</div>
+                <CoachBlockView block={review.block} raceName={targetRace?.notes} />
+                {blockChanges.length > 0 && (
+                  <div style={{ marginTop: 12 }}>
+                    <div className="fieldlabel">Proposed block changes</div>
+                    <div style={{ fontSize: 11.5, color: dim, marginBottom: 6 }}>
+                      Structural changes over ranges of weeks. Never applied automatically; every change is kept in the schedule history.
+                    </div>
+                    <div style={{ display: "grid", gap: 8 }}>
+                      {blockChanges.map((ch) => (
+                        <CoachBlockChange key={ch.key} ch={ch} onApply={(list) => applyChanges(list, review.id)} onDismiss={dismissChange} />
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

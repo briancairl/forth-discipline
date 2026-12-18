@@ -1191,7 +1191,7 @@ def _run_coach_review(stance, use_agent, targets):
             raise coach.CoachError("Claude isn't connected: add an API key in Setup → Connected apps.")
         snapshot, fitness = coach_snapshot(backfill=True)
         digest = coach.build_digest(snapshot, race_training_today(snapshot), fitness, targets,
-                                    snapshot.get(coach.ANSWERS_KEY))
+                                    snapshot.get(coach.ANSWERS_KEY), plans=load_schedule_source_plans())
         review = coach.rules_review(digest, stance, snapshot)
         if use_agent:
             model, effort = coach_config()
@@ -1218,7 +1218,7 @@ def coach_overview(stance=None):
     live, live_error = None, None
     try:
         digest = coach.build_digest(snapshot, race_training_today(snapshot), fitness, None,
-                                    snapshot.get(coach.ANSWERS_KEY))
+                                    snapshot.get(coach.ANSWERS_KEY), plans=load_schedule_source_plans())
         live = coach.rules_review(digest, stance, snapshot)
     except Exception as e:
         live_error = f"Couldn't run the checks: {e}"
