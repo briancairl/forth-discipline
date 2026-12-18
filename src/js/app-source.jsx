@@ -9910,7 +9910,9 @@ function CoachBlockView({ block, raceName }) {
       <div style={{ fontSize: 12, color: dim, lineHeight: 1.5 }}>
         Recent training ~<b style={{ color: "inherit" }}>{fmtHours(block.recentWeeklyMin || 0)}</b>/week
         {block.peakWeek && <> · peak {fmtHours(block.peakMin)} the week of {fmtCoachDay(block.peakWeek)}
-          {block.impliedRampPctPerWeek != null && ` (+${block.impliedRampPctPerWeek}%/week to get there)`}</>}
+          {block.impliedRampPctPerWeek != null && (block.impliedRampPctPerWeek >= 0
+            ? ` (+${block.impliedRampPctPerWeek}%/week to get there)`
+            : " (below your recent training)")}</>}
         {raceName && block.peakWeeksToRace != null && <> · {block.peakWeeksToRace} week(s) before {raceName}</>}
         {block.liveThrough && <> · schedule runs to {fmtCoachDay(block.liveThrough)}</>}
       </div>
