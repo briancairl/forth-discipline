@@ -163,6 +163,8 @@
       return res;
     }
   }
+  const TRAINING_RANGE_OPTIONS = [14, 21, 30, 60];
+  const DEFAULT_TRAINING_RANGE_DAYS = 21;
   async function storageGet(key, fallback) {
     try {
       const res = await fetchWithRetry(`/api/store?key=${encodeURIComponent(key)}`);
@@ -1562,7 +1564,7 @@
     const [colMap, setColMap] = useState({ date: "", calories: "", protein: "", carbs: "", fat: "" });
     const [intervalsData, setIntervalsData] = useState({ activities: [], wellness: [], syncedDates: [] });
     const [intervalsStatus, setIntervalsStatus] = useState({ configured: false, checked: false });
-    const [rangeDays, setRangeDays] = useState(21);
+    const [rangeDays, setRangeDays] = useState(DEFAULT_TRAINING_RANGE_DAYS);
     const [fetching, setFetching] = useState(false);
     const [fetchError, setFetchError] = useState(null);
     const [lastFetched, setLastFetched] = useState(null);
@@ -1597,7 +1599,7 @@
     const dashHistoryDays = Math.max(dashView, rangeDays);
     useEffect(() => {
       (async () => {
-        const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync, recovery] = await Promise.all([
+        const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync, recovery, savedRangeDays] = await Promise.all([
           storageGet("profile", null),
           storageGet("nutrition-log", {}),
           storageGet("weight-log", {}),
@@ -1607,8 +1609,10 @@
           storageGet("intervals-cache", null),
           storageGet("strava-cache", null),
           storageGet("macrosfirst-last-auto-sync", null),
-          storageGet("recovery-log", {})
+          storageGet("recovery-log", {}),
+          storageGet("training-range-days", null)
         ]);
+        if (TRAINING_RANGE_OPTIONS.includes(savedRangeDays)) setRangeDays(savedRangeDays);
         setNutrition(n);
         setWeightLog(w);
         setRecoveryLog(recovery || {});
@@ -1662,6 +1666,10 @@
     useEffect(() => {
       if (loaded) storageSet("profile", profile);
     }, [profile, loaded]);
+    function changeRangeDays(days) {
+      setRangeDays(days);
+      storageSet("training-range-days", days);
+    }
     useEffect(() => {
       if (!loaded || !profile.raceTrainingMode) return;
       let cancelled = false;
@@ -2639,7 +2647,7 @@
         fetching: fetching || stravaFetching,
         fetchError,
         rangeDays,
-        setRangeDays,
+        setRangeDays: changeRangeDays,
         onImportScheduleFile: handleScheduleFile,
         scheduleImportError,
         scheduleImportNotice,
@@ -3157,7 +3165,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         defaultOpen: true,
         keywords: "pull fetch days history range strava intervals sync",
         summary: `${rangeDays} days`,
-        content: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "How many days of history the dashboard covers, and how far back a manual pull reaches into Strava and intervals.icu. Data is cached server-side by date, so a pull only re-fetches today plus any missing days."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "flex-end", gap: 14, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(Field, { label: "Days of training data to pull" }, /* @__PURE__ */ React.createElement("select", { className: "inp", style: { width: 140 }, value: rangeDays, onChange: (e) => setRangeDays(parseInt(e.target.value)) }, /* @__PURE__ */ React.createElement("option", { value: 14 }, "14 days"), /* @__PURE__ */ React.createElement("option", { value: 21 }, "21 days"), /* @__PURE__ */ React.createElement("option", { value: 30 }, "30 days"), /* @__PURE__ */ React.createElement("option", { value: 60 }, "60 days"))), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: onFetch, disabled: fetching }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.refresh, size: 13, color: ink }), fetching ? "Fetching\u2026" : "Pull training data")), lastFetched && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, "intervals last synced ", new Date(lastFetched).toLocaleString()), fetchError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, fetchError))
+        content: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "How many days of history the dashboard covers, and how far back a manual pull reaches into Strava and intervals.icu. Data is cached server-side by date, so a pull only re-fetches today plus any missing days. Your choice is saved and kept the next time you open the app, on any device."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "flex-end", gap: 14, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(Field, { label: "Days of training data to pull" }, /* @__PURE__ */ React.createElement("select", { className: "inp", style: { width: 140 }, value: rangeDays, onChange: (e) => setRangeDays(parseInt(e.target.value)) }, TRAINING_RANGE_OPTIONS.map((d) => /* @__PURE__ */ React.createElement("option", { key: d, value: d }, d, " days")))), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: onFetch, disabled: fetching }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.refresh, size: 13, color: ink }), fetching ? "Fetching\u2026" : "Pull training data")), lastFetched && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, "intervals last synced ", new Date(lastFetched).toLocaleString()), fetchError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, fetchError))
       },
       {
         id: "schedule-import",
