@@ -97,6 +97,32 @@ class CoachApiTests(unittest.TestCase):
         self.assertIn("Connected apps", ov["job"]["error"])
         self.assertEqual(self.call("GET", "/api/coach/review?id=nope")[0], 404)
 
+    def test_schedule_applied(self):
+        st, out = self.call("POST", "/api/coach/schedule-applied", {"keys": ["cabc", "cdef"], "reviewId": "r1"})
+        self.assertEqual((st, out["scheduleApplied"]), (200, ["cabc", "cdef"]))
+        st, out = self.call("POST", "/api/coach/schedule-applied", {"keys": ["cabc"], "undo": True})
+        self.assertEqual(out["scheduleApplied"], ["cdef"])
+        self.assertEqual(self.call("GET", "/api/coach")[1]["scheduleApplied"], ["cdef"])
+        self.assertEqual(self.call("POST", "/api/coach/schedule-applied", {"keys": "x"})[0], 400)
+
+    def test_schedule_history_and_restore(self):
+        _, cur = self.call("GET", "/api/store?key=training-schedule")
+        mine = cur["value"]
+        coached = [dict(e, durationMin=30) if e.get("id") == "rec1" else e for e in mine]
+        res, _ = self.req(self.cookie, "POST", "/api/store?key=training-schedule&source=coach&note=from%20review", coached)
+        self.assertEqual(res.status, 200)
+        st, h = self.call("GET", "/api/schedule/history")
+        before = next(v for v in h["versions"] if v.get("pinned"))
+        self.assertEqual(h["versions"][0]["source"], "coach")
+        self.assertEqual(h["versions"][0]["note"], "from review")
+        st, out = self.call("POST", "/api/schedule/history/restore", {"id": before["id"]})
+        self.assertEqual((st, out["schedule"]), (200, mine))
+        self.assertEqual(self.call("GET", "/api/store?key=training-schedule")[1]["value"], mine)
+        st, h = self.call("GET", "/api/schedule/history")
+        self.assertEqual(h["versions"][0]["source"], "restore")
+        self.assertEqual(self.call("GET", f"/api/schedule/history/version?id={before['id']}")[1]["schedule"], mine)
+        self.assertEqual(self.call("POST", "/api/schedule/history/restore", {"id": "nope"})[0], 404)
+
     def test_answers(self):
         st, out = self.call("POST", "/api/coach/answer", {"question": "Hilly course?", "answer": "Yes, 1200 m"})
         self.assertEqual(st, 200)
