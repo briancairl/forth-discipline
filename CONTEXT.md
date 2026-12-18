@@ -371,7 +371,9 @@ text filter on top that matches panel titles, per-panel `keywords`, and the pane
 (bodies stay mounted while collapsed, so drafts survive and search can see them). Open/closed state is a
 per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the server store.
 - Setup: Athlete profile, Training data (the "days of training data to pull" `rangeDays` selector +
-  manual "Pull training data" button), Import schedule (the `.json` plan drop zone that writes into
+  manual "Pull training data" button; `rangeDays` is saved in the server store under `training-range-days`,
+  one of `TRAINING_RANGE_OPTIONS`, default `DEFAULT_TRAINING_RANGE_DAYS` 21, and loaded with the other store
+  keys before `loaded` flips, so no startup pull runs with the default first), Import schedule (the `.json` plan drop zone that writes into
   `schedule_sources/`), Connected Apps (Strava, intervals.icu, MacrosFirst cards: connect, disconnect,
   last sync, MacrosFirst "Sync now" + push targets), Model tuning, Goal, App update.
 - Log: manual macros, weight, CSV import. The stored nutrition / training / weight

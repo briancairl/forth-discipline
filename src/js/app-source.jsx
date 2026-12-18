@@ -165,6 +165,10 @@ async function fetchWithRetry(url, options, retries = 2, backoffMs = 300) {
   }
 }
 
+// Setup → Training data choices (store key `training-range-days`).
+const TRAINING_RANGE_OPTIONS = [14, 21, 30, 60];
+const DEFAULT_TRAINING_RANGE_DAYS = 21;
+
 async function storageGet(key, fallback) {
   try {
     const res = await fetchWithRetry(`/api/store?key=${encodeURIComponent(key)}`);
@@ -1943,7 +1947,11 @@ function App() {
   const [colMap, setColMap] = useState({ date: "", calories: "", protein: "", carbs: "", fat: "" });
   const [intervalsData, setIntervalsData] = useState({ activities: [], wellness: [], syncedDates: [] });
   const [intervalsStatus, setIntervalsStatus] = useState({ configured: false, checked: false });
-  const [rangeDays, setRangeDays] = useState(21);
+  // Setup → Training data: how many days of history the model rows cover
+  // and how far back a full pull reaches. Saved in the server store (key
+  // `training-range-days`) so it follows the athlete across reloads and
+  // devices; loaded with the other store keys before any pull runs.
+  const [rangeDays, setRangeDays] = useState(DEFAULT_TRAINING_RANGE_DAYS);
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState(null);
   const [lastFetched, setLastFetched] = useState(null);
@@ -1994,7 +2002,7 @@ function App() {
 
   useEffect(() => {
     (async () => {
-      const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync, recovery] = await Promise.all([
+      const [p, n, w, sched, matchOv, kcalOv, cached, stravaCached, mfLastSync, recovery, savedRangeDays] = await Promise.all([
         storageGet("profile", null),
         storageGet("nutrition-log", {}),
         storageGet("weight-log", {}),
@@ -2005,7 +2013,9 @@ function App() {
         storageGet("strava-cache", null),
         storageGet("macrosfirst-last-auto-sync", null),
         storageGet("recovery-log", {}),
+        storageGet("training-range-days", null),
       ]);
+      if (TRAINING_RANGE_OPTIONS.includes(savedRangeDays)) setRangeDays(savedRangeDays);
       setNutrition(n);
       setWeightLog(w);
       setRecoveryLog(recovery || {});
@@ -2080,6 +2090,10 @@ function App() {
   }
 
   useEffect(() => { if (loaded) storageSet("profile", profile); }, [profile, loaded]);
+  function changeRangeDays(days) {
+    setRangeDays(days);
+    storageSet("training-range-days", days);
+  }
 
   // Loads the saved models when the mode is turned on. If there are none
   // yet (or only an IronMan-era calibration), fits them right away; from
@@ -3364,7 +3378,7 @@ function App() {
             rtCal={rtCal} rtCalibrating={rtCalibrating} rtCalError={rtCalError} onRecalibrate={recalibrateRaceTraining}
             rtGoalFloor={rtStatus ? rtStatus.goalFloor : null}
             onFetch={pullAll} fetching={fetching || stravaFetching} fetchError={fetchError}
-            rangeDays={rangeDays} setRangeDays={setRangeDays}
+            rangeDays={rangeDays} setRangeDays={changeRangeDays}
             onImportScheduleFile={handleScheduleFile} scheduleImportError={scheduleImportError}
             scheduleImportNotice={scheduleImportNotice}
             macrosfirstStatus={macrosfirstStatus} macrosfirstFetching={macrosfirstFetching}
@@ -3935,14 +3949,12 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
         <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
           How many days of history the dashboard covers, and how far back a manual pull reaches into Strava and
           intervals.icu. Data is cached server-side by date, so a pull only re-fetches today plus any missing days.
+          Your choice is saved and kept the next time you open the app, on any device.
         </div>
         <div style={{ display: "flex", alignItems: "flex-end", gap: 14, flexWrap: "wrap" }}>
           <Field label="Days of training data to pull">
             <select className="inp" style={{ width: 140 }} value={rangeDays} onChange={(e) => setRangeDays(parseInt(e.target.value))}>
-              <option value={14}>14 days</option>
-              <option value={21}>21 days</option>
-              <option value={30}>30 days</option>
-              <option value={60}>60 days</option>
+              {TRAINING_RANGE_OPTIONS.map((d) => <option key={d} value={d}>{d} days</option>)}
             </select>
           </Field>
           <button className="btn-primary" onClick={onFetch} disabled={fetching}>
