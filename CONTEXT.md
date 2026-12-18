@@ -816,11 +816,12 @@ stance). Two layers over one digest (`build_digest`):
   activities), sport split, Z4+ minutes, longest day, key sessions, and where the week comes from. Past the
   schedule's last session, plan-file weeks fill in (`plans` = `load_schedule_source_plans()`, newest file wins a
   week; `source: "plan file"`, drawn faded, never edited). Shape: peak week (biggest before race week), recovery
-  weeks (< 80% of the bigger neighbour before the peak), taper (weeks after the peak), the recent 4-week average,
+  weeks (< 80% of the bigger neighbour), taper (weeks after the peak within 4 weeks of the race; the peak is picked from
+  the weeks ahead, not this partly-done one), the recent 4-week average,
   the per-week ramp it implies to reach the peak, and the longest build streak. `block_findings` (per stance:
   `block_ramp_pct`, `max_build_weeks`, taper length by race duration `taper_weeks_wanted`, `taper_first_pct`,
-  `race_week_pct`) flags a steep climb, too many build weeks in a row, a peak too close to the race, a missing or
-  shallow taper and empty weeks, and proposes block changes.
+  `race_week_pct`) flags a steep climb, too many build weeks in a row, a peak too close to the race or far too early (a
+  plan that doesn't build toward race day), a missing or shallow taper and empty weeks, and proposes block changes.
 - **Block changes** (`blockChanges`, proposed only, never auto-applied): high-level, repeatable changes over ranges
   of weeks: `scale_weeks` (pct, optional sports/zones), `cap_ramp` (each week ≤ recent × (1 + rate)^n),
   `recovery_weeks` (every Nth week to pct of the weeks before it), `taper` (start week → race week, linear from

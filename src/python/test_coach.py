@@ -401,6 +401,17 @@ class BlockPlan(unittest.TestCase):
         self.assertGreater(b["impliedRampPctPerWeek"], 0)
         self.assertEqual(b["weeks"][3]["bySportMin"]["Swim"], 135)
 
+    def test_light_plan_ahead_doesnt_make_this_week_the_peak(self):
+        store = make_store()            # ~10 h/week done, only 3 x 60 min runs planned ahead
+        d = digest_of(store)
+        b = d["block"]
+        self.assertEqual(b["weeks"][0]["phase"], "this_week")
+        self.assertNotEqual(b["peakWeek"], b["weeks"][0]["weekStart"])
+        far = [w for w in b["weeks"] if w["weeksToRace"] is not None and w["weeksToRace"] > coach.TAPER_WINDOW_WEEKS]
+        self.assertFalse([w for w in far if w["phase"] == "taper"])
+        titles = " | ".join(f["title"] for f in coach.rules_review(d, "balanced", store)["findings"])
+        self.assertIn("The plan peaks", titles)
+
     def test_monday_weeks(self):
         b = digest_of(block_store(STEEP, stance_profile={"weekStart": 1}))["block"]
         self.assertEqual(b["weeks"][0]["weekStart"], "2026-12-14")

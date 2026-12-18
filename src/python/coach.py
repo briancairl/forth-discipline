@@ -1141,6 +1141,7 @@ def rule_schedule_changes(d, stance, findings, status):
 BLOCK_DEFAULT_WEEKS = 12
 BLOCK_MAX_WEEKS = 40
 RECOVERY_DIP = 0.8       # a week under 80% of the bigger neighbour is a recovery week
+TAPER_WINDOW_WEEKS = 4   # "taper" only in the last weeks before the race
 
 
 def _plan_file_items(plans, lo, hi):
@@ -1218,7 +1219,9 @@ def block_view(schedule, plans, sessions, today, week_start, race):
         weeks[0]["doneMin"] = round(done)
         weeks[0]["plannedMin"] += round(done)
     # shape
-    pre_race = [wk for wk in weeks if not wk["isRaceWeek"]]
+    # The peak is the biggest week ahead (this week mixes done and planned
+    # minutes, so it only counts when it's the only week before the race).
+    pre_race = [wk for wk in weeks[1:] if not wk["isRaceWeek"]] or [wk for wk in weeks[:1] if not wk["isRaceWeek"]]
     peak = max(pre_race, key=lambda wk: wk["plannedMin"], default=None) if pre_race else None
     if peak and peak["plannedMin"] <= 0:
         peak = None
@@ -1226,6 +1229,7 @@ def block_view(schedule, plans, sessions, today, week_start, race):
         prev = weeks[i - 1]["plannedMin"] if i else None
         nxt = weeks[i + 1]["plannedMin"] if i + 1 < len(weeks) else None
         before_peak = peak is not None and wk["weekStart"] < peak["weekStart"]
+        in_taper_window = race is not None and wk["weeksToRace"] is not None and wk["weeksToRace"] <= TAPER_WINDOW_WEEKS
         neigh = max([x for x in (prev, nxt) if x is not None] or [0])
         if wk["isRaceWeek"]:
             wk["phase"] = "race_week"
@@ -1233,11 +1237,11 @@ def block_view(schedule, plans, sessions, today, week_start, race):
             wk["phase"] = "this_week"
         elif peak is not None and wk["weekStart"] == peak["weekStart"]:
             wk["phase"] = "peak"
-        elif peak is not None and wk["weekStart"] > peak["weekStart"] and race:
+        elif peak is not None and wk["weekStart"] > peak["weekStart"] and in_taper_window:
             wk["phase"] = "taper"
         elif wk["plannedMin"] == 0:
             wk["phase"] = "empty"
-        elif before_peak and neigh and wk["plannedMin"] < RECOVERY_DIP * neigh:
+        elif i > 0 and neigh and wk["plannedMin"] < RECOVERY_DIP * neigh:
             wk["phase"] = "recovery"
         else:
             wk["phase"] = "build"
@@ -1520,6 +1524,12 @@ def block_findings(d, stance):
                 C.append({"op": "taper", "startWeek": start, "firstPct": P["taper_first_pct"] * 100,
                           "raceWeekPct": P["race_week_pct"] * 100,
                           "reason": f"Shed fatigue before {race['name']} while keeping some intensity."})
+    if b.get("peakWeeksToRace") is not None and b["peakWeeksToRace"] > TAPER_WINDOW_WEEKS + 1 and race["daysOut"] > 49:
+        after = [w["plannedMin"] for w in weeks if w["weekStart"] > b["peakWeek"] and not w["isRaceWeek"]]
+        F.append(_finding("plan", "watch", f"The plan peaks {b['peakWeeksToRace']} weeks before {race['name']}",
+                          f"The biggest planned week is the week of {b['peakWeek']}; after it the plan averages "
+                          f"{round((_mean(after) or 0) / 60, 1)} h/week, so it doesn't build toward race day yet "
+                          "(an unfinished plan, or volume that should move later)."))
     if b.get("emptyWeeks"):
         F.append(_finding("plan", "info", f"{len(b['emptyWeeks'])} week(s) before the race have nothing planned",
                           "Weeks from " + b["emptyWeeks"][0] + (" on" if len(b["emptyWeeks"]) > 1 else "")
