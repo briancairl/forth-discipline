@@ -180,9 +180,13 @@ async function storageGet(key, fallback) {
     return fallback;
   }
 }
-async function storageSet(key, value) {
+// `params` adds query fields: training-schedule writes carry {source, note}
+// for the schedule's version history (schedule_history.py).
+async function storageSet(key, value, params = null) {
+  const extra = params ? Object.entries(params).filter(([, v]) => v != null && v !== "")
+    .map(([k, v]) => `&${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("") : "";
   try {
-    await fetchWithRetry(`/api/store?key=${encodeURIComponent(key)}`, {
+    await fetchWithRetry(`/api/store?key=${encodeURIComponent(key)}${extra}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(value),
@@ -2161,9 +2165,10 @@ function App() {
   const [importError, setImportError] = useState(null);
   const [importNotice, setImportNotice] = useState(null);
 
-  const saveSchedule = useCallback((next) => {
+  // meta {source: "coach", note} tags the write in the schedule's version history (default: your own edit).
+  const saveSchedule = useCallback((next, meta = null) => {
     setSchedule(next);
-    storageSet("training-schedule", next);
+    storageSet("training-schedule", next, meta);
   }, []);
   function addScheduleEntry(entry) {
     saveSchedule([...schedule, { ...entry, id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}` }]);
@@ -3405,7 +3410,7 @@ function App() {
             matchOverrides={matchOverrides}
             onSetMatchOverride={setScheduleMatchOverride} profile={profile} setProfile={setProfile}
             kcalOverrides={kcalOverrides} onSetKcalOverride={setActivityKcalOverride}
-            weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal} />
+            weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal} onScheduleRestored={setSchedule} />
         )}
         {tab === "designer" && (
           <TrainingDesignerTab schedule={schedule} onReplaceSchedule={saveSchedule}
@@ -3446,6 +3451,7 @@ function App() {
         )}
         {tab === "coach" && (
           <CoachPanel profile={profile} setProfile={setProfile} schedule={schedule} onUpdateRace={updateScheduleEntry}
+            onReplaceSchedule={saveSchedule} onScheduleRestored={setSchedule}
             rows={dailyRows} onOpenSetup={() => setTab("setup")} />
         )}
       </div>
@@ -6906,7 +6912,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   // Training designer embedding: show just this one week (the first day of a week, per profile.weekStart) in
   // Week view, without the view switcher / week navigation / list button,
   // and outline the occurrences whose `${id}@${date}` is in highlightKeys.
-  embedWeekStart = null, highlightKeys = null }) {
+  embedWeekStart = null, highlightKeys = null, onScheduleRestored = null }) {
   const [editor, setEditor] = useState(null); // null | { id: string|null, form }
   // Designer per-date limit overrides, marked on their days.
   const dateLimitOverrides = (profile && profile.designerDateLimits) || {};
@@ -6914,6 +6920,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   const [confirmDelete, setConfirmDelete] = useState(null); // null | { planned, dateKey }
   const [listView, setListView] = useState(null); // null | "races" | "single" | "recurring"
   const [showCalendarExport, setShowCalendarExport] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [editingMatchDay, setEditingMatchDay] = useState(null); // date key, or null
   // Calories override editor for a matched workout: its activity keys (one,
   // or each recording of a multi-part match), or null.
@@ -7057,6 +7064,10 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
           {!embedded && <button className="btn-ghost" onClick={() => setShowCalendarExport(true)} title="Export to Google Calendar or another calendar app"
             style={{ padding: "7px 12px", fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
             <Icon path={ICONS.upload} size={13} color={cyan} /> Export to calendar
+          </button>}
+          {!embedded && onScheduleRestored && <button className="btn-ghost" onClick={() => setShowHistory(true)} title="Every change to the schedule, restorable"
+            style={{ padding: "7px 12px", fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
+            <Icon path={ICONS.undo} size={13} color={cyan} /> History
           </button>}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 10, flexWrap: "wrap" }}>
@@ -7509,6 +7520,12 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
       {showCalendarExport && (
         <Modal title="Export to calendar" onClose={() => setShowCalendarExport(false)} icon={ICONS.calendar} maxWidth={720}>
           <CalendarExportCard />
+        </Modal>
+      )}
+
+      {showHistory && (
+        <Modal title="Schedule history" onClose={() => setShowHistory(false)} icon={ICONS.undo} maxWidth={760}>
+          <ScheduleHistoryCard schedule={schedule} onRestored={onScheduleRestored} limit={30} />
         </Modal>
       )}
 
@@ -9633,13 +9650,196 @@ function CoachSuggestion({ s, current, onApply, onDismiss }) {
   );
 }
 
-function CoachPanel({ profile, setProfile, schedule, onUpdateRace, rows, onOpenSetup }) {
+// ---- schedule version history (server: schedule_history.py) ----
+// Every training-schedule write is a version: yours, the coach's, plan
+// imports, restores. The plan as it was just before the coach first changed it
+// is pinned. Restore puts a version back (itself recorded, so it can be undone).
+const HISTORY_SOURCE = {
+  manual: { label: "You", color: cyan }, coach: { label: "Coach", color: lavender },
+  "plan import": { label: "Plan import", color: gold }, restore: { label: "Restore", color: mint },
+  existing: { label: "Before history", color: dim },
+};
+function fmtHistoryWhen(sec) {
+  return new Date(sec * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+function ScheduleHistoryCard({ schedule, onRestored, limit = 12 }) {
+  const [versions, setVersions] = useState(null);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [all, setAll] = useState(false);
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch("/api/schedule/history");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `History unavailable (${res.status}).`);
+      setVersions(data.versions || []); setError(null);
+    } catch (e) { setError(e.message); }
+  }, []);
+  // Re-read after any schedule change (debounced: the write has to land first).
+  useEffect(() => { const t = setTimeout(load, versions ? 1200 : 0); return () => clearTimeout(t); }, [schedule]); // eslint-disable-line
+  const restore = async (v) => {
+    const what = v.pinned ? "your plan from before the coach's changes" : `the version from ${fmtHistoryWhen(v.at)}`;
+    if (!confirm(`Put back ${what}?\n\nThe current schedule is kept in this history, so you can switch back.`)) return;
+    setBusy(v.id); setError(null);
+    try {
+      const res = await fetch("/api/schedule/history/restore", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: v.id }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Restore failed (${res.status}).`);
+      onRestored(data.schedule);
+      await load();
+    } catch (e) { setError(e.message); } finally { setBusy(null); }
+  };
+  const pinned = (versions || []).find((v) => v.pinned && !v.current);
+  const shown = (versions || []).slice(0, all ? undefined : limit);
+  return (
+    <div>
+      <div style={{ fontSize: 12, color: dim, lineHeight: 1.5 }}>
+        Every change to your schedule is kept here: your own edits (a burst of edits counts as one), the coach's,
+        plan imports and restores. Restoring keeps the current schedule in the history too.
+      </div>
+      {error && <Banner kind="error">{error}</Banner>}
+      {pinned && (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12, padding: "10px 12px", border: `1px solid ${lavender}`, borderRadius: 5 }}>
+          <Icon path={ICONS.undo} size={14} color={lavender} />
+          <span style={{ flex: 1, fontSize: 12.5 }}>
+            <b>Your plan before the coach's changes</b> <span style={{ color: dim }}>· {fmtHistoryWhen(pinned.at)}</span>
+          </span>
+          <button className="btn-ghost" disabled={busy === pinned.id} onClick={() => restore(pinned)} style={{ padding: "4px 10px", fontSize: 12 }}>
+            Revert to it
+          </button>
+        </div>
+      )}
+      {versions && !versions.length && <div style={{ fontSize: 12.5, color: dim, marginTop: 10 }}>No changes recorded yet.</div>}
+      <div style={{ display: "grid", gap: 6, marginTop: 12 }}>
+        {shown.map((v) => {
+          const src = HISTORY_SOURCE[v.source] || HISTORY_SOURCE.manual;
+          const sm = v.summary || {};
+          const delta = [sm.added ? `+${sm.added}` : null, sm.removed ? `−${sm.removed}` : null, sm.changed ? `~${sm.changed}` : null]
+            .filter(Boolean).join(" ");
+          return (
+            <div key={v.id} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, padding: "6px 10px",
+              borderRadius: 4, background: v.current ? panel2 : "transparent", border: `1px solid ${v.current ? line : "transparent"}` }}>
+              <span style={{ minWidth: 112, color: dim, fontSize: 11.5 }}>{fmtHistoryWhen(v.at)}</span>
+              <CoachChip color={src.color}>{src.label.toUpperCase()}</CoachChip>
+              <span style={{ flex: 1 }}>
+                {v.note || (v.edits > 1 ? `${v.edits} edits` : "Edit")}
+                {delta && <span style={{ fontFamily: mono, fontSize: 11, color: dim, marginLeft: 8 }} title="entries added / removed / changed">{delta}</span>}
+                {v.pinned && <span style={{ fontSize: 10.5, color: lavender, marginLeft: 8 }}>before the coach</span>}
+              </span>
+              {v.current
+                ? <span style={{ fontSize: 11, color: mint }}>current</span>
+                : <button className="btn-link" disabled={busy === v.id} onClick={() => restore(v)} style={{ fontSize: 12 }}>Restore</button>}
+            </div>
+          );
+        })}
+      </div>
+      {versions && versions.length > limit && (
+        <button className="btn-link" onClick={() => setAll((a) => !a)} style={{ fontSize: 12, marginTop: 6 }}>
+          {all ? "Show fewer" : `Show all ${versions.length}`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// ---- coach schedule changes ----
+// A review's scheduleChanges (validated on the server against the schedule as
+// it was then): {key, op: modify|move|remove|add, ref ("<entry id>@<date>",
+// = plannedOccurrence's key), date, toDate?, before, after, reason, source}.
+// Applied here with the Designer's own helpers, so one date of a recurring
+// series is split out as a single and plan-imported singles are detached
+// from their plan, exactly like a Designer edit. A change whose session no
+// longer looks like `before` (edited since) is stale and isn't offered.
+function coachChangeOccurrence(schedule, ch) {
+  if (!ch.ref) return null;
+  const occ = expandPlannedOccurrences(schedule, ch.date, ch.date).find((o) => o.key === ch.ref);
+  if (!occ || !ch.before) return null;
+  const b = ch.before;
+  const same = normalizeActivityType(occ.activityType) === b.sport && (parseInt(occ.zone, 10) || 2) === b.zone
+    && Math.round(occ.durationMin) === b.minutes && (occ.notes || "") === (b.notes || "");
+  return same ? occ : null;
+}
+function coachChangeApplicable(schedule, ch) {
+  return ch.op === "add" || !!coachChangeOccurrence(schedule, ch);
+}
+// The schedule with one change applied, or null if it no longer applies.
+function applyCoachScheduleChange(schedule, ch) {
+  const a = ch.after;
+  if (ch.op === "add") {
+    return [...schedule, { id: newScheduleId(), kind: "single", activityType: a.sport, zone: a.zone,
+      durationMin: a.minutes, date: ch.date, notes: a.notes || "" }];
+  }
+  const occ = coachChangeOccurrence(schedule, ch);
+  if (!occ) return null;
+  if (ch.op === "remove") return designerDelete(schedule, [occ]);
+  if (ch.op === "move") return designerShift(schedule, [occ], daysBetweenKeys(occ.date, ch.toDate));
+  if (occ.recurring) {
+    const single = { ...singleFromOccurrence(occ, occ.date, a.minutes), activityType: a.sport, zone: a.zone, notes: a.notes || "" };
+    return schedule.map((s) => (s.id === occ.id ? addSkipDates(s, [occ.date]) : s)).concat(single);
+  }
+  return schedule.map((s) => (s.id === occ.id
+    ? { ...detachFromSource(s), activityType: a.sport, zone: a.zone, durationMin: a.minutes, notes: a.notes || "" } : s));
+}
+// Applies several in order; returns { schedule, applied: [keys], skipped: n }.
+function applyCoachScheduleChanges(schedule, changes) {
+  let cur = schedule;
+  const applied = [];
+  let skipped = 0;
+  for (const ch of changes) {
+    const next = applyCoachScheduleChange(cur, ch);
+    if (next) { cur = next; applied.push(ch.key); } else skipped += 1;
+  }
+  return { schedule: cur, applied, skipped };
+}
+function fmtCoachDay(key) {
+  return new Date(`${key}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+}
+function fmtCoachSession(v) {
+  return `${v.sport} Z${v.zone} · ${fmtHours(v.minutes)}${v.notes ? ` · ${v.notes}` : ""}`;
+}
+const COACH_OP = {
+  modify: { label: "Change", color: cyan }, move: { label: "Move", color: lavender },
+  remove: { label: "Drop", color: coral }, add: { label: "Add", color: mint },
+};
+
+function CoachScheduleChange({ ch, onApply, onDismiss }) {
+  const op = COACH_OP[ch.op] || COACH_OP.modify;
+  let what;
+  if (ch.op === "add") what = <>{fmtCoachDay(ch.date)}: <b>{fmtCoachSession(ch.after)}</b></>;
+  else if (ch.op === "remove") what = <>{fmtCoachDay(ch.date)}: <s>{fmtCoachSession(ch.before)}</s></>;
+  else if (ch.op === "move") what = <>{fmtCoachSession(ch.before)}: {fmtCoachDay(ch.date)} → <b>{fmtCoachDay(ch.toDate)}</b></>;
+  else what = <>{fmtCoachDay(ch.date)}: {fmtCoachSession(ch.before)} → <b style={{ color: cyan }}>{fmtCoachSession(ch.after)}</b></>;
+  return (
+    <div style={{ display: "flex", gap: 10, alignItems: "flex-start", padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 }}>
+      <CoachChip color={op.color}>{op.label.toUpperCase()}</CoachChip>
+      <div style={{ flex: 1, fontSize: 12.5 }}>
+        <div>
+          {what}
+          {ch.keySession && <span style={{ fontSize: 10.5, color: amber, marginLeft: 6 }}>key session</span>}
+          {ch.recurring && ch.op !== "add" && <span style={{ fontSize: 10.5, color: dim, marginLeft: 6 }}>this date only</span>}
+          <span style={{ fontSize: 10.5, color: dim, marginLeft: 6 }}>{ch.source === "coach" ? "AI coach" : "rule"}</span>
+        </div>
+        {ch.reason && <div style={{ color: dim, marginTop: 3, lineHeight: 1.45 }}>{ch.reason}</div>}
+      </div>
+      <button className="btn-primary" onClick={() => onApply([ch])} style={{ padding: "4px 10px", fontSize: 12 }}>Apply</button>
+      <button className="btn-ghost" onClick={() => onDismiss(ch)} style={{ padding: "4px 10px", fontSize: 12 }}>Dismiss</button>
+    </div>
+  );
+}
+
+function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSchedule, onScheduleRestored, rows, onOpenSetup }) {
   const [ov, setOv] = useState(null);
   const [error, setError] = useState(null);
   const [view, setView] = useState(null); // "review" | "live" (null = pick automatically)
   const [shown, setShown] = useState(null); // an older review picked from history
   const [dismissed, setDismissed] = useState(readCoachDismissed);
   const [goalEditor, setGoalEditor] = useState(null); // { race, form }
+  // Last schedule apply, for Undo: { before, after, keys, auto, skipped }. Undo
+  // only while the schedule is still exactly what the apply left (like the Designer's).
+  const [schedUndo, setSchedUndo] = useState(null);
+  const [appliedLocal, setAppliedLocal] = useState(() => new Set());
+  const autoTried = useRef(new Set());
   const stance = COACH_STANCES.includes(profile.coachStance) ? profile.coachStance : "balanced";
   const pollRef = useRef(null);
 
@@ -9726,6 +9926,44 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, rows, onOpenS
     try { localStorage.setItem("coach-dismissed", JSON.stringify(next)); } catch {}
     return next;
   });
+  const dismissChange = (ch) => setDismissed((d) => {
+    const next = { ...d, [ch.key]: Date.now() };
+    try { localStorage.setItem("coach-dismissed", JSON.stringify(next)); } catch {}
+    return next;
+  });
+
+  const markApplied = async (keys, reviewId, undo = false) => {
+    setAppliedLocal((cur) => {
+      const next = new Set(cur);
+      keys.forEach((k) => (undo ? next.delete(k) : next.add(k)));
+      return next;
+    });
+    try {
+      await fetch("/api/coach/schedule-applied", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keys, reviewId, undo }) });
+    } catch { /* the local mark still hides them in this browser */ }
+  };
+  const applyChanges = (changes, reviewId, auto = false) => {
+    const res = applyCoachScheduleChanges(schedule, changes);
+    if (!res.applied.length) {
+      if (!auto) setError("Those sessions have changed since the review; nothing was applied.");
+      return;
+    }
+    const n = res.applied.length;
+    onReplaceSchedule(res.schedule, { source: "coach",
+      note: `${n} change${n === 1 ? "" : "s"} from the coach${auto ? " (applied automatically)" : ""}` });
+    setSchedUndo({ before: schedule, after: res.schedule, keys: res.applied, auto, skipped: res.skipped, reviewId });
+    markApplied(res.applied, reviewId);
+  };
+  const undoSchedule = () => {
+    if (!schedUndo || schedule !== schedUndo.after) return;
+    onReplaceSchedule(schedUndo.before, { source: "manual", note: "Undid the coach's changes" });
+    markApplied(schedUndo.keys, schedUndo.reviewId, true);
+    setSchedUndo(null);
+  };
+  const scheduleAuto = profile.coachScheduleMode === "auto";
+  const setScheduleAuto = (on) => setProfile((p) => ({ ...p, coachScheduleMode: on ? "auto" : "propose",
+    coachScheduleAutoSince: on ? new Date().toISOString() : p.coachScheduleAutoSince }));
 
   const job = ov?.job || {};
   const running = job.state === "running";
@@ -9739,6 +9977,24 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, rows, onOpenS
     ? races.get(q.raceId) && !races.get(q.raceId).goalTime
     : !answeredQs.has(q.question)));
   const suggestions = (review?.settingSuggestions || []).filter((s) => !dismissed[coachSuggestionKey(s)] && !isApplied(s));
+  const appliedKeys = new Set([...(ov?.scheduleApplied || []), ...appliedLocal]);
+  const pendingChanges = (rev) => (rev?.scheduleChanges || []).filter((c) => !appliedKeys.has(c.key)
+    && !dismissed[c.key] && coachChangeApplicable(schedule, c));
+  const changes = pendingChanges(review);
+  const undoable = schedUndo && schedule === schedUndo.after;
+
+  // Auto mode: a new AI review's schedule changes are applied as soon as it
+  // arrives (only reviews made after auto was switched on, once per review
+  // per browser; what another device already applied is skipped).
+  useEffect(() => {
+    const rev = ov?.latest;
+    if (!scheduleAuto || !rev || rev.mode !== "agent" || autoTried.current.has(rev.id)) return;
+    if (!profile.coachScheduleAutoSince || Date.parse(rev.createdAt) < Date.parse(profile.coachScheduleAutoSince)) return;
+    autoTried.current.add(rev.id);
+    const todo = pendingChanges(rev);
+    if (todo.length) applyChanges(todo, rev.id, true);
+  }, [ov, scheduleAuto]); // eslint-disable-line
+
   const verdict = review && (COACH_VERDICT[review.verdict?.status] || COACH_VERDICT.on_track);
 
   return (
@@ -9847,6 +10103,37 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, rows, onOpenS
               </div>
             )}
 
+            {(changes.length > 0 || undoable) && (
+              <div style={{ marginTop: 16 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <div className="fieldlabel" style={{ margin: 0 }}>Proposed schedule changes</div>
+                  <span style={{ flex: 1 }} />
+                  {changes.length > 1 && (
+                    <button className="btn-ghost" onClick={() => applyChanges(changes, review.id)} style={{ padding: "4px 10px", fontSize: 12 }}>
+                      Apply all {changes.length}
+                    </button>
+                  )}
+                </div>
+                {undoable && (
+                  <Banner kind="success">
+                    {schedUndo.auto ? "The coach updated your schedule" : "Schedule updated"}: {schedUndo.keys.length} change{schedUndo.keys.length === 1 ? "" : "s"}
+                    {schedUndo.skipped ? ` (${schedUndo.skipped} skipped: those sessions had changed)` : ""}.{" "}
+                    <button className="btn-link" onClick={undoSchedule}>Undo</button>
+                  </Banner>
+                )}
+                <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+                  {changes.map((ch) => (
+                    <CoachScheduleChange key={ch.key} ch={ch} onApply={(list) => applyChanges(list, review.id)} onDismiss={dismissChange} />
+                  ))}
+                </div>
+              </div>
+            )}
+            <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, fontSize: 12, color: dim, cursor: "pointer" }}>
+              <input type="checkbox" checked={scheduleAuto} onChange={(e) => setScheduleAuto(e.target.checked)} />
+              Let the coach update my schedule automatically after each AI review (next 4 weeks only, races never; every
+              change is kept in the schedule history below)
+            </label>
+
             {suggestions.length > 0 && (
               <div style={{ marginTop: 16 }}>
                 <div className="fieldlabel">Suggested app settings</div>
@@ -9873,6 +10160,13 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, rows, onOpenS
             )}
           </>
         )}
+
+        <details style={{ marginTop: 18 }}>
+          <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 600 }}>Schedule history</summary>
+          <div style={{ marginTop: 10 }}>
+            <ScheduleHistoryCard schedule={schedule} onRestored={onScheduleRestored} />
+          </div>
+        </details>
 
         <div style={{ fontSize: 11, color: dim, marginTop: 16, lineHeight: 1.5 }}>
           Live checks run on this server. <b>Ask the coach</b> sends a summary of your training, heart rate, HRV / resting HR,

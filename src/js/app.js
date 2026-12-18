@@ -176,9 +176,10 @@
       return fallback;
     }
   }
-  async function storageSet(key, value) {
+  async function storageSet(key, value, params = null) {
+    const extra = params ? Object.entries(params).filter(([, v]) => v != null && v !== "").map(([k, v]) => `&${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("") : "";
     try {
-      await fetchWithRetry(`/api/store?key=${encodeURIComponent(key)}`, {
+      await fetchWithRetry(`/api/store?key=${encodeURIComponent(key)}${extra}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(value)
@@ -1727,9 +1728,9 @@
     }
     const [importError, setImportError] = useState(null);
     const [importNotice, setImportNotice] = useState(null);
-    const saveSchedule = useCallback((next) => {
+    const saveSchedule = useCallback((next, meta = null) => {
       setSchedule(next);
-      storageSet("training-schedule", next);
+      storageSet("training-schedule", next, meta);
     }, []);
     function addScheduleEntry(entry) {
       saveSchedule([...schedule, { ...entry, id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}` }]);
@@ -2707,7 +2708,8 @@
         onSetKcalOverride: setActivityKcalOverride,
         weightLog,
         matchedKcalRates,
-        rtCal
+        rtCal,
+        onScheduleRestored: setSchedule
       }
     ), tab === "designer" && /* @__PURE__ */ React.createElement(
       TrainingDesignerTab,
@@ -2783,6 +2785,8 @@
         setProfile,
         schedule,
         onUpdateRace: updateScheduleEntry,
+        onReplaceSchedule: saveSchedule,
+        onScheduleRestored: setSchedule,
         rows: dailyRows,
         onOpenSetup: () => setTab("setup")
       }
@@ -5205,7 +5209,8 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     // Week view, without the view switcher / week navigation / list button,
     // and outline the occurrences whose `${id}@${date}` is in highlightKeys.
     embedWeekStart = null,
-    highlightKeys = null
+    highlightKeys = null,
+    onScheduleRestored = null
   }) {
     var _a;
     const [editor, setEditor] = useState(null);
@@ -5214,6 +5219,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const [confirmDelete, setConfirmDelete] = useState(null);
     const [listView, setListView] = useState(null);
     const [showCalendarExport, setShowCalendarExport] = useState(false);
+    const [showHistory, setShowHistory] = useState(false);
     const [editingMatchDay, setEditingMatchDay] = useState(null);
     const [editingKcalKeys, setEditingKcalKeys] = useState(null);
     const [calView, setCalViewState] = useState(() => {
@@ -5353,6 +5359,16 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       },
       /* @__PURE__ */ React.createElement(Icon, { path: ICONS.upload, size: 13, color: cyan }),
       " Export to calendar"
+    ), !embedded && onScheduleRestored && /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setShowHistory(true),
+        title: "Every change to the schedule, restorable",
+        style: { padding: "7px 12px", fontSize: 12, display: "flex", alignItems: "center", gap: 6 }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.undo, size: 13, color: cyan }),
+      " History"
     )), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 16, marginBottom: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" } }, /* @__PURE__ */ React.createElement(
       "input",
       {
@@ -5779,7 +5795,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           rt
         }
       );
-    })(), showCalendarExport && /* @__PURE__ */ React.createElement(Modal, { title: "Export to calendar", onClose: () => setShowCalendarExport(false), icon: ICONS.calendar, maxWidth: 720 }, /* @__PURE__ */ React.createElement(CalendarExportCard, null)), listView && /* @__PURE__ */ React.createElement(
+    })(), showCalendarExport && /* @__PURE__ */ React.createElement(Modal, { title: "Export to calendar", onClose: () => setShowCalendarExport(false), icon: ICONS.calendar, maxWidth: 720 }, /* @__PURE__ */ React.createElement(CalendarExportCard, null)), showHistory && /* @__PURE__ */ React.createElement(Modal, { title: "Schedule history", onClose: () => setShowHistory(false), icon: ICONS.undo, maxWidth: 760 }, /* @__PURE__ */ React.createElement(ScheduleHistoryCard, { schedule, onRestored: onScheduleRestored, limit: 30 })), listView && /* @__PURE__ */ React.createElement(
       Modal,
       {
         title: "All sessions & races",
@@ -7256,7 +7272,146 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
   function CoachSuggestion({ s, current, onApply, onDismiss }) {
     return /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "flex-start", padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.settings, size: 14, color: cyan }), /* @__PURE__ */ React.createElement("div", { style: { flex: 1, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, s.label), s.kind === "race" && /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \xB7 ", s.raceName), ":", " ", fmtSettingValue(current, s.unit, s.step), " \u2192 ", /* @__PURE__ */ React.createElement("b", { style: { color: cyan } }, fmtSettingValue(s.value, s.unit, s.step)), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: dim, marginLeft: 6 } }, s.source === "coach" ? "AI coach" : "rule")), s.reason && /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 3, lineHeight: 1.45 } }, s.reason)), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => onApply(s), style: { padding: "4px 10px", fontSize: 12 } }, "Apply"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => onDismiss(s), style: { padding: "4px 10px", fontSize: 12 } }, "Dismiss"));
   }
-  function CoachPanel({ profile, setProfile, schedule, onUpdateRace, rows, onOpenSetup }) {
+  const HISTORY_SOURCE = {
+    manual: { label: "You", color: cyan },
+    coach: { label: "Coach", color: lavender },
+    "plan import": { label: "Plan import", color: gold },
+    restore: { label: "Restore", color: mint },
+    existing: { label: "Before history", color: dim }
+  };
+  function fmtHistoryWhen(sec) {
+    return new Date(sec * 1e3).toLocaleString(void 0, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  }
+  function ScheduleHistoryCard({ schedule, onRestored, limit = 12 }) {
+    const [versions, setVersions] = useState(null);
+    const [error, setError] = useState(null);
+    const [busy, setBusy] = useState(null);
+    const [all, setAll] = useState(false);
+    const load = useCallback(async () => {
+      try {
+        const res = await fetch("/api/schedule/history");
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `History unavailable (${res.status}).`);
+        setVersions(data.versions || []);
+        setError(null);
+      } catch (e) {
+        setError(e.message);
+      }
+    }, []);
+    useEffect(() => {
+      const t = setTimeout(load, versions ? 1200 : 0);
+      return () => clearTimeout(t);
+    }, [schedule]);
+    const restore = async (v) => {
+      const what = v.pinned ? "your plan from before the coach's changes" : `the version from ${fmtHistoryWhen(v.at)}`;
+      if (!confirm(`Put back ${what}?
+
+The current schedule is kept in this history, so you can switch back.`)) return;
+      setBusy(v.id);
+      setError(null);
+      try {
+        const res = await fetch("/api/schedule/history/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: v.id })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `Restore failed (${res.status}).`);
+        onRestored(data.schedule);
+        await load();
+      } catch (e) {
+        setError(e.message);
+      } finally {
+        setBusy(null);
+      }
+    };
+    const pinned = (versions || []).find((v) => v.pinned && !v.current);
+    const shown = (versions || []).slice(0, all ? void 0 : limit);
+    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, lineHeight: 1.5 } }, "Every change to your schedule is kept here: your own edits (a burst of edits counts as one), the coach's, plan imports and restores. Restoring keeps the current schedule in the history too."), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), pinned && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, marginTop: 12, padding: "10px 12px", border: `1px solid ${lavender}`, borderRadius: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.undo, size: 14, color: lavender }), /* @__PURE__ */ React.createElement("span", { style: { flex: 1, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("b", null, "Your plan before the coach's changes"), " ", /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "\xB7 ", fmtHistoryWhen(pinned.at))), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", disabled: busy === pinned.id, onClick: () => restore(pinned), style: { padding: "4px 10px", fontSize: 12 } }, "Revert to it")), versions && !versions.length && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginTop: 10 } }, "No changes recorded yet."), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6, marginTop: 12 } }, shown.map((v) => {
+      const src = HISTORY_SOURCE[v.source] || HISTORY_SOURCE.manual;
+      const sm = v.summary || {};
+      const delta = [sm.added ? `+${sm.added}` : null, sm.removed ? `\u2212${sm.removed}` : null, sm.changed ? `~${sm.changed}` : null].filter(Boolean).join(" ");
+      return /* @__PURE__ */ React.createElement("div", { key: v.id, style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        fontSize: 12.5,
+        padding: "6px 10px",
+        borderRadius: 4,
+        background: v.current ? panel2 : "transparent",
+        border: `1px solid ${v.current ? line : "transparent"}`
+      } }, /* @__PURE__ */ React.createElement("span", { style: { minWidth: 112, color: dim, fontSize: 11.5 } }, fmtHistoryWhen(v.at)), /* @__PURE__ */ React.createElement(CoachChip, { color: src.color }, src.label.toUpperCase()), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }, v.note || (v.edits > 1 ? `${v.edits} edits` : "Edit"), delta && /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 11, color: dim, marginLeft: 8 }, title: "entries added / removed / changed" }, delta), v.pinned && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: lavender, marginLeft: 8 } }, "before the coach")), v.current ? /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11, color: mint } }, "current") : /* @__PURE__ */ React.createElement("button", { className: "btn-link", disabled: busy === v.id, onClick: () => restore(v), style: { fontSize: 12 } }, "Restore"));
+    })), versions && versions.length > limit && /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: () => setAll((a) => !a), style: { fontSize: 12, marginTop: 6 } }, all ? "Show fewer" : `Show all ${versions.length}`));
+  }
+  function coachChangeOccurrence(schedule, ch) {
+    if (!ch.ref) return null;
+    const occ = expandPlannedOccurrences(schedule, ch.date, ch.date).find((o) => o.key === ch.ref);
+    if (!occ || !ch.before) return null;
+    const b = ch.before;
+    const same = normalizeActivityType(occ.activityType) === b.sport && (parseInt(occ.zone, 10) || 2) === b.zone && Math.round(occ.durationMin) === b.minutes && (occ.notes || "") === (b.notes || "");
+    return same ? occ : null;
+  }
+  function coachChangeApplicable(schedule, ch) {
+    return ch.op === "add" || !!coachChangeOccurrence(schedule, ch);
+  }
+  function applyCoachScheduleChange(schedule, ch) {
+    const a = ch.after;
+    if (ch.op === "add") {
+      return [...schedule, {
+        id: newScheduleId(),
+        kind: "single",
+        activityType: a.sport,
+        zone: a.zone,
+        durationMin: a.minutes,
+        date: ch.date,
+        notes: a.notes || ""
+      }];
+    }
+    const occ = coachChangeOccurrence(schedule, ch);
+    if (!occ) return null;
+    if (ch.op === "remove") return designerDelete(schedule, [occ]);
+    if (ch.op === "move") return designerShift(schedule, [occ], daysBetweenKeys(occ.date, ch.toDate));
+    if (occ.recurring) {
+      const single = { ...singleFromOccurrence(occ, occ.date, a.minutes), activityType: a.sport, zone: a.zone, notes: a.notes || "" };
+      return schedule.map((s) => s.id === occ.id ? addSkipDates(s, [occ.date]) : s).concat(single);
+    }
+    return schedule.map((s) => s.id === occ.id ? { ...detachFromSource(s), activityType: a.sport, zone: a.zone, durationMin: a.minutes, notes: a.notes || "" } : s);
+  }
+  function applyCoachScheduleChanges(schedule, changes) {
+    let cur = schedule;
+    const applied = [];
+    let skipped = 0;
+    for (const ch of changes) {
+      const next = applyCoachScheduleChange(cur, ch);
+      if (next) {
+        cur = next;
+        applied.push(ch.key);
+      } else skipped += 1;
+    }
+    return { schedule: cur, applied, skipped };
+  }
+  function fmtCoachDay(key) {
+    return (/* @__PURE__ */ new Date(`${key}T12:00:00`)).toLocaleDateString(void 0, { weekday: "short", month: "short", day: "numeric" });
+  }
+  function fmtCoachSession(v) {
+    return `${v.sport} Z${v.zone} \xB7 ${fmtHours(v.minutes)}${v.notes ? ` \xB7 ${v.notes}` : ""}`;
+  }
+  const COACH_OP = {
+    modify: { label: "Change", color: cyan },
+    move: { label: "Move", color: lavender },
+    remove: { label: "Drop", color: coral },
+    add: { label: "Add", color: mint }
+  };
+  function CoachScheduleChange({ ch, onApply, onDismiss }) {
+    const op = COACH_OP[ch.op] || COACH_OP.modify;
+    let what;
+    if (ch.op === "add") what = /* @__PURE__ */ React.createElement(React.Fragment, null, fmtCoachDay(ch.date), ": ", /* @__PURE__ */ React.createElement("b", null, fmtCoachSession(ch.after)));
+    else if (ch.op === "remove") what = /* @__PURE__ */ React.createElement(React.Fragment, null, fmtCoachDay(ch.date), ": ", /* @__PURE__ */ React.createElement("s", null, fmtCoachSession(ch.before)));
+    else if (ch.op === "move") what = /* @__PURE__ */ React.createElement(React.Fragment, null, fmtCoachSession(ch.before), ": ", fmtCoachDay(ch.date), " \u2192 ", /* @__PURE__ */ React.createElement("b", null, fmtCoachDay(ch.toDate)));
+    else what = /* @__PURE__ */ React.createElement(React.Fragment, null, fmtCoachDay(ch.date), ": ", fmtCoachSession(ch.before), " \u2192 ", /* @__PURE__ */ React.createElement("b", { style: { color: cyan } }, fmtCoachSession(ch.after)));
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "flex-start", padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 } }, /* @__PURE__ */ React.createElement(CoachChip, { color: op.color }, op.label.toUpperCase()), /* @__PURE__ */ React.createElement("div", { style: { flex: 1, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("div", null, what, ch.keySession && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: amber, marginLeft: 6 } }, "key session"), ch.recurring && ch.op !== "add" && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: dim, marginLeft: 6 } }, "this date only"), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: dim, marginLeft: 6 } }, ch.source === "coach" ? "AI coach" : "rule")), ch.reason && /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 3, lineHeight: 1.45 } }, ch.reason)), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => onApply([ch]), style: { padding: "4px 10px", fontSize: 12 } }, "Apply"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => onDismiss(ch), style: { padding: "4px 10px", fontSize: 12 } }, "Dismiss"));
+  }
+  function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSchedule, onScheduleRestored, rows, onOpenSetup }) {
     var _a, _b, _c, _d, _e, _f, _g;
     const [ov, setOv] = useState(null);
     const [error, setError] = useState(null);
@@ -7264,6 +7419,9 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const [shown, setShown] = useState(null);
     const [dismissed, setDismissed] = useState(readCoachDismissed);
     const [goalEditor, setGoalEditor] = useState(null);
+    const [schedUndo, setSchedUndo] = useState(null);
+    const [appliedLocal, setAppliedLocal] = useState(() => /* @__PURE__ */ new Set());
+    const autoTried = useRef(/* @__PURE__ */ new Set());
     const stance = COACH_STANCES.includes(profile.coachStance) ? profile.coachStance : "balanced";
     const pollRef = useRef(null);
     const load = useCallback(async () => {
@@ -7372,6 +7530,55 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       }
       return next;
     });
+    const dismissChange = (ch) => setDismissed((d) => {
+      const next = { ...d, [ch.key]: Date.now() };
+      try {
+        localStorage.setItem("coach-dismissed", JSON.stringify(next));
+      } catch {
+      }
+      return next;
+    });
+    const markApplied = async (keys, reviewId, undo = false) => {
+      setAppliedLocal((cur) => {
+        const next = new Set(cur);
+        keys.forEach((k) => undo ? next.delete(k) : next.add(k));
+        return next;
+      });
+      try {
+        await fetch("/api/coach/schedule-applied", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keys, reviewId, undo })
+        });
+      } catch {
+      }
+    };
+    const applyChanges = (changes2, reviewId, auto = false) => {
+      const res = applyCoachScheduleChanges(schedule, changes2);
+      if (!res.applied.length) {
+        if (!auto) setError("Those sessions have changed since the review; nothing was applied.");
+        return;
+      }
+      const n = res.applied.length;
+      onReplaceSchedule(res.schedule, {
+        source: "coach",
+        note: `${n} change${n === 1 ? "" : "s"} from the coach${auto ? " (applied automatically)" : ""}`
+      });
+      setSchedUndo({ before: schedule, after: res.schedule, keys: res.applied, auto, skipped: res.skipped, reviewId });
+      markApplied(res.applied, reviewId);
+    };
+    const undoSchedule = () => {
+      if (!schedUndo || schedule !== schedUndo.after) return;
+      onReplaceSchedule(schedUndo.before, { source: "manual", note: "Undid the coach's changes" });
+      markApplied(schedUndo.keys, schedUndo.reviewId, true);
+      setSchedUndo(null);
+    };
+    const scheduleAuto = profile.coachScheduleMode === "auto";
+    const setScheduleAuto = (on) => setProfile((p) => ({
+      ...p,
+      coachScheduleMode: on ? "auto" : "propose",
+      coachScheduleAutoSince: on ? (/* @__PURE__ */ new Date()).toISOString() : p.coachScheduleAutoSince
+    }));
     const job = (ov == null ? void 0 : ov.job) || {};
     const running = job.state === "running";
     const latest = ov == null ? void 0 : ov.latest;
@@ -7382,6 +7589,18 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const races = new Map(schedule.filter((e) => e.kind === "race").map((e) => [e.id, e]));
     const questions = ((review == null ? void 0 : review.questions) || []).filter((q) => q.kind === "goal_time" ? races.get(q.raceId) && !races.get(q.raceId).goalTime : !answeredQs.has(q.question));
     const suggestions = ((review == null ? void 0 : review.settingSuggestions) || []).filter((s) => !dismissed[coachSuggestionKey(s)] && !isApplied(s));
+    const appliedKeys = /* @__PURE__ */ new Set([...(ov == null ? void 0 : ov.scheduleApplied) || [], ...appliedLocal]);
+    const pendingChanges = (rev) => ((rev == null ? void 0 : rev.scheduleChanges) || []).filter((c) => !appliedKeys.has(c.key) && !dismissed[c.key] && coachChangeApplicable(schedule, c));
+    const changes = pendingChanges(review);
+    const undoable = schedUndo && schedule === schedUndo.after;
+    useEffect(() => {
+      const rev = ov == null ? void 0 : ov.latest;
+      if (!scheduleAuto || !rev || rev.mode !== "agent" || autoTried.current.has(rev.id)) return;
+      if (!profile.coachScheduleAutoSince || Date.parse(rev.createdAt) < Date.parse(profile.coachScheduleAutoSince)) return;
+      autoTried.current.add(rev.id);
+      const todo = pendingChanges(rev);
+      if (todo.length) applyChanges(todo, rev.id, true);
+    }, [ov, scheduleAuto]);
     const verdict = review && (COACH_VERDICT[(_a = review.verdict) == null ? void 0 : _a.status] || COACH_VERDICT.on_track);
     return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 20, borderColor: verdict && review.verdict.status === "back_off" ? coral : line } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.user, size: 15, color: lavender }), " Coach"), verdict && /* @__PURE__ */ React.createElement(CoachChip, { color: verdict.color }, verdict.label), review && /* @__PURE__ */ React.createElement(CoachChip, { color: review.mode === "agent" ? lavender : dim }, review.mode === "agent" ? "AI REVIEW" : "RULE-BASED CHECKS"), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 }, title: "How hard the coach pushes and how early it pulls you back" }, COACH_STANCES.map((id) => {
       var _a2, _b2;
@@ -7431,7 +7650,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           raceDistanceKm: race.raceDistanceKm ? String(race.raceDistanceKm) : ""
         } })
       }
-    )))), (review.recommendations || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What to do"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.recommendations.map((r, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { fontSize: 12.5, display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 10.5, color: r.priority === 1 ? amber : dim, minWidth: 72 } }, COACH_HORIZON[r.horizon] || r.horizon), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, r.title), r.detail ? ` \u2014 ${r.detail}` : ""))))), suggestions.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "Suggested app settings"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, suggestions.map((s) => /* @__PURE__ */ React.createElement(CoachSuggestion, { key: coachSuggestionKey(s), s, current: currentOf(s), onApply: apply, onDismiss: dismiss })))), (review.findings || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What the coach sees"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.findings.map((f, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { display: "flex", gap: 8, fontSize: 12.5, alignItems: "baseline" } }, /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, background: COACH_SEVERITY[f.severity] || dim, flex: "none", transform: "translateY(-1px)" } }), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, f.title), f.detail ? /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \u2014 ", f.detail) : null)))))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 16, lineHeight: 1.5 } }, "Live checks run on this server. ", /* @__PURE__ */ React.createElement("b", null, "Ask the coach"), " sends a summary of your training, heart rate, HRV / resting HR, food log, weight and race goals to the Anthropic API (billed to the connected key)", ((_g = ov == null ? void 0 : ov.agent) == null ? void 0 : _g.connected) ? `; model ${ov.agent.model}` : "", ". Coaching, not medical advice.")), goalEditor && /* @__PURE__ */ React.createElement(Modal, { title: `Goal for ${goalEditor.race.notes || "race"}`, icon: ICONS.trophy, iconColor: gold, onClose: () => setGoalEditor(null), maxWidth: 620 }, /* @__PURE__ */ React.createElement(RaceGoalFields, { form: goalEditor.form, setForm: (fn) => setGoalEditor((g) => ({ ...g, form: fn(g.form) })) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 14 } }, /* @__PURE__ */ React.createElement(
+    )))), (review.recommendations || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What to do"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.recommendations.map((r, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { fontSize: 12.5, display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 10.5, color: r.priority === 1 ? amber : dim, minWidth: 72 } }, COACH_HORIZON[r.horizon] || r.horizon), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, r.title), r.detail ? ` \u2014 ${r.detail}` : ""))))), (changes.length > 0 || undoable) && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel", style: { margin: 0 } }, "Proposed schedule changes"), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }), changes.length > 1 && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => applyChanges(changes, review.id), style: { padding: "4px 10px", fontSize: 12 } }, "Apply all ", changes.length)), undoable && /* @__PURE__ */ React.createElement(Banner, { kind: "success" }, schedUndo.auto ? "The coach updated your schedule" : "Schedule updated", ": ", schedUndo.keys.length, " change", schedUndo.keys.length === 1 ? "" : "s", schedUndo.skipped ? ` (${schedUndo.skipped} skipped: those sessions had changed)` : "", ".", " ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: undoSchedule }, "Undo")), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8, marginTop: 8 } }, changes.map((ch) => /* @__PURE__ */ React.createElement(CoachScheduleChange, { key: ch.key, ch, onApply: (list) => applyChanges(list, review.id), onDismiss: dismissChange })))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 10, fontSize: 12, color: dim, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: scheduleAuto, onChange: (e) => setScheduleAuto(e.target.checked) }), "Let the coach update my schedule automatically after each AI review (next 4 weeks only, races never; every change is kept in the schedule history below)"), suggestions.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "Suggested app settings"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, suggestions.map((s) => /* @__PURE__ */ React.createElement(CoachSuggestion, { key: coachSuggestionKey(s), s, current: currentOf(s), onApply: apply, onDismiss: dismiss })))), (review.findings || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What the coach sees"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.findings.map((f, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { display: "flex", gap: 8, fontSize: 12.5, alignItems: "baseline" } }, /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, background: COACH_SEVERITY[f.severity] || dim, flex: "none", transform: "translateY(-1px)" } }), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, f.title), f.detail ? /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \u2014 ", f.detail) : null)))))), /* @__PURE__ */ React.createElement("details", { style: { marginTop: 18 } }, /* @__PURE__ */ React.createElement("summary", { style: { cursor: "pointer", fontSize: 12.5, fontWeight: 600 } }, "Schedule history"), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10 } }, /* @__PURE__ */ React.createElement(ScheduleHistoryCard, { schedule, onRestored: onScheduleRestored }))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 16, lineHeight: 1.5 } }, "Live checks run on this server. ", /* @__PURE__ */ React.createElement("b", null, "Ask the coach"), " sends a summary of your training, heart rate, HRV / resting HR, food log, weight and race goals to the Anthropic API (billed to the connected key)", ((_g = ov == null ? void 0 : ov.agent) == null ? void 0 : _g.connected) ? `; model ${ov.agent.model}` : "", ". Coaching, not medical advice.")), goalEditor && /* @__PURE__ */ React.createElement(Modal, { title: `Goal for ${goalEditor.race.notes || "race"}`, icon: ICONS.trophy, iconColor: gold, onClose: () => setGoalEditor(null), maxWidth: 620 }, /* @__PURE__ */ React.createElement(RaceGoalFields, { form: goalEditor.form, setForm: (fn) => setGoalEditor((g) => ({ ...g, form: fn(g.form) })) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 14 } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-primary",

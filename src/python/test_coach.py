@@ -241,6 +241,117 @@ class Suggestions(unittest.TestCase):
         self.assertEqual((s["kind"], s["raceId"], s["current"], s["value"]), ("race", "race1", 1, 3))
 
 
+def day(n):
+    return (TODAY + dt.timedelta(days=n)).isoformat()
+
+
+def rec1_ref(store, n_from=0):
+    """The first upcoming occurrence of the fixture's recurring run."""
+    occ = next(o for o in coach.upcoming_occurrences(store["training-schedule"], TODAY) if o["ref"].startswith("rec1@")
+               and o["date"] >= day(n_from))
+    return occ
+
+
+class ScheduleChanges(unittest.TestCase):
+    def setUp(self):
+        self.store = make_store()
+        self.sched = self.store["training-schedule"]
+        self.occ = rec1_ref(self.store)
+
+    def v(self, ch):
+        return coach.validate_schedule_change(ch, self.sched, TODAY, "coach")
+
+    def test_refs_match_the_browser_key(self):
+        self.assertEqual(self.occ["ref"], f"rec1@{self.occ['date']}")
+        self.assertTrue(self.occ["recurring"])
+        races = [o for o in coach.upcoming_occurrences(self.sched, TODAY, 400) if o["ref"].startswith("race")]
+        self.assertEqual(races, [])
+
+    def test_modify(self):
+        c = self.v({"op": "modify", "ref": self.occ["ref"], "zone": 1, "durationMin": 43, "reason": "easy"})
+        self.assertEqual((c["before"]["minutes"], c["after"]["minutes"], c["after"]["zone"]), (60, 45, 1))
+        self.assertTrue(c["recurring"])
+        self.assertIsNone(self.v({"op": "modify", "ref": self.occ["ref"], "zone": 2, "durationMin": 60}))
+        self.assertIsNone(self.v({"op": "modify", "ref": self.occ["ref"], "activityType": "Rowing"}))
+        self.assertIsNone(self.v({"op": "modify", "ref": "nope@" + self.occ["date"], "zone": 1}))
+
+    def test_window_and_races(self):
+        past = (TODAY - dt.timedelta(days=2)).isoformat()
+        self.assertIsNone(self.v({"op": "add", "date": past, "activityType": "Run", "durationMin": 30}))
+        self.assertIsNone(self.v({"op": "add", "date": day(coach.SCHEDULE_HORIZON_DAYS + 1), "activityType": "Run",
+                                  "durationMin": 30}))
+        self.assertIsNone(self.v({"op": "move", "ref": self.occ["ref"], "toDate": self.occ["date"]}))
+        race_store = make_store()
+        race_store["training-schedule"][0]["raceDate"] = day(10)
+        self.assertIsNone(coach.validate_schedule_change(
+            {"op": "add", "date": day(10), "activityType": "Run", "durationMin": 30}, race_store["training-schedule"],
+            TODAY, "coach"))
+        mv = self.v({"op": "move", "ref": self.occ["ref"], "toDate": day(20), "reason": "spread"})
+        self.assertEqual((mv["toDate"], mv["after"]["date"], mv["before"]["date"]), (day(20), day(20), self.occ["date"]))
+        rm = self.v({"op": "remove", "ref": self.occ["ref"]})
+        self.assertIsNone(rm["after"])
+
+    def test_add_and_dedupe(self):
+        a = self.v({"op": "add", "date": day(3), "activityType": "Swim", "zone": 9, "durationMin": 2000})
+        self.assertEqual((a["after"]["zone"], a["after"]["minutes"]), (5, coach.SESSION_MAX))
+        self.assertIsNone(self.v({"op": "add", "date": day(3), "activityType": "Swim"}))
+        out, dropped = coach.clean_schedule_changes(
+            [{"op": "remove", "ref": self.occ["ref"]}, {"op": "modify", "ref": self.occ["ref"], "zone": 1},
+             {"op": "bogus"}], self.sched, TODAY, "coach")
+        self.assertEqual(([c["op"] for c in out], dropped), (["remove"], 2))
+        self.assertTrue(out[0]["key"].startswith("c"))
+
+    def test_back_off_softens_hard_sessions(self):
+        store = make_store(hrv_drop=15, rhr_rise=7, weight_drift_kg_per_day=-0.12)
+        store["training-schedule"].append({"id": "hard1", "kind": "single", "activityType": "Run", "zone": 4,
+                                           "durationMin": 60, "date": day(1)})
+        rv = coach.rules_review(digest_of(store), "balanced", store)
+        self.assertEqual(rv["verdict"]["status"], "back_off")
+        ch = next(c for c in rv["scheduleChanges"] if c["ref"] == f"hard1@{day(1)}")
+        self.assertEqual((ch["op"], ch["after"]["zone"], ch["after"]["minutes"]), ("modify", 2, 40))
+
+    def test_planned_ramp_is_trimmed(self):
+        store = make_store()
+        for i, n in enumerate((1, 2, 3)):
+            store["training-schedule"].append({"id": f"big{i}", "kind": "single", "activityType": "Ride", "zone": 2,
+                                               "durationMin": 300, "date": day(n)})
+        d = digest_of(store)
+        self.assertGreater(d["plan"]["plannedRampPct"], 15)
+        rv = coach.rules_review(d, "balanced", store)
+        trims = [c for c in rv["scheduleChanges"] if c["op"] == "modify" and c["ref"].startswith("big")]
+        self.assertTrue(trims)
+        self.assertTrue(all(c["after"]["minutes"] >= 0.7 * c["before"]["minutes"] - 5 for c in trims))
+
+    def test_missing_discipline_adds_a_session(self):
+        store = make_store()
+        store["intervals-cache"]["activities"] = [a for a in store["intervals-cache"]["activities"] if a["type"] != "Swim"]
+        rv = coach.rules_review(digest_of(store), "balanced", store)
+        adds = [c for c in rv["scheduleChanges"] if c["op"] == "add"]
+        self.assertEqual([c["after"]["sport"] for c in adds], ["Swim"])
+        self.assertTrue(day(1) <= adds[0]["date"] <= day(7))
+
+    def test_agent_changes_validated(self):
+        d = digest_of(self.store)
+        rules = coach.rules_review(d, "balanced", self.store)
+        sub = copy.deepcopy(SUBMISSION)
+        sub["scheduleChanges"] = [{"op": "modify", "ref": self.occ["ref"], "zone": 1, "reason": "easier"},
+                                  {"op": "remove", "ref": "race1@" + day(70), "reason": "no"},
+                                  {"op": "add", "date": day(2), "activityType": "Ride", "zone": 2, "durationMin": 90,
+                                   "reason": "aerobic"}]
+        rv = coach.run_agent(d, rules, self.store, "balanced", "k",
+                             send=FakeClaude([resp([tool_use("t", "submit_review", sub)])]))
+        self.assertEqual([c["op"] for c in rv["scheduleChanges"]], ["modify", "add"])
+        self.assertEqual(rv["droppedScheduleChanges"], 1)
+        self.assertTrue(all(c["source"] == "coach" for c in rv["scheduleChanges"]))
+
+    def test_mark_applied(self):
+        st = {}
+        coach.mark_applied(st, ["ca", "cb", 3], "r1")
+        self.assertEqual(sorted(st[coach.APPLIED_KEY]), ["ca", "cb"])
+        coach.mark_applied(st, ["ca"], undo=True)
+        self.assertEqual(sorted(st[coach.APPLIED_KEY]), ["cb"])
+
+
 class FakeClaude:
     """Scripted Messages API: each call pops the next response. Records
     request bodies."""

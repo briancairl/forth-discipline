@@ -38,6 +38,7 @@ index.html    Served as-is from the project root
 | `src/python/race_training.py` | Race Training Mode models (stdlib only; replaced `ironman_calibrate.py`): per activity type × heart-rate zone session-cost fit, NEAT/EPOC energy-balance fit, accuracy gates, empirical intake-vs-load relation, whole-plan projection. CLI + imported by `server.py`. |
 | `src/python/test_*.py` | Unit tests (synthetic fixtures only): `python3 -m unittest discover -s src/python -p 'test_*.py'`. |
 | `src/python/coach.py` | The Coach tab: data digest, rule-based checks, race-goal feasibility, settings suggestions, and the optional Claude tool-use loop (raw HTTP). CLI (rules only) + imported by `server.py`. See Coach below. Tests: `test_coach.py` (fake Claude), `test_coach_api.py` (real Handler). |
+| `src/python/schedule_history.py` | Version history of `training-schedule` (every write, by whom, restorable), in `secrets/schedule_history.json`. See Schedule history below. Tests: `test_schedule_history.py`. |
 | `src/python/calendar_export.py` | Calendar export logic (stdlib, no I/O): schedule → events, `.ics` text, Google event bodies and the replace diff. |
 | `src/python/google_calendar.py` | Google Calendar API client + OAuth helpers used by `server.py`. |
 | `src/python/auth.py` | The app's own sign-in: one account (hashed password), cookie sessions, setup code, rate limiting. See Auth below. Tests: `test_auth.py` (unit + the real Handler on a throwaway data dir). |
@@ -49,6 +50,7 @@ index.html    Served as-is from the project root
 Data files server.py creates/manages at runtime (gitignore-worthy, contain personal data and
 secrets — never share these):
 `secrets/app_store.json` (main data store), `secrets/connections.json` (connected-app credentials),
+`secrets/schedule_history.json` (training-schedule versions),
 `caches/strava_cache.json`, `caches/intervals_cache.json`, `configs/tailscale.crt` / `configs/tailscale.key`.
 
 All of those (plus `configs/config.json` and `configs/schedule_sources/`) live under
@@ -791,6 +793,23 @@ stance). Two layers over one digest (`build_digest`):
   slider's range and step, dropped if unchanged. The goal itself (maintain/build/lose) is never suggested as a
   setting. Applied only by clicking Apply (goal rates via `recordGoalHistory`); Dismiss is per browser
   (`localStorage` `coach-dismissed`).
+- **Schedule changes** (`scheduleChanges` on a review): concrete edits to planned sessions from today through
+  `SCHEDULE_HORIZON_DAYS` (28): `modify` (duration / zone / sport / notes), `move`, `remove`, `add`. A session is
+  named by `ref` = `<entry id>@<date>` (the browser's `plannedOccurrence` key; in the digest's `plan.next14d` and
+  `get_planned_sessions`). Rules propose some (back off → next 3 days' Z4+ sessions become Z2, 30% shorter; the
+  coming week ramping past the stance's limit → the longest sessions trimmed, ≤ 30% each; a target-race
+  discipline missing for 3 weeks in build/peak → one 45-min Z2 session on the coming week's lightest day); Claude
+  proposes its own. Both go through `validate_schedule_change` (window, the session must exist, never a race or
+  onto a race day, durations 10–600 min in 5-min steps, zone 1–5, a real change; one change per session, at most
+  12), which stores the session `before` and `after`. The browser applies them with the Designer's helpers
+  (`applyCoachScheduleChange`: a recurring date is split out as a single, plan singles are detached) only if the
+  session still matches `before`; Apply / Apply all / Dismiss (`coach-dismissed`) and one-level Undo while the
+  schedule is still what the apply left. Coach writes are tagged `source=coach` in the schedule history (below),
+  so the plan before them can always be restored. **Auto mode** (`profile.coachScheduleMode: "auto"`, checkbox on the tab,
+  `coachScheduleAutoSince`): a new AI review made after it was switched on is applied as it arrives, once per
+  review per browser, with the same Undo. Applied keys go to `coach-schedule-applied`
+  (`POST /api/coach/schedule-applied {keys, reviewId[, undo]}`), so no device applies or offers them again. Day
+  limits (`designerDayLimits`) are not enforced on coach changes.
 - **Race goals**: on the race entry (`goalTime` "H:MM:SS", `goalPriority` A/B/C, `goalNotes`, optional
   `raceDistanceKm` for names that don't say the distance), set from the coach's question, "Set goal" on a race
   row, or the race editor (`RaceGoalFields`; `scheduleEntryFromForm` carries them). `race_profile` reads the
@@ -799,12 +818,28 @@ stance). Two layers over one digest (`build_digest`):
   speed, swim pace, a run fade and transitions for triathlon), leaning slow because training isn't all-out.
   Feasibility = the goal's gap to that estimate vs per-stance bands. Claude's own judgement replaces it, except
   that it can't call a race with a goal "no_goal" (or the reverse).
-- **Storage / endpoints**: `coach-reviews` (newest first, max 20), `coach-answers` (max 50). `GET /api/coach[?stance=]`
+- **Storage / endpoints**: `coach-reviews` (newest first, max 20), `coach-answers` (max 50), `coach-schedule-applied` (max 300). `GET /api/coach[?stance=]`
   (tab state + live rule review), `POST /api/coach/review` `{stance, ai, targets, tzOffsetMin}` → background
   thread (`_coach_job`, the tab polls), `GET /api/coach/review?id=`, `POST /api/coach/answer[/delete]`.
 - **Strava distance/power**: new fetches keep `STRAVA_PERF_FIELDS` (distance, average_speed, elevation,
   watts) from the summary; older cache entries are backfilled at each review through the same list-based path
   as heart rate (`backfill_strava_heart_rate(fields=…)`).
+
+## Schedule history (`schedule_history.py`)
+
+Every write of `training-schedule` becomes a version (the whole schedule after the write) in
+`secrets/schedule_history.json`, its own file because snapshots would bloat the store every request reads.
+Sources: `manual` (`POST /api/store?key=training-schedule`, the default), `coach` (the same write with
+`&source=coach&note=…`, sent by the Coach tab's `saveSchedule(next, {source, note})`), `plan import` (the
+schedule_sources poll and `/api/schedule/import`), `restore`, and `existing` (the schedule as it was when the
+history began, recorded with the first write). Manual writes within 10 min of a manual version collapse into it
+(`edits` counts them), so Designer clicks don't flood it. The version just before a coach write is **pinned**
+("your plan before the coach's changes"); the 100-version trim keeps up to 10 pinned ones.
+`GET /api/schedule/history` (newest first, no schedules; the newest is `current`), `GET
+/api/schedule/history/version?id=`, `POST /api/schedule/history/restore {id}` (writes it back, recorded as a
+`restore` version, calendar auto-sync kicked). UI: `ScheduleHistoryCard` in the Coach tab ("Schedule history",
+with "Revert to it" for the pinned pre-coach plan) and the Schedule tab's History button. Writes that bypass
+these paths (none today) wouldn't be recorded: route any new schedule write through `record_schedule_write`.
 
 ## Server concurrency (fixed after a real corruption incident — don't regress this)
 

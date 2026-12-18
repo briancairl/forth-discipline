@@ -79,6 +79,14 @@ Coach (the Coach tab, coach.py): rule-based checks of load, recovery
     POST /api/coach/review              {stance, ai, targets, tzOffsetMin}:
                                         run a review in the background
     POST /api/coach/answer[/delete]     answers to the coach's questions
+    POST /api/coach/schedule-applied    {keys, reviewId[, undo]}: schedule
+                                        changes the browser applied (or undid)
+  Schedule history (schedule_history.py): every training-schedule write
+  (yours, the coach's, plan imports, restores) as a restorable version in
+  secrets/schedule_history.json.
+    GET  /api/schedule/history          versions, newest first
+    GET  /api/schedule/history/version?id=
+    POST /api/schedule/history/restore  {id}
 
 Expenditure audit (Setup -> Model tuning -> "Estimate from my data"):
   expenditure_audit.py measures non-exercise expenditure (BMR + NEAT + EPOC +
@@ -180,6 +188,7 @@ import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import schedule_history
 import schedule_sync
 import race_training
 import intervals_fitness
@@ -224,6 +233,9 @@ CACHE_PATH = os.path.join(CACHES_DIR, "strava_cache.json")
 INTERVALS_CACHE_PATH = os.path.join(CACHES_DIR, "intervals_cache.json")
 STORE_PATH = os.path.join(SECRETS_DIR, "app_store.json")
 GOOGLE_TOKENS_PATH = os.path.join(SECRETS_DIR, "google_tokens.json")
+# Version history of training-schedule (schedule_history.py): every write, by
+# whom, restorable. Own file: whole-schedule snapshots would bloat the store.
+SCHEDULE_HISTORY = schedule_history.ScheduleHistory(os.path.join(SECRETS_DIR, "schedule_history.json"))
 SCHEDULE_SOURCES_DIR = os.path.join(DATA_CONFIGS_DIR, "schedule_sources")
 TLS_CERT_PATH = os.path.join(DATA_CONFIGS_DIR, "tailscale.crt")
 TLS_KEY_PATH = os.path.join(DATA_CONFIGS_DIR, "tailscale.key")
@@ -353,6 +365,15 @@ def update_store(mutate_fn):
         result = mutate_fn(store)
         save_json(STORE_PATH, result if result is not None else store)
         return result if result is not None else store
+
+
+def record_schedule_write(before, after, source, note=None):
+    """Adds a training-schedule write to its version history; a failure here
+    must never fail the write itself."""
+    try:
+        SCHEDULE_HISTORY.record(before, after, source, note)
+    except Exception as e:
+        print(f"[schedule-history] couldn't record a version: {e}")
 
 
 def get_bind_address():
@@ -873,7 +894,10 @@ def schedule_sources_sync_loop(poll_seconds=30):
                 continue
 
             try:
+                before_box = []
+
                 def mutate(s, plan=plan, tag=source_tag, h=new_hash):
+                    before_box.append(s.get("training-schedule") or [])
                     new_schedule, lines = schedule_sync.sync_source_into_store(s, plan, tag)
                     s["training-schedule"] = new_schedule
                     hashes = s.setdefault("schedule-source-hashes", {})
@@ -881,7 +905,9 @@ def schedule_sources_sync_loop(poll_seconds=30):
                     for line in lines:
                         print(f"[schedule-sync] {line}")
                     return s
-                update_store(mutate)
+                synced = update_store(mutate)
+                record_schedule_write(before_box[0], synced.get("training-schedule") or [], "plan import",
+                                      f"Plan file {source_tag}")
                 schedule_gcal_autosync("plan file changed")
             except Exception as e:
                 # A syntactically-valid-JSON-but-wrong-shape file (missing keys
@@ -1209,6 +1235,8 @@ def coach_overview(stance=None):
                      "stance": r.get("stance"), "status": (r.get("verdict") or {}).get("status")} for r in reviews],
         "live": live, "liveError": live_error,
         "answers": [a for a in (snapshot.get(coach.ANSWERS_KEY) or []) if isinstance(a, dict)][-20:],
+        "scheduleApplied": sorted((snapshot.get(coach.APPLIED_KEY) or {}).keys()),
+        "scheduleHorizonDays": coach.SCHEDULE_HORIZON_DAYS,
     }
 
 
@@ -2047,6 +2075,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": f"audit failed: {e}"}, 500)
             return self._send_json(result)
 
+        # Schedule version history (schedule_history.py): the list (newest
+        # first, without schedules), and one version with its schedule.
+        if path == "/api/schedule/history":
+            return self._send_json({"versions": SCHEDULE_HISTORY.list()})
+        if path == "/api/schedule/history/version":
+            v = SCHEDULE_HISTORY.get(qs.get("id", [None])[0])
+            return self._send_json(v) if v else self._send_json({"error": "no such version"}, 404)
+
         # Coach (the Coach tab): GET /api/coach is the tab's state;
         # GET /api/coach/review?id= one saved review.
         if path == "/api/coach":
@@ -2316,11 +2352,18 @@ class Handler(BaseHTTPRequestHandler):
             except json.JSONDecodeError:
                 return self._send_json({"error": "invalid JSON body"}, 400)
 
+            before_box = []
+
             def mutate(s):
+                before_box.append(s.get(key))
                 s[key] = value
                 return s
             update_store(mutate)
             if key == "training-schedule":
+                # ?source=coach&note=… when the Coach tab applies changes; else the athlete's own edit.
+                src = qs.get("source", ["manual"])[0]
+                record_schedule_write(before_box[0] or [], value, src if src in ("manual", "coach") else "manual",
+                                      (qs.get("note", [None])[0] or None))
                 schedule_gcal_autosync()
             return self._send_json({"ok": True, "key": key})
 
@@ -2603,8 +2646,10 @@ class Handler(BaseHTTPRequestHandler):
             new_hash = schedule_sync.file_sha256(dest_path)
 
             summary = []
+            before_box = []
             try:
                 def mutate(s):
+                    before_box.append(s.get("training-schedule") or [])
                     new_schedule, lines = schedule_sync.sync_source_into_store(s, data, source_tag)
                     s["training-schedule"] = new_schedule
                     hashes = s.setdefault("schedule-source-hashes", {})
@@ -2623,6 +2668,8 @@ class Handler(BaseHTTPRequestHandler):
 
             for line in summary:
                 print(f"[schedule-import] {line}")
+            record_schedule_write(before_box[0], result.get("training-schedule") or [], "plan import",
+                                  f"Imported {safe_name}")
             schedule_gcal_autosync("plan imported")
             return self._send_json({
                 "ok": True,
@@ -2752,6 +2799,47 @@ class Handler(BaseHTTPRequestHandler):
             if not start_coach_review(stance, bool(body.get("ai")), targets[-COACH_MAX_TARGET_DAYS:]):
                 return self._send_json({"error": "a review is already running", "job": coach_job_status()}, 409)
             return self._send_json({"ok": True, "job": coach_job_status()}, 202)
+
+        # Puts a version from the schedule history back as the live schedule
+        # (recorded as a "restore" version itself, so it can be undone the
+        # same way). Body {id}. Returns the schedule for the browser to show.
+        if path == "/api/schedule/history/restore":
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            v = SCHEDULE_HISTORY.get((body or {}).get("id") if isinstance(body, dict) else None)
+            if not v:
+                return self._send_json({"error": "no such version"}, 404)
+            before_box = []
+
+            def put_back(st, sched=v["schedule"]):
+                before_box.append(st.get("training-schedule") or [])
+                st["training-schedule"] = sched
+                return st
+            update_store(put_back)
+            when = datetime.fromtimestamp(v["at"]).strftime("%Y-%m-%d %H:%M")
+            whose = {"manual": "your", "coach": "the coach's", "plan import": "the imported",
+                     "restore": "a restored", "existing": "the original"}.get(v.get("source"), "a")
+            record_schedule_write(before_box[0], v["schedule"], "restore",
+                                  f"Restored {whose} version from {when}")
+            schedule_gcal_autosync("schedule restored")
+            return self._send_json({"ok": True, "schedule": v["schedule"]})
+
+        # Schedule changes the browser applied from a review (it edits the
+        # training-schedule itself, like the Designer): {keys, reviewId}, or
+        # {keys, undo: true} after an Undo. Keeps every device from applying
+        # or offering them again.
+        if path == "/api/coach/schedule-applied":
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
+                return self._send_json({"error": "expected {keys: [...]}"}, 400)
+            keys = [k for k in body["keys"] if isinstance(k, str)][:100]
+            store = update_store(lambda st: coach.mark_applied(st, keys, body.get("reviewId"), bool(body.get("undo"))))
+            return self._send_json({"ok": True, "scheduleApplied": sorted((store.get(coach.APPLIED_KEY) or {}).keys())})
 
         # Answers to the coach's questions: {question, answer, raceId?}, and
         # /api/coach/answer/delete {id}.

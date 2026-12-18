@@ -640,14 +640,25 @@ def _intensity(sessions, today, days=28):
             "minutesWithoutHr": round(unknown)}
 
 
+def _zone(z, default=2):
+    try:
+        return min(5, max(1, int(z)))
+    except (TypeError, ValueError):
+        return default
+
+
 def _planned(schedule, day_s):
+    """The planned (non-race) sessions on one date. `ref` is
+    "<entry id>@<date>", the same key the browser's plannedOccurrence uses,
+    so a schedule change can name one occurrence of a recurring series."""
     out = []
     for e in rt.scheduled_sessions_for_date(schedule, day_s):
         mins = fnum(e.get("durationMin"), 0) or 0
         if mins > 0:
-            out.append({"date": day_s, "sport": rt.map_activity_type(e.get("activityType")) or "Other",
-                        "zone": e.get("zone"), "minutes": round(mins), "notes": e.get("notes") or "",
-                        "key": bool(e.get("key"))})
+            out.append({"ref": f"{e.get('id')}@{day_s}", "date": day_s,
+                        "sport": rt.map_activity_type(e.get("activityType")) or "Other",
+                        "zone": _zone(e.get("zone")), "minutes": round(mins), "notes": e.get("notes") or "",
+                        "key": bool(e.get("key")), "recurring": e.get("kind") != "single"})
     return out
 
 
@@ -850,6 +861,7 @@ def build_digest(store, today=None, fitness_by_date=None, targets=None, answers=
         },
         # Not shown to Claude up front (it asks via tools); kept for the tools.
         "_sessions": sessions, "_rows": rows, "_schedule": schedule,
+        "_upcoming": upcoming_occurrences(schedule, today),
     }
 
 
@@ -933,6 +945,173 @@ def validate_suggestion(s, store, source):
     return {**target, "label": spec["label"], "unit": spec.get("unit", ""), "step": spec.get("step"),
             "current": cur, "value": value,
             "reason": reason[:600], "source": source, "goalHistory": bool(spec.get("goalHistory"))}
+
+
+# ----------------------------------------------------------- schedule changes
+# The coach may propose changes to the planned sessions of the next
+# SCHEDULE_HORIZON_DAYS days: modify (duration / zone / sport / notes), move,
+# remove, add. Every proposal, from the rules or from Claude, is checked here
+# against the live schedule; the browser applies them (one by one, all at
+# once, or automatically when the athlete opted in) with the Designer's own
+# helpers, and records what it applied (`coach-schedule-applied`). Races are
+# never touched.
+SCHEDULE_HORIZON_DAYS = 28
+SCHEDULE_OPS = ("modify", "move", "remove", "add")
+MAX_SCHEDULE_CHANGES = 12
+SESSION_MIN, SESSION_MAX = 10, 600
+
+
+def upcoming_occurrences(schedule, today, days=SCHEDULE_HORIZON_DAYS):
+    out = []
+    for i in range(days + 1):
+        out.extend(_planned(schedule, d2s(today + dt.timedelta(days=i))))
+    return out
+
+
+def _race_dates(schedule):
+    return {e.get("raceDate") for e in schedule if isinstance(e, dict) and e.get("kind") == "race"}
+
+
+def _session_view(sport, zone, minutes, notes, date):
+    return {"date": date, "sport": sport, "zone": zone, "minutes": minutes, "notes": notes}
+
+
+def validate_schedule_change(ch, schedule, today, source):
+    """A proposed schedule change checked against the live schedule, with
+    the session as it is (`before`) and as it would be (`after`), or None
+    when it doesn't apply: unknown op or session, outside today ..
+    today + SCHEDULE_HORIZON_DAYS, onto a race day, unreadable values, or no
+    actual change."""
+    if not isinstance(ch, dict) or ch.get("op") not in SCHEDULE_OPS:
+        return None
+    op = ch["op"]
+    lo, hi = d2s(today), d2s(today + dt.timedelta(days=SCHEDULE_HORIZON_DAYS))
+    races = _race_dates(schedule)
+    reason = str(ch.get("reason") or "").strip()[:600]
+
+    def in_window(d):
+        return isinstance(d, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) and lo <= d <= hi
+
+    def minutes(v):
+        m = fnum(v)
+        if m is None or isinstance(v, bool):
+            return None
+        return int(min(SESSION_MAX, max(SESSION_MIN, round(m / 5) * 5)))
+
+    if op == "add":
+        date = ch.get("date")
+        sport = ch.get("activityType")
+        mins = minutes(ch.get("durationMin"))
+        if not in_window(date) or date in races or sport not in SPORTS or mins is None:
+            return None
+        after = _session_view(sport, _zone(ch.get("zone")), mins, str(ch.get("notes") or "").strip()[:200], date)
+        out = {"op": op, "date": date, "before": None, "after": after}
+    else:
+        ref = str(ch.get("ref") or "")
+        date = ref.rsplit("@", 1)[-1] if "@" in ref else None
+        if not in_window(date):
+            return None
+        occ = next((o for o in _planned(schedule, date) if o["ref"] == ref), None)
+        if not occ:
+            return None
+        before = _session_view(occ["sport"], occ["zone"], occ["minutes"], occ["notes"], date)
+        if op == "remove":
+            after = None
+        elif op == "move":
+            to = ch.get("toDate")
+            if not in_window(to) or to == date or to in races:
+                return None
+            after = {**before, "date": to}
+        else:
+            after = dict(before)
+            if ch.get("durationMin") is not None:
+                m = minutes(ch.get("durationMin"))
+                if m is None:
+                    return None
+                after["minutes"] = m
+            if ch.get("zone") is not None:
+                after["zone"] = _zone(ch.get("zone"), before["zone"])
+            if ch.get("activityType") is not None:
+                if ch["activityType"] not in SPORTS:
+                    return None
+                after["sport"] = ch["activityType"]
+            if ch.get("notes") is not None:
+                after["notes"] = str(ch.get("notes")).strip()[:200]
+            if after == before:
+                return None
+        out = {"op": op, "ref": ref, "date": date, "before": before, "after": after,
+               "recurring": occ["recurring"], "keySession": occ["key"]}
+        if op == "move":
+            out["toDate"] = after["date"]
+    out["reason"] = reason
+    out["source"] = source
+    out["key"] = "c" + hashlib.sha1(json.dumps([op, out.get("ref"), out["date"], out["after"]],
+                                               sort_keys=True).encode()).hexdigest()[:12]
+    return out
+
+
+def clean_schedule_changes(changes, schedule, today, source):
+    """Validated changes, at most one per session (the first wins), capped."""
+    out, seen = [], set()
+    dropped = 0
+    for ch in changes or []:
+        v = validate_schedule_change(ch, schedule, today, source)
+        if not v or (v.get("ref") and v["ref"] in seen) or v["key"] in {x["key"] for x in out}:
+            dropped += 1
+            continue
+        if v.get("ref"):
+            seen.add(v["ref"])
+        out.append(v)
+    return out[:MAX_SCHEDULE_CHANGES], dropped + max(0, len(out) - MAX_SCHEDULE_CHANGES)
+
+
+def rule_schedule_changes(d, stance, findings, status):
+    """Schedule proposals from the rule checks:
+    - back off: the hard (Z4+) sessions of the next 3 days become Z2, 30% shorter;
+    - the next 7 days ramp past the stance's limit: the longest sessions are
+      trimmed (each by at most 30%) back to recent volume + the limit;
+    - a discipline of the target race missing for 3 weeks (build/peak): one
+      45-min Z2 session of it on the lightest day of the coming week."""
+    P = STANCE_PARAMS[stance]
+    today = s2d(d["today"])
+    upcoming = d["_upcoming"]
+    out = []
+    if status == "back_off":
+        soon = d2s(today + dt.timedelta(days=2))
+        for o in upcoming:
+            if o["date"] <= soon and o["zone"] >= 4:
+                out.append({"op": "modify", "ref": o["ref"], "zone": 2, "durationMin": o["minutes"] * 0.7,
+                            "reason": "Recovery signals say back off: keep the session, take the intensity out."})
+    pl = d["plan"]
+    if pl["plannedRampPct"] is not None and pl["plannedRampPct"] > P["plan_ramp_watch_pct"] \
+            and d.get("phase") not in ("taper", "race_week") and status != "back_off":
+        target = pl["recentWeeklyMin"] * (1 + P["plan_ramp_watch_pct"] / 100.0)
+        excess = pl["next7dPlannedMin"] - target
+        week_end = d2s(today + dt.timedelta(days=6))
+        for o in sorted((o for o in upcoming if o["date"] <= week_end and o["minutes"] >= 45),
+                        key=lambda o: -o["minutes"]):
+            if excess <= 0:
+                break
+            cut = min(excess, o["minutes"] * 0.3)
+            if cut < 5:
+                continue
+            excess -= cut
+            out.append({"op": "modify", "ref": o["ref"], "durationMin": o["minutes"] - cut,
+                        "reason": f"Brings the coming week back within a {P['plan_ramp_watch_pct']}% ramp "
+                                  f"over your recent ~{round(pl['recentWeeklyMin'] / 60, 1)} h/week."})
+    target = next((r for r in d["races"] if r["id"] == d.get("targetRaceId")), None)
+    if target and target["phase"] in ("build", "peak"):
+        for sport in [f["sport"] for f in findings if f["area"] == "specificity" and f.get("sport")]:
+            days = [d2s(today + dt.timedelta(days=i)) for i in range(1, 8)]
+            days = [x for x in days if x not in _race_dates(d["_schedule"])]
+            if not days:
+                continue
+            load = {x: sum(o["minutes"] for o in upcoming if o["date"] == x) for x in days}
+            day = min(days, key=lambda x: (load[x], x))
+            out.append({"op": "add", "date": day, "activityType": sport, "zone": 2, "durationMin": 45,
+                        "notes": f"Easy {sport.lower()} (coach)",
+                        "reason": f"{target['name']} includes {sport.lower()}ing and there's been none in 3 weeks."})
+    return out
 
 
 # --------------------------------------------------------------- rule checks
@@ -1137,8 +1316,8 @@ def rule_findings(d, stance):
             recent_sports = {sp for wk in d["weeks"][-3:] for sp in wk["hoursBySport"]}
             for sp in r["sports"]:
                 if sp not in recent_sports:
-                    F.append(_finding("specificity", "warn", f"No {sp.lower()} training in 3 weeks",
-                                      f"{r['name']} includes {sp.lower()}ing."))
+                    F.append({**_finding("specificity", "warn", f"No {sp.lower()} training in 3 weeks",
+                                         f"{r['name']} includes {sp.lower()}ing."), "sport": sp})
         if is_target and r["phase"] in ("taper", "race_week") and len(d["weeks"]) >= 5:
             last_full = d["weeks"][-2]["hours"]
             prior = _mean([wk["hours"] for wk in d["weeks"][-6:-2]]) or 0
@@ -1236,6 +1415,8 @@ def rules_review(digest, stance=DEFAULT_STANCE, store=None):
     findings, sugg, goals = rule_findings(digest, stance)
     status, headline = _verdict(findings, stance, digest)
     store = store or {}
+    changes, _ = clean_schedule_changes(rule_schedule_changes(digest, stance, findings, status),
+                                        digest["_schedule"], s2d(digest["today"]), "rules")
     suggestions = [v for v in (validate_suggestion(s, store, "rules") for s in sugg) if v]
     order = {"warn": 0, "watch": 1, "info": 2, "good": 3}
     findings.sort(key=lambda f: order[f["severity"]])
@@ -1251,7 +1432,7 @@ def rules_review(digest, stance=DEFAULT_STANCE, store=None):
             "verdict": {"status": status, "headline": headline},
             "summary": _summary_text(digest, findings, status),
             "raceOutlook": outlook, "findings": findings, "recommendations": recs,
-            "settingSuggestions": suggestions, "questions": _questions(digest),
+            "settingSuggestions": suggestions, "scheduleChanges": changes, "questions": _questions(digest),
             "metrics": _metrics(digest)}
 
 
@@ -1348,6 +1529,13 @@ App settings you may suggest changing (settingSuggestions; the athlete applies e
 - carbLoadDays for a race (0-4, pass raceId): days of carb loading before a race of 90+ min.
 Suggest a setting change only with a reason grounded in the data; fueling settings matter most. Don't change the goal itself (maintain/build/lose): recommend it in words if needed.
 
+Schedule changes (scheduleChanges): concrete edits to planned sessions from today through the next 28 days, which the athlete applies with one click (or which apply automatically if they opted in, with an undo). Each names a session by its `ref` from plan.next14d or get_planned_sessions:
+- {"op": "modify", "ref", and any of "durationMin", "zone", "activityType", "notes"}: change that one session (one date of a recurring series changes only that date).
+- {"op": "move", "ref", "toDate"}: move it to another date.
+- {"op": "remove", "ref"}: drop it.
+- {"op": "add", "date", "activityType", "zone", "durationMin", "notes"}: a new single session.
+Races can't be changed. Propose changes only where they follow from your review (backing off, fixing a ramp, adding specificity, a taper, a missing discipline, moving hard days apart), keep them few and specific, and give each a reason. Respect what the athlete's plan is built around (key sessions, the weekly rhythm) unless that is the problem. The rule findings include the rules' own proposals; keep, change or drop them. An empty list is fine.
+
 You are not a doctor. If the data suggests illness, injury or RED-S, say so plainly and recommend seeing a professional.
 
 When you're done, call submit_review exactly once with the full review. Don't write the review as plain text."""
@@ -1383,8 +1571,9 @@ def _tool_defs():
              "to": {"type": "string", "description": "YYYY-MM-DD"}},
              "required": ["metrics", "from", "to"]}},
         {"name": "get_planned_sessions",
-         "description": "Planned sessions from the athlete's schedule between two dates (sport, zone, minutes, notes, "
-                        "key-session flag). Call to judge the coming weeks of the plan.",
+         "description": "Planned sessions from the athlete's schedule between two dates (ref, sport, zone, minutes, "
+                        "notes, key-session flag, whether it's one date of a recurring series). Call to judge the "
+                        "coming weeks of the plan, and before proposing schedule changes past the 14 days in the digest.",
          "input_schema": {"type": "object", "properties": {
              "from": {"type": "string"}, "to": {"type": "string"}}, "required": ["from", "to"]}},
         {"name": "submit_review",
@@ -1415,13 +1604,24 @@ def _tool_defs():
                  "raceId": {"type": "string", "description": "Only for carbLoadDays."},
                  "value": {"type": ["number", "string", "boolean"]},
                  "reason": {"type": "string"}}, "required": ["key", "value", "reason"]}},
+             "scheduleChanges": {"type": "array", "description": "Changes to planned sessions in the next 28 days.",
+                                 "items": {"type": "object", "properties": {
+                 "op": {"type": "string", "enum": list(SCHEDULE_OPS)},
+                 "ref": {"type": "string", "description": "The session's ref (modify / move / remove)."},
+                 "date": {"type": "string", "description": "YYYY-MM-DD (add only)."},
+                 "toDate": {"type": "string", "description": "YYYY-MM-DD (move only)."},
+                 "activityType": {"type": "string", "enum": list(SPORTS)},
+                 "zone": {"type": "integer", "minimum": 1, "maximum": 5},
+                 "durationMin": {"type": "integer", "minimum": SESSION_MIN, "maximum": SESSION_MAX},
+                 "notes": {"type": "string"},
+                 "reason": {"type": "string"}}, "required": ["op", "reason"]}},
              "questions": {"type": "array", "items": {"type": "object", "properties": {
                  "question": {"type": "string"}, "why": {"type": "string"},
                  "raceId": {"type": "string", "description": "Set when asking for a race's goal time."},
                  "kind": {"type": "string", "enum": ["goal_time", "text"]}},
                  "required": ["question", "why", "kind"]}}},
              "required": ["verdict", "summary", "raceOutlook", "findings", "recommendations", "settingSuggestions",
-                          "questions"]}},
+                          "scheduleChanges", "questions"]}},
     ]
 
 
@@ -1495,6 +1695,7 @@ def _user_message(digest, rules, stance):
             "<digest>\n" + json.dumps(public_digest(digest), separators=(",", ":"), default=str) + "\n</digest>\n\n"
             "<rule_findings>\n" + json.dumps({"verdict": rules["verdict"], "findings": rules["findings"],
                                               "settingSuggestions": rules["settingSuggestions"],
+                                              "scheduleChanges": rules.get("scheduleChanges", []),
                                               "goalChecks": rules["raceOutlook"]},
                                              separators=(",", ":"), default=str) + "\n</rule_findings>\n\n"
             "Review this athlete now, then call submit_review.")
@@ -1510,7 +1711,7 @@ def _validate_submission(inp):
         return "verdict.status must be one of " + ", ".join(VERDICTS) + " and verdict.headline a string"
     if not isinstance(inp.get("summary"), str):
         return "summary must be a string"
-    for k in ("raceOutlook", "findings", "recommendations", "settingSuggestions", "questions"):
+    for k in ("raceOutlook", "findings", "recommendations", "settingSuggestions", "scheduleChanges", "questions"):
         if not isinstance(inp.get(k, []), list):
             return f"{k} must be an array"
     return None
@@ -1557,6 +1758,8 @@ def finish_agent_review(inp, digest, rules, store, stance, meta):
         if str(o["raceId"]) not in seen:
             outlook.append(o)
     outlook.sort(key=lambda o: o["date"])
+    changes, dropped_changes = clean_schedule_changes(inp.get("scheduleChanges"), digest["_schedule"],
+                                                      s2d(digest["today"]), "coach")
     sugg, dropped = [], 0
     for s in inp.get("settingSuggestions") or []:
         v = validate_suggestion(s, store, "coach")
@@ -1590,7 +1793,8 @@ def finish_agent_review(inp, digest, rules, store, stance, meta):
             "verdict": {"status": inp["verdict"]["status"], "headline": inp["verdict"]["headline"].strip()[:300]},
             "summary": inp["summary"].strip()[:4000],
             "raceOutlook": outlook, "findings": findings, "recommendations": recs,
-            "settingSuggestions": sugg, "droppedSuggestions": dropped, "questions": questions,
+            "settingSuggestions": sugg, "droppedSuggestions": dropped,
+            "scheduleChanges": changes, "droppedScheduleChanges": dropped_changes, "questions": questions,
             "metrics": rules["metrics"], "rulesVerdict": rules["verdict"]}
 
 
@@ -1677,6 +1881,8 @@ def run_agent(digest, rules, store, stance, api_key, send=None, model=DEFAULT_MO
 
 REVIEWS_KEY = "coach-reviews"
 ANSWERS_KEY = "coach-answers"
+APPLIED_KEY = "coach-schedule-applied"   # {change key: {"at", "reviewId"}}
+MAX_APPLIED = 300
 
 
 def add_review(store, review):
@@ -1697,6 +1903,24 @@ def clean_answer(body):
     return {"id": f"a{int(time.time() * 1000)}", "question": q[:500], "answer": a[:2000],
             "raceId": body.get("raceId") or None,
             "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+
+
+def mark_applied(store, keys, review_id=None, undo=False):
+    """Records (or, with undo, forgets) schedule changes the browser applied,
+    so no device applies or offers them again."""
+    applied = store.get(APPLIED_KEY) if isinstance(store.get(APPLIED_KEY), dict) else {}
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    for k in keys or []:
+        if not isinstance(k, str) or not k:
+            continue
+        if undo:
+            applied.pop(k, None)
+        else:
+            applied[k] = {"at": now, "reviewId": review_id}
+    if len(applied) > MAX_APPLIED:
+        applied = dict(sorted(applied.items(), key=lambda kv: kv[1].get("at") or "")[-MAX_APPLIED:])
+    store[APPLIED_KEY] = applied
+    return store
 
 
 def add_answer(store, ans):
