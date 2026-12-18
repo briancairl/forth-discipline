@@ -37,10 +37,11 @@ index.html    Served as-is from the project root
 | `src/python/expenditure_audit.py` | Measures non-exercise expenditure from intake + weight trend and suggests NEAT settings (Model tuning). CLI + imported by `server.py`. |
 | `src/python/race_training.py` | Race Training Mode models (stdlib only; replaced `ironman_calibrate.py`): per activity type × heart-rate zone session-cost fit, NEAT/EPOC energy-balance fit, accuracy gates, empirical intake-vs-load relation, whole-plan projection. CLI + imported by `server.py`. |
 | `src/python/test_*.py` | Unit tests (synthetic fixtures only): `python3 -m unittest discover -s src/python -p 'test_*.py'`. |
+| `src/python/coach.py` | The Coach tab: data digest, rule-based checks, race-goal feasibility, settings suggestions, and the optional Claude tool-use loop (raw HTTP). CLI (rules only) + imported by `server.py`. See Coach below. Tests: `test_coach.py` (fake Claude), `test_coach_api.py` (real Handler). |
 | `src/python/calendar_export.py` | Calendar export logic (stdlib, no I/O): schedule → events, `.ics` text, Google event bodies and the replace diff. |
 | `src/python/google_calendar.py` | Google Calendar API client + OAuth helpers used by `server.py`. |
 | `src/python/auth.py` | The app's own sign-in: one account (hashed password), cookie sessions, setup code, rate limiting. See Auth below. Tests: `test_auth.py` (unit + the real Handler on a throwaway data dir). |
-| `src/python/connectors/` | Connected apps: one `Connector` per provider (`strava.py`, `intervals.py`, `macrosfirst.py`) on a shared `base.py` (credential store, app config, HTTP client, OAuth state). See Connected apps below. Tests: `test_connectors.py`. |
+| `src/python/connectors/` | Connected apps: one `Connector` per provider (`strava.py`, `intervals.py`, `macrosfirst.py`) on a shared `base.py` (credential store, app config, HTTP client, OAuth state). See Connected apps below. `anthropic.py` holds the coach's Claude API key. Tests: `test_connectors.py`. |
 | `src/python/intervals_fitness.py` | Fitness / fatigue / form import + per-date cache for the dashboard chart (pure logic; tests `test_intervals_fitness.py`). See intervals.icu below. |
 | `src/python/repair_store.py` | One-off recovery tool for a corrupted `secrets/app_store.json` (see Concurrency below). Keep around. |
 | `assets/favicon.ico`, `assets/icon-*.png`, `assets/apple-touch-icon.png`, `assets/logo-header.png`, `configs/manifest.json`, `assets/logo-master.svg` | App icon set + PWA manifest. `logo-master.svg` (rounded icon), `logo-maskable.svg` (full-bleed, mark inside the safe zone) and `logo-small.svg` (favicon: heavier bars) are the editable sources. The mark is four bars leaning forward: three teal (swim, bike, run) and the fourth in amber (fuel). Re-render every PNG with `node assets/render_icons.js` (uses the preinstalled Playwright/Chromium), then rebuild the .ico with `convert assets/favicon-16x16.png assets/favicon-32x32.png assets/favicon.ico`. |
@@ -755,6 +756,56 @@ matches an existing entry's `notes` (case-insensitive) on a different date *move
 carbLoadDays and anything else hand-tuned kept) instead of adding a duplicate. An entry already sitting on another of
 the plan's race dates is never moved.
 
+## Coach (top tab "Coach", `coach.py`)
+
+Looks at training history and makes coach-like calls, tuned by a **stance** (`profile.coachStance`:
+conservative / balanced / aggressive, chips at the top of the tab; `STANCE_PARAMS` holds every threshold per
+stance). Two layers over one digest (`build_digest`):
+
+- **Digest**: sessions from `rt.extract_activities` (same Strava-first / intervals.icu-fallback selection as the
+  energy model) with HR zone (avg HR ÷ the sport's max HR, `rt.estimate_max_hr`), minutes per zone
+  (intervals.icu's `icu_hr_zone_times` when the session has a twin there, else all minutes in the avg-HR zone),
+  load = minutes × zone (Edwards TRIMP; no HR = Zone 2), distance / speed / power. 12 Monday weeks; CTL/ATL/TSB
+  and HRV / resting HR (manual `recovery-log` wins per field) from `fitness_by_date` + the store's wellness;
+  HRV / RHR 7-day mean vs days 8–60 (mean, SD, z); smoothed weight rate (`rt.weight_trend`) vs the goal rate;
+  nutrition over 14/28 days (g/kg, long-day carbs, estimated energy availability with lean mass assumed from
+  sex, and intake vs the app's own targets, which the browser sends with each review because they're computed
+  client-side in `dailyRows`); plan compliance (21 days) and the planned ramp; upcoming races; per-sport
+  performance evidence; past answers.
+- **Rules** (`rules_review`, free, live on every load of the tab): ramp, form, acute:chronic, monotony, HRV/RHR,
+  weight vs goal, protein / long-day carbs / energy availability, grey-zone intensity, compliance, planned ramp,
+  long-day specificity and missing disciplines for the target race, taper, goal feasibility. Verdict
+  push / on_track / hold / back_off. Asks for a goal time for each upcoming race without one.
+- **AI coach** (`run_agent`, optional): Messages API manual tool loop, **raw HTTP via urllib** (the app is
+  stdlib-only, so no SDK). Model `claude-opus-5-5`, adaptive thinking, effort `high` (config.json
+  `coach_model` / `coach_effort`), top-level `cache_control` (the loop re-sends the same prefix),
+  `fallbacks: "default"` + beta `server-side-fallback-2026-07-01` (a refusal re-runs on a fallback model). Gets
+  the digest + the rule findings; read-only tools `get_weekly_summary`, `get_activities`, `get_daily_series`,
+  `get_planned_sessions`; finishes by calling `submit_review` (validated; an invalid one goes back as an
+  `is_error` result; refusals / max_tokens / no submission → `CoachError`). Assistant content (thinking blocks
+  included) is appended unchanged. Key: the `anthropic` connector (pasted key, checked with `GET /v1/models`).
+  A review sends a summary of personal data to the Anthropic API; the tab says so; nothing is sent unasked.
+- **Setting suggestions**: rules and Claude both go through `validate_suggestion`: whitelisted keys only
+  (`coach.SETTINGS`: protein, carb profile, gut ceiling, pre-load, fat floors, NEAT/EPOC, fatigue buffer, goal
+  rates, trend pull-down, Race Training Mode; `RACE_SETTINGS`: a race's `carbLoadDays`), clamped to the Setup
+  slider's range and step, dropped if unchanged. The goal itself (maintain/build/lose) is never suggested as a
+  setting. Applied only by clicking Apply (goal rates via `recordGoalHistory`); Dismiss is per browser
+  (`localStorage` `coach-dismissed`).
+- **Race goals**: on the race entry (`goalTime` "H:MM:SS", `goalPriority` A/B/C, `goalNotes`, optional
+  `raceDistanceKm` for names that don't say the distance), set from the coach's question, "Set goal" on a race
+  row, or the race editor (`RaceGoalFields`; `scheduleEntryFromForm` carries them). `race_profile` reads the
+  distance from the name (Ironman, 70.3, Olympic, sprint, marathon, half, 10k, 5k, century…);
+  `predict_race_time` is a rough estimate from training (Riegel from the best qualifying run, best long-ride
+  speed, swim pace, a run fade and transitions for triathlon), leaning slow because training isn't all-out.
+  Feasibility = the goal's gap to that estimate vs per-stance bands. Claude's own judgement replaces it, except
+  that it can't call a race with a goal "no_goal" (or the reverse).
+- **Storage / endpoints**: `coach-reviews` (newest first, max 20), `coach-answers` (max 50). `GET /api/coach[?stance=]`
+  (tab state + live rule review), `POST /api/coach/review` `{stance, ai, targets, tzOffsetMin}` → background
+  thread (`_coach_job`, the tab polls), `GET /api/coach/review?id=`, `POST /api/coach/answer[/delete]`.
+- **Strava distance/power**: new fetches keep `STRAVA_PERF_FIELDS` (distance, average_speed, elevation,
+  watts) from the summary; older cache entries are backfilled at each review through the same list-based path
+  as heart rate (`backfill_strava_heart_rate(fields=…)`).
+
 ## Server concurrency (fixed after a real corruption incident — don't regress this)
 
 `app_store.json` writes MUST go through `update_store(mutate_fn)`, which holds a single lock
@@ -837,6 +888,7 @@ looking for the longest valid-JSON prefix) — keep it around.
 | `macrosfirst_sync_time` | `"04:00"` | Daily auto-sync time (24h, local time) |
 | `macrosfirst_push_targets` | `false` | Push the app's daily targets into MacrosFirst's Nutritional Plan on Sync (toggle in Setup) |
 | `google_client_id` / `google_client_secret` | — | Google OAuth client ("Web application") for calendar export |
+| `coach_model` / `coach_effort` | `claude-opus-5-5` / `high` | Model and effort for the AI coach (Coach tab); the API key is the `anthropic` connector |
 
 ## Known limitations / deliberately not built
 

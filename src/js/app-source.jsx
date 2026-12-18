@@ -3336,6 +3336,7 @@ function App() {
               { id: "schedule", label: "Schedule", icon: ICONS.calendar },
               { id: "designer", label: "Designer", icon: ICONS.barChart },
               { id: "dashboard", label: "Dashboard", icon: ICONS.activity },
+              { id: "coach", label: "Coach", icon: ICONS.user },
             ].map(({ id, label, icon }) => (
               <div key={id} className={`navbtn ${tab === id ? "active" : ""}`} onClick={() => setTab(id)}>
                 <Icon path={icon} size={14} /> {label}
@@ -3442,6 +3443,10 @@ function App() {
             recovery={{ log: recoveryLog, intervalsDays: intervalsStatus.configured ? fitness.days : [] }}
             weightLog={weightLog} view={dashView} onViewChange={setDashView}
             historyDays={dashHistoryDays} rangeDays={rangeDays} />
+        )}
+        {tab === "coach" && (
+          <CoachPanel profile={profile} setProfile={setProfile} schedule={schedule} onUpdateRace={updateScheduleEntry}
+            rows={dailyRows} onOpenSetup={() => setTab("setup")} />
         )}
       </div>
     </div>
@@ -3660,6 +3665,7 @@ const CONNECTOR_LOOK = {
   strava: { icon: ICONS.flame, color: amber },
   intervals: { icon: ICONS.activity, color: cyan },
   macrosfirst: { icon: ICONS.upload, color: mint },
+  anthropic: { icon: ICONS.user, color: lavender },
 };
 const CONNECTOR_METHOD_LABEL = { oauth: "signed in", api_key: "API key", token: "access token" };
 
@@ -6146,6 +6152,9 @@ function emptyScheduleForm() {
     raceDate: toLocalISODate(new Date()),
     carbLoadEnabled: true,
     carbLoadDays: String(CARB_LOAD_DAYS),
+    // Race goal (the Coach judges it): finish time "H:MM[:SS]", A/B/C priority, course notes,
+    // and a distance for races whose name doesn't say it (e.g. "Hill race" → 12 km).
+    goalTime: "", goalPriority: "", goalNotes: "", raceDistanceKm: "",
     sourceActivity: null,
   };
 }
@@ -6177,8 +6186,13 @@ function scheduleEntryFromForm(form) {
   if (form.kind !== "race" && form.followsId) base.followsId = form.followsId;
   if (form.kind !== "race" && form.stackOnActuals) base.stackOnActuals = true;
   if (form.kind === "race") {
+    const goal = {};
+    if ((form.goalTime || "").trim()) goal.goalTime = form.goalTime.trim();
+    if (form.goalPriority) goal.goalPriority = form.goalPriority;
+    if ((form.goalNotes || "").trim()) goal.goalNotes = form.goalNotes.trim();
+    if (parseFloat(form.raceDistanceKm) > 0) goal.raceDistanceKm = parseFloat(form.raceDistanceKm);
     return { kind: "race", ...base, raceDate: form.raceDate,
-      carbLoadDays: form.carbLoadEnabled ? Math.max(1, parseInt(form.carbLoadDays) || CARB_LOAD_DAYS) : 0 };
+      carbLoadDays: form.carbLoadEnabled ? Math.max(1, parseInt(form.carbLoadDays) || CARB_LOAD_DAYS) : 0, ...goal };
   }
   if (form.kind === "single") return { kind: "single", ...base, date: form.date };
   return { kind: "recurring", ...base, daysOfWeek: form.daysOfWeek, startDate: form.startDate,
@@ -6192,7 +6206,9 @@ function scheduleFormFromEntry(s) {
     stackOnActuals: s.kind !== "race" && s.stackOnActuals === true };
   if (s.kind === "race") {
     return { ...common, kind: "race", raceDate: s.raceDate,
-      carbLoadEnabled: raceCarbLoadDays(s) > 0, carbLoadDays: String(raceCarbLoadDays(s) || CARB_LOAD_DAYS) };
+      carbLoadEnabled: raceCarbLoadDays(s) > 0, carbLoadDays: String(raceCarbLoadDays(s) || CARB_LOAD_DAYS),
+      goalTime: s.goalTime || "", goalPriority: s.goalPriority || "", goalNotes: s.goalNotes || "",
+      raceDistanceKm: s.raceDistanceKm ? String(s.raceDistanceKm) : "" };
   }
   if (s.kind === "single") return { ...common, kind: "single", date: s.date };
   return { ...common, kind: "recurring", daysOfWeek: s.daysOfWeek, startDate: s.startDate, endDate: s.endDate || "",
@@ -6469,6 +6485,7 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
             {form.carbLoadEnabled && (parseInt(form.durationMin) || 0) < CARB_LOAD_MIN_DURATION && (
               <div style={{ flex: "1 1 100%", fontSize: 11, color: dim }}>Carb-loading only kicks in for races of {CARB_LOAD_MIN_DURATION}+ min — shorter efforts don't deplete enough glycogen to benefit.</div>
             )}
+            <RaceGoalFields form={form} setForm={setForm} />
           </div>
         ) : form.kind === "single" ? (
           <div style={{ marginTop: 14 }}>
@@ -9418,6 +9435,465 @@ function RtBurnRatesToggle({ cal }) {
         {open ? "Hide" : "Show"} your burn rates by sport and heart-rate zone ({inUse} of {ACTIVITY_TYPES.length * 5} in use)
       </button>
       {open && <div style={{ marginTop: 8 }}><RtBurnRateTable cal={cal} /></div>}
+    </div>
+  );
+}
+
+// ---------- coach (its own top tab; server: coach.py, /api/coach) ----------
+// Rule-based checks always (live, recomputed on every load with the chosen
+// stance); an AI review by Claude when an Anthropic API key is connected
+// (Setup → Connected apps). Reviews run on the server in the background and
+// are saved there (`coach-reviews`); this panel polls while one runs. Race
+// goals are fields on the race entries (goalTime / goalPriority / goalNotes /
+// raceDistanceKm), set here or in the race editor. Setting suggestions come
+// validated from the server (whitelisted keys, slider ranges) and are applied
+// only on click; dismissed ones are remembered per browser.
+const COACH_STANCES = ["conservative", "balanced", "aggressive"];
+const COACH_VERDICT = {
+  push: { label: "PUSH", color: mint },
+  on_track: { label: "ON TRACK", color: cyan },
+  hold: { label: "HOLD", color: amber },
+  back_off: { label: "BACK OFF", color: coral },
+};
+const COACH_SEVERITY = { warn: coral, watch: amber, info: cyan, good: mint };
+const COACH_FEASIBILITY = {
+  realistic: { label: "realistic", color: mint }, stretch: { label: "stretch", color: cyan },
+  ambitious: { label: "ambitious", color: amber }, unlikely: { label: "unlikely", color: coral },
+  insufficient_data: { label: "not enough data", color: dim }, no_goal: { label: "no goal yet", color: dim },
+};
+const COACH_ASSESSMENT = {
+  on_track: { label: "training on course", color: mint }, at_risk: { label: "at risk", color: amber },
+  off_track: { label: "off course", color: coral }, too_early: { label: "too early to tell", color: dim },
+};
+const COACH_HORIZON = { today: "Today", this_week: "This week", this_block: "This block" };
+const COACH_PHASE = { base: "base", build: "build", peak: "peak", taper: "taper", race_week: "race week" };
+const COACH_POLL_MS = 2000;
+
+// "5:30" → 19800 (H:MM), "3:05:30" → H:MM:SS; mirrors coach.parse_goal_time's main forms.
+function parseGoalTime(text) {
+  const t = String(text || "").trim();
+  const m = t.match(/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/);
+  if (!m) return null;
+  const h = +m[1], mi = +m[2], s = +(m[3] || 0);
+  if (mi >= 60 || s >= 60) return null;
+  return h * 3600 + mi * 60 + s || null;
+}
+function fmtGoalTime(sec) {
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.round(sec % 60);
+  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+function readCoachDismissed() {
+  try { return JSON.parse(localStorage.getItem("coach-dismissed") || "{}") || {}; } catch { return {}; }
+}
+function coachSuggestionKey(s) {
+  return `${s.kind}:${s.raceId || ""}:${s.key}:${s.value}`;
+}
+// A suggested/current setting value, with as many decimals as its slider step.
+function fmtSettingValue(v, unit, step) {
+  if (typeof v === "boolean") return v ? "on" : "off";
+  const n = typeof v === "number" ? v : parseFloat(v);
+  if (typeof v === "string" && isNaN(n)) return v;
+  if (isNaN(n)) return String(v);
+  const decimals = step && step < 1 ? (String(step).split(".")[1] || "").length : 0;
+  const u = unit === "days" && n === 1 ? "day" : unit;
+  return `${fmt(n, decimals)}${u ? ` ${u}` : ""}`;
+}
+
+function CoachChip({ color, children, title }) {
+  return (
+    <span title={title} style={{ fontFamily: mono, fontSize: 10.5, fontWeight: 600, padding: "2px 7px", borderRadius: 3,
+      border: `1px solid ${color}`, color, whiteSpace: "nowrap" }}>{children}</span>
+  );
+}
+
+// Goal fields for a race, shared by the race editor (form = editor form) and
+// the Coach's goal question.
+function RaceGoalFields({ form, setForm, compact = false }) {
+  const bad = (form.goalTime || "").trim() && !parseGoalTime(form.goalTime);
+  return (
+    <div style={{ flex: "1 1 100%", display: "flex", flexWrap: "wrap", gap: 12, alignItems: "end", marginTop: compact ? 0 : 4 }}>
+      <div style={{ flex: "1 1 120px" }}>
+        <Field label="Goal finish time">
+          <input className="inp" value={form.goalTime || ""} placeholder="h:mm:ss"
+            onChange={(e) => setForm((f) => ({ ...f, goalTime: e.target.value }))} style={bad ? { borderColor: coral } : null} />
+        </Field>
+      </div>
+      <div style={{ flex: "0 1 110px" }}>
+        <Field label="Priority">
+          <select className="inp" value={form.goalPriority || ""} onChange={(e) => setForm((f) => ({ ...f, goalPriority: e.target.value }))}>
+            <option value="">—</option>
+            <option value="A">A (target race)</option>
+            <option value="B">B</option>
+            <option value="C">C (training race)</option>
+          </select>
+        </Field>
+      </div>
+      {!compact && (
+        <div style={{ flex: "0 1 120px" }}>
+          <Field label="Distance (km, optional)">
+            <input className="inp" type="number" min="0" step="0.1" value={form.raceDistanceKm || ""} placeholder="from name"
+              onChange={(e) => setForm((f) => ({ ...f, raceDistanceKm: e.target.value }))} />
+          </Field>
+        </div>
+      )}
+      <div style={{ flex: "2 1 220px" }}>
+        <Field label="Course & goal notes (optional)">
+          <input className="inp" value={form.goalNotes || ""} placeholder="e.g. hilly bike, hot; last year 5:52"
+            onChange={(e) => setForm((f) => ({ ...f, goalNotes: e.target.value }))} />
+        </Field>
+      </div>
+      {bad && <div style={{ flex: "1 1 100%", fontSize: 11, color: coral }}>Use hours and minutes, like 5:30 or 3:05:30.</div>}
+    </div>
+  );
+}
+
+function CoachGoalQuestion({ q, race, onSaveRace }) {
+  const [form, setForm] = useState({ goalTime: "", goalPriority: race?.goalPriority || "", goalNotes: race?.goalNotes || "" });
+  const ok = !!parseGoalTime(form.goalTime);
+  if (!race) return null;
+  return (
+    <div>
+      <div style={{ fontSize: 12.5, fontWeight: 600 }}>{q.question}</div>
+      {q.why && <div style={{ fontSize: 11.5, color: dim, marginTop: 2 }}>{q.why}</div>}
+      <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginTop: 4 }}>
+        <RaceGoalFields form={form} setForm={setForm} compact />
+        <button className="btn-primary" disabled={!ok} style={{ marginBottom: 10 }}
+          onClick={() => onSaveRace(race, { goalTime: fmtGoalTime(parseGoalTime(form.goalTime)),
+            goalPriority: form.goalPriority || undefined, goalNotes: form.goalNotes.trim() || undefined })}>
+          Save goal
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function CoachTextQuestion({ q, onAnswer }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <div>
+      <div style={{ fontSize: 12.5, fontWeight: 600 }}>{q.question}</div>
+      {q.why && <div style={{ fontSize: 11.5, color: dim, marginTop: 2 }}>{q.why}</div>}
+      <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+        <input className="inp" value={text} onChange={(e) => setText(e.target.value)} style={{ flex: 1 }}
+          placeholder="Your answer (used in the next AI review)" />
+        <button className="btn-ghost" disabled={!text.trim() || busy}
+          onClick={async () => { setBusy(true); try { await onAnswer(q, text.trim()); setText(""); } finally { setBusy(false); } }}>
+          Answer
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function CoachRaceRow({ o, race, onEditGoal }) {
+  const feas = COACH_FEASIBILITY[o.goalFeasibility] || COACH_FEASIBILITY.no_goal;
+  const asm = COACH_ASSESSMENT[o.assessment];
+  const pred = o.predicted;
+  return (
+    <div style={{ padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <Icon path={ICONS.trophy} size={13} color={gold} />
+        <b style={{ fontSize: 13 }}>{o.name}</b>
+        <span style={{ fontSize: 11.5, color: dim }}>{o.date} · {o.daysOut} days · {COACH_PHASE[o.phase] || o.phase}</span>
+        {race?.goalPriority && <CoachChip color={lavender}>{race.goalPriority}-RACE</CoachChip>}
+        <span style={{ flex: 1 }} />
+        {asm && <CoachChip color={asm.color}>{asm.label.toUpperCase()}</CoachChip>}
+        <CoachChip color={feas.color} title="Goal feasibility">{o.goalTime ? `GOAL ${o.goalTime} · ${feas.label.toUpperCase()}` : feas.label.toUpperCase()}</CoachChip>
+        {race && <button className="btn-link" onClick={() => onEditGoal(race)} style={{ fontSize: 11.5 }}>{o.goalTime ? "Edit goal" : "Set goal"}</button>}
+      </div>
+      {pred && (
+        <div style={{ fontSize: 11.5, color: dim, marginTop: 6 }}>
+          Rough estimate from training: <b style={{ color: "inherit" }}>{pred.time}</b>
+          {pred.splits && ` (swim ${pred.splits.swim}, bike ${pred.splits.bike}, run ${pred.splits.run}, T ${pred.splits.transitions})`}
+          {" "}· {pred.basis}
+        </div>
+      )}
+      {o.reasoning && <div style={{ fontSize: 12.5, marginTop: 6, lineHeight: 1.5 }}>{o.reasoning}</div>}
+      {race?.goalNotes && <div style={{ fontSize: 11.5, color: dim, marginTop: 4 }}>Notes: {race.goalNotes}</div>}
+    </div>
+  );
+}
+
+function CoachSuggestion({ s, current, onApply, onDismiss }) {
+  return (
+    <div style={{ display: "flex", gap: 10, alignItems: "flex-start", padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 }}>
+      <Icon path={ICONS.settings} size={14} color={cyan} />
+      <div style={{ flex: 1, fontSize: 12.5 }}>
+        <div>
+          <b>{s.label}</b>{s.kind === "race" && <span style={{ color: dim }}> · {s.raceName}</span>}:{" "}
+          {fmtSettingValue(current, s.unit, s.step)} → <b style={{ color: cyan }}>{fmtSettingValue(s.value, s.unit, s.step)}</b>
+          <span style={{ fontSize: 10.5, color: dim, marginLeft: 6 }}>{s.source === "coach" ? "AI coach" : "rule"}</span>
+        </div>
+        {s.reason && <div style={{ color: dim, marginTop: 3, lineHeight: 1.45 }}>{s.reason}</div>}
+      </div>
+      <button className="btn-primary" onClick={() => onApply(s)} style={{ padding: "4px 10px", fontSize: 12 }}>Apply</button>
+      <button className="btn-ghost" onClick={() => onDismiss(s)} style={{ padding: "4px 10px", fontSize: 12 }}>Dismiss</button>
+    </div>
+  );
+}
+
+function CoachPanel({ profile, setProfile, schedule, onUpdateRace, rows, onOpenSetup }) {
+  const [ov, setOv] = useState(null);
+  const [error, setError] = useState(null);
+  const [view, setView] = useState(null); // "review" | "live" (null = pick automatically)
+  const [shown, setShown] = useState(null); // an older review picked from history
+  const [dismissed, setDismissed] = useState(readCoachDismissed);
+  const [goalEditor, setGoalEditor] = useState(null); // { race, form }
+  const stance = COACH_STANCES.includes(profile.coachStance) ? profile.coachStance : "balanced";
+  const pollRef = useRef(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/coach?stance=${stance}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Coach unavailable (${res.status}).`);
+      setOv(data); setError(null);
+      return data;
+    } catch (e) { setError(e.message || "Coach unavailable."); return null; }
+  }, [stance]);
+
+  // Re-check after stance, schedule (goal edits) or profile (applied settings) changes, debounced
+  // so the profile/schedule save has reached the server first.
+  useEffect(() => { const t = setTimeout(load, ov ? 1200 : 0); return () => clearTimeout(t); }, [load, schedule, profile]); // eslint-disable-line
+
+  // Poll while a review runs.
+  useEffect(() => {
+    clearTimeout(pollRef.current);
+    if (ov?.job?.state === "running") pollRef.current = setTimeout(load, COACH_POLL_MS);
+    return () => clearTimeout(pollRef.current);
+  }, [ov, load]);
+
+  const runReview = async (ai) => {
+    setError(null);
+    const todayKey = toLocalISODate(new Date());
+    const targets = (rows || []).filter((r) => !r.blank && r.date < todayKey && r.target != null)
+      .map((r) => ({ date: r.date, target: Math.round(r.target), carbTargetG: r.carbTargetG != null ? Math.round(r.carbTargetG) : null,
+        proteinTargetG: r.proteinTargetG != null ? Math.round(r.proteinTargetG) : null, demand: r.demand != null ? Math.round(r.demand) : null }));
+    try {
+      const res = await fetch("/api/coach/review", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stance, ai, targets, tzOffsetMin: -new Date().getTimezoneOffset() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 409) throw new Error(data.error || `Request failed (${res.status}).`);
+      setShown(null); setView(ai ? "review" : null);
+      await load();
+    } catch (e) { setError(e.message); }
+  };
+
+  const answer = async (q, text) => {
+    const res = await fetch("/api/coach/answer", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: q.question, answer: text, raceId: q.raceId || null }) });
+    if (!res.ok) { setError("Couldn't save the answer."); return; }
+    await load();
+  };
+
+  const saveRaceGoal = (race, fields) => {
+    const next = { ...race };
+    for (const [k, v] of Object.entries(fields)) { if (v === undefined || v === "") delete next[k]; else next[k] = v; }
+    onUpdateRace(race.id, next);
+    setGoalEditor(null);
+  };
+
+  const currentOf = (s) => {
+    if (s.kind === "race") {
+      const race = schedule.find((e) => e.id === s.raceId);
+      return race ? (race[s.key] ?? ov?.settings?.race?.[s.key]?.default) : undefined;
+    }
+    const spec = ov?.settings?.profile?.[s.key];
+    const v = profile[s.key];
+    if (!spec) return v;
+    if (spec.type === "number") { const n = parseFloat(v); return isNaN(n) ? spec.default : n; }
+    if (spec.type === "bool") return v === undefined || v === null ? spec.default : !!v;
+    return spec.values?.includes(v) ? v : spec.default;
+  };
+  const isApplied = (s) => {
+    const cur = currentOf(s);
+    return typeof s.value === "number" ? Math.abs(parseFloat(cur) - s.value) < 1e-9 : cur === s.value;
+  };
+  const apply = (s) => {
+    if (s.kind === "race") {
+      const race = schedule.find((e) => e.id === s.raceId);
+      if (race) onUpdateRace(race.id, { ...race, [s.key]: s.value });
+      return;
+    }
+    const value = s.goalHistory ? String(s.value) : s.value;
+    setProfile((p) => (s.goalHistory ? recordGoalHistory(p, { [s.key]: value }) : { ...p, [s.key]: value }));
+  };
+  const dismiss = (s) => setDismissed((d) => {
+    const next = { ...d, [coachSuggestionKey(s)]: Date.now() };
+    try { localStorage.setItem("coach-dismissed", JSON.stringify(next)); } catch {}
+    return next;
+  });
+
+  const job = ov?.job || {};
+  const running = job.state === "running";
+  const latest = ov?.latest;
+  const recentAi = latest && latest.mode === "agent" && (Date.now() - Date.parse(latest.createdAt)) < 7 * 86400000;
+  const mode = view || (recentAi ? "review" : "live");
+  const review = shown || (mode === "review" ? latest : ov?.live);
+  const answeredQs = new Set((ov?.answers || []).map((a) => a.question));
+  const races = new Map(schedule.filter((e) => e.kind === "race").map((e) => [e.id, e]));
+  const questions = (review?.questions || []).filter((q) => (q.kind === "goal_time"
+    ? races.get(q.raceId) && !races.get(q.raceId).goalTime
+    : !answeredQs.has(q.question)));
+  const suggestions = (review?.settingSuggestions || []).filter((s) => !dismissed[coachSuggestionKey(s)] && !isApplied(s));
+  const verdict = review && (COACH_VERDICT[review.verdict?.status] || COACH_VERDICT.on_track);
+
+  return (
+    <div className="card" style={{ padding: 20, borderColor: verdict && review.verdict.status === "back_off" ? coral : line }}>
+      <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
+          <Icon path={ICONS.user} size={15} color={lavender} /> Coach
+        </span>
+        {verdict && <CoachChip color={verdict.color}>{verdict.label}</CoachChip>}
+        {review && <CoachChip color={review.mode === "agent" ? lavender : dim}>{review.mode === "agent" ? "AI REVIEW" : "RULE-BASED CHECKS"}</CoachChip>}
+        <span style={{ flex: 1 }} />
+        <div style={{ display: "flex", gap: 4 }} title="How hard the coach pushes and how early it pulls you back">
+          {COACH_STANCES.map((id) => (
+            <ChipToggle key={id} on={stance === id} color={id === "aggressive" ? coral : id === "conservative" ? mint : cyan}
+              onClick={() => setProfile((p) => ({ ...p, coachStance: id }))}>
+              {ov?.stances?.[id]?.label || id}
+            </ChipToggle>
+          ))}
+        </div>
+      </div>
+      <div style={{ marginTop: 12 }}>
+        {ov?.stances?.[stance] && <div style={{ fontSize: 11.5, color: dim }}>{ov.stances[stance].blurb}</div>}
+        {error && <Banner kind="error">{error}</Banner>}
+        {ov?.liveError && <Banner kind="error">{ov.liveError}</Banner>}
+        {job.state === "error" && <Banner kind="error">{job.error}</Banner>}
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 12 }}>
+          {ov?.agent?.connected ? (
+            <button className="btn-primary" onClick={() => runReview(true)} disabled={running}>
+              {running && job.useAgent ? "Coach is reviewing…" : "Ask the coach"}
+            </button>
+          ) : (
+            <span style={{ fontSize: 12, color: dim }}>
+              For an AI review, connect Claude in{" "}
+              <button className="btn-link" onClick={onOpenSetup} style={{ fontSize: 12 }}>Setup → Connected apps</button>.
+            </span>
+          )}
+          {latest && latest.mode === "agent" && (
+            <div style={{ display: "flex", gap: 4 }}>
+              <ChipToggle on={mode === "review" && !shown} onClick={() => { setShown(null); setView("review"); }}>Last AI review</ChipToggle>
+              <ChipToggle on={mode === "live" && !shown} onClick={() => { setShown(null); setView("live"); }}>Live checks</ChipToggle>
+            </div>
+          )}
+          {(ov?.history || []).length > 1 && (
+            <select className="inp" value={shown?.id || ""} style={{ width: "auto", fontSize: 12, padding: "4px 8px" }}
+              onChange={async (e) => {
+                if (!e.target.value) { setShown(null); return; }
+                const res = await fetch(`/api/coach/review?id=${encodeURIComponent(e.target.value)}`);
+                if (res.ok) setShown(await res.json());
+              }}>
+              <option value="">Earlier reviews…</option>
+              {ov.history.slice(1).map((h) => (
+                <option key={h.id} value={h.id}>
+                  {new Date(h.createdAt).toLocaleDateString()} · {h.mode === "agent" ? "AI" : "rules"} · {(COACH_VERDICT[h.status] || {}).label || h.status}
+                </option>
+              ))}
+            </select>
+          )}
+          {running && <span style={{ fontSize: 12, color: dim }}>{job.stage || "working"}…</span>}
+        </div>
+
+        {!ov && !error && <div style={{ fontSize: 12.5, color: dim, marginTop: 12 }}>Looking at your training…</div>}
+        {review && (
+          <>
+            <div style={{ marginTop: 14, fontSize: 13.5, fontWeight: 600 }}>{review.verdict?.headline}</div>
+            <div style={{ fontSize: 12.5, marginTop: 6, lineHeight: 1.55 }}>{review.summary}</div>
+            <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
+              {review.mode === "agent"
+                ? `AI review · ${new Date(review.createdAt).toLocaleString()} · ${review.model || ""} · ${(ov?.stances?.[review.stance] || {}).label || review.stance}`
+                : `Live checks · ${(ov?.stances?.[review.stance] || {}).label || review.stance} stance`}
+            </div>
+
+            {questions.length > 0 && (
+              <div style={{ display: "grid", gap: 12, marginTop: 14, padding: "12px 14px", border: `1px solid ${lavender}`, borderRadius: 5 }}>
+                <div style={{ fontSize: 11, fontFamily: mono, color: lavender, fontWeight: 600 }}>THE COACH ASKS</div>
+                {questions.map((q) => (q.kind === "goal_time"
+                  ? <CoachGoalQuestion key={q.id || q.question} q={q} race={races.get(q.raceId)} onSaveRace={saveRaceGoal} />
+                  : <CoachTextQuestion key={q.id || q.question} q={q} onAnswer={answer} />))}
+              </div>
+            )}
+
+            {(review.raceOutlook || []).length > 0 && (
+              <div style={{ marginTop: 16 }}>
+                <div className="fieldlabel">Races & goals</div>
+                <div style={{ display: "grid", gap: 8 }}>
+                  {review.raceOutlook.map((o) => (
+                    <CoachRaceRow key={o.raceId} o={o} race={races.get(o.raceId)}
+                      onEditGoal={(race) => setGoalEditor({ race, form: { goalTime: race.goalTime || "", goalPriority: race.goalPriority || "",
+                        goalNotes: race.goalNotes || "", raceDistanceKm: race.raceDistanceKm ? String(race.raceDistanceKm) : "" } })} />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(review.recommendations || []).length > 0 && (
+              <div style={{ marginTop: 16 }}>
+                <div className="fieldlabel">What to do</div>
+                <div style={{ display: "grid", gap: 6 }}>
+                  {review.recommendations.map((r, i) => (
+                    <div key={i} style={{ fontSize: 12.5, display: "flex", gap: 8 }}>
+                      <span style={{ fontFamily: mono, fontSize: 10.5, color: r.priority === 1 ? amber : dim, minWidth: 72 }}>{COACH_HORIZON[r.horizon] || r.horizon}</span>
+                      <span><b>{r.title}</b>{r.detail ? ` — ${r.detail}` : ""}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {suggestions.length > 0 && (
+              <div style={{ marginTop: 16 }}>
+                <div className="fieldlabel">Suggested app settings</div>
+                <div style={{ display: "grid", gap: 8 }}>
+                  {suggestions.map((s) => (
+                    <CoachSuggestion key={coachSuggestionKey(s)} s={s} current={currentOf(s)} onApply={apply} onDismiss={dismiss} />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(review.findings || []).length > 0 && (
+              <div style={{ marginTop: 16 }}>
+                <div className="fieldlabel">What the coach sees</div>
+                <div style={{ display: "grid", gap: 6 }}>
+                  {review.findings.map((f, i) => (
+                    <div key={i} style={{ display: "flex", gap: 8, fontSize: 12.5, alignItems: "baseline" }}>
+                      <span style={{ width: 8, height: 8, borderRadius: 4, background: COACH_SEVERITY[f.severity] || dim, flex: "none", transform: "translateY(-1px)" }} />
+                      <span><b>{f.title}</b>{f.detail ? <span style={{ color: dim }}> — {f.detail}</span> : null}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        <div style={{ fontSize: 11, color: dim, marginTop: 16, lineHeight: 1.5 }}>
+          Live checks run on this server. <b>Ask the coach</b> sends a summary of your training, heart rate, HRV / resting HR,
+          food log, weight and race goals to the Anthropic API (billed to the connected key){ov?.agent?.connected ? `; model ${ov.agent.model}` : ""}.
+          Coaching, not medical advice.
+        </div>
+      </div>
+      {goalEditor && (
+        <Modal title={`Goal for ${goalEditor.race.notes || "race"}`} icon={ICONS.trophy} iconColor={gold} onClose={() => setGoalEditor(null)} maxWidth={620}>
+          <RaceGoalFields form={goalEditor.form} setForm={(fn) => setGoalEditor((g) => ({ ...g, form: fn(g.form) }))} />
+          <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+            <button className="btn-primary" disabled={(goalEditor.form.goalTime || "").trim() !== "" && !parseGoalTime(goalEditor.form.goalTime)}
+              onClick={() => {
+                const f = goalEditor.form, sec = parseGoalTime(f.goalTime);
+                saveRaceGoal(goalEditor.race, { goalTime: sec ? fmtGoalTime(sec) : undefined, goalPriority: f.goalPriority || undefined,
+                  goalNotes: (f.goalNotes || "").trim() || undefined, raceDistanceKm: parseFloat(f.raceDistanceKm) > 0 ? parseFloat(f.raceDistanceKm) : undefined });
+              }}>Save</button>
+            <button className="btn-ghost" onClick={() => setGoalEditor(null)}>Cancel</button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

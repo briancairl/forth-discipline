@@ -161,7 +161,9 @@ if ($r.StatusCode -ne 200) { Fail "GET /app.js returned $($r.StatusCode)" }
 $u = (Get-Url '/api/update/status').Content | ConvertFrom-Json
 if ($u.mode -ne 'windows' -or $u.version -ne $OldVersion) { Fail "update status: mode '$($u.mode)', version '$($u.version)'" }
 $conn = (Get-Url '/api/connectors').Content | ConvertFrom-Json
-if ($conn.connectors.Count -ne 3) { Fail "expected 3 connectors, got $($conn.connectors.Count)" }
+$connIds = ($conn.connectors | ForEach-Object { $_.id } | Sort-Object) -join ','
+$wantIds = 'anthropic,intervals,macrosfirst,strava'
+if ($connIds -ne $wantIds) { Fail "expected connectors $wantIds, got $connIds" }
 $listen = Get-NetTCPConnection -LocalPort $Port -State Listen
 $exposed = @($listen | Where-Object { $_.LocalAddress -ne '127.0.0.1' })
 if ($exposed.Count -gt 0) { Fail "listening beyond loopback: $($exposed.LocalAddress -join ', ')" }

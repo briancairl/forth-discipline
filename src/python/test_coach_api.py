@@ -1,0 +1,110 @@
+"""Coach endpoints on the real Handler with a throwaway data dir (no
+network: no Strava connection, no Claude key, so reviews are rule-based)."""
+
+import http.client
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(__file__))
+import auth  # noqa: E402
+import test_coach  # noqa: E402
+
+
+class CoachApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = tempfile.mkdtemp()
+        os.makedirs(os.path.join(cls.data, "configs"))
+        os.makedirs(os.path.join(cls.data, "secrets"))
+        with open(os.path.join(cls.data, "configs", "config.json"), "w") as f:
+            json.dump({"access_username": "athlete", "access_password": "pw-for-tests"}, f)
+        store = test_coach.make_store(goal_time=None)
+        store["profile"]["coachStance"] = "conservative"
+        with open(os.path.join(cls.data, "secrets", "app_store.json"), "w") as f:
+            json.dump(store, f)
+        os.environ["EB_DATA_DIR"] = cls.data
+        sys.modules.pop("server", None)
+        import server
+        cls.server = server
+        server.AUTH.announce = lambda code: None
+        server.migrate_legacy_login()
+        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        res, _ = cls.req(None, "POST", "/api/auth/signin", {"username": "athlete", "password": "pw-for-tests"})
+        cls.cookie = auth.read_cookie(res.getheader("Set-Cookie"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        os.environ.pop("EB_DATA_DIR", None)
+        sys.modules.pop("server", None)
+        shutil.rmtree(cls.data)
+
+    @classmethod
+    def req(cls, cookie, method, path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", cls.port, timeout=20)
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        if cookie:
+            headers["Cookie"] = f"fd_session={cookie}"
+        conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res, data
+
+    def call(self, method, path, body=None):
+        res, data = self.req(self.cookie, method, path, body)
+        return res.status, json.loads(data or b"null")
+
+    def wait_job(self):
+        for _ in range(100):
+            st, ov = self.call("GET", "/api/coach")
+            if ov["job"].get("state") != "running":
+                return ov
+            time.sleep(0.1)
+        self.fail("review never finished")
+
+    def test_overview_has_live_rules_and_stance(self):
+        st, ov = self.call("GET", "/api/coach")
+        self.assertEqual(st, 200)
+        self.assertEqual(ov["stance"], "conservative")
+        self.assertFalse(ov["agent"]["connected"])
+        self.assertEqual(ov["live"]["mode"], "rules")
+        self.assertIn("proteinGPerKg", ov["settings"]["profile"])
+        self.assertTrue(any(q["kind"] == "goal_time" for q in ov["live"]["questions"]))
+
+    def test_rules_review_saved_and_ai_needs_key(self):
+        st, out = self.call("POST", "/api/coach/review", {"stance": "aggressive", "ai": False, "tzOffsetMin": 300,
+                                                          "targets": [{"date": "2026-12-10", "target": 3000}, {"date": "x"}]})
+        self.assertEqual(st, 202)
+        ov = self.wait_job()
+        self.assertEqual(ov["job"]["state"], "done")
+        self.assertEqual(ov["latest"]["stance"], "aggressive")
+        st, one = self.call("GET", f"/api/coach/review?id={ov['latest']['id']}")
+        self.assertEqual((st, one["id"]), (200, ov["latest"]["id"]))
+        st, _ = self.call("POST", "/api/coach/review", {"ai": True})
+        self.assertEqual(st, 202)
+        ov = self.wait_job()
+        self.assertEqual(ov["job"]["state"], "error")
+        self.assertIn("Connected apps", ov["job"]["error"])
+        self.assertEqual(self.call("GET", "/api/coach/review?id=nope")[0], 404)
+
+    def test_answers(self):
+        st, out = self.call("POST", "/api/coach/answer", {"question": "Hilly course?", "answer": "Yes, 1200 m"})
+        self.assertEqual(st, 200)
+        aid = out["answers"][-1]["id"]
+        self.assertEqual(self.call("POST", "/api/coach/answer", {"question": "Q", "answer": ""})[0], 400)
+        st, out = self.call("POST", "/api/coach/answer/delete", {"id": aid})
+        self.assertFalse(any(a["id"] == aid for a in out["answers"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

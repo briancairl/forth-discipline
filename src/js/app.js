@@ -2597,7 +2597,8 @@
       { id: "import", label: "Log", icon: ICONS.upload },
       { id: "schedule", label: "Schedule", icon: ICONS.calendar },
       { id: "designer", label: "Designer", icon: ICONS.barChart },
-      { id: "dashboard", label: "Dashboard", icon: ICONS.activity }
+      { id: "dashboard", label: "Dashboard", icon: ICONS.activity },
+      { id: "coach", label: "Coach", icon: ICONS.user }
     ].map(({ id, label, icon }) => /* @__PURE__ */ React.createElement("div", { key: id, className: `navbtn ${tab === id ? "active" : ""}`, onClick: () => setTab(id) }, /* @__PURE__ */ React.createElement(Icon, { path: icon, size: 14 }), " ", label)), /* @__PURE__ */ React.createElement(
       "div",
       {
@@ -2774,6 +2775,16 @@
         onViewChange: setDashView,
         historyDays: dashHistoryDays,
         rangeDays
+      }
+    ), tab === "coach" && /* @__PURE__ */ React.createElement(
+      CoachPanel,
+      {
+        profile,
+        setProfile,
+        schedule,
+        onUpdateRace: updateScheduleEntry,
+        rows: dailyRows,
+        onOpenSetup: () => setTab("setup")
       }
     )));
   }
@@ -2973,7 +2984,8 @@
   const CONNECTOR_LOOK = {
     strava: { icon: ICONS.flame, color: amber },
     intervals: { icon: ICONS.activity, color: cyan },
-    macrosfirst: { icon: ICONS.upload, color: mint }
+    macrosfirst: { icon: ICONS.upload, color: mint },
+    anthropic: { icon: ICONS.user, color: lavender }
   };
   const CONNECTOR_METHOD_LABEL = { oauth: "signed in", api_key: "API key", token: "access token" };
   function connectorSummary(info, id) {
@@ -4573,6 +4585,12 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       raceDate: toLocalISODate(/* @__PURE__ */ new Date()),
       carbLoadEnabled: true,
       carbLoadDays: String(CARB_LOAD_DAYS),
+      // Race goal (the Coach judges it): finish time "H:MM[:SS]", A/B/C priority, course notes,
+      // and a distance for races whose name doesn't say it (e.g. "Hill race" → 12 km).
+      goalTime: "",
+      goalPriority: "",
+      goalNotes: "",
+      raceDistanceKm: "",
       sourceActivity: null
     };
   }
@@ -4604,11 +4622,17 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     if (form.kind !== "race" && form.followsId) base.followsId = form.followsId;
     if (form.kind !== "race" && form.stackOnActuals) base.stackOnActuals = true;
     if (form.kind === "race") {
+      const goal = {};
+      if ((form.goalTime || "").trim()) goal.goalTime = form.goalTime.trim();
+      if (form.goalPriority) goal.goalPriority = form.goalPriority;
+      if ((form.goalNotes || "").trim()) goal.goalNotes = form.goalNotes.trim();
+      if (parseFloat(form.raceDistanceKm) > 0) goal.raceDistanceKm = parseFloat(form.raceDistanceKm);
       return {
         kind: "race",
         ...base,
         raceDate: form.raceDate,
-        carbLoadDays: form.carbLoadEnabled ? Math.max(1, parseInt(form.carbLoadDays) || CARB_LOAD_DAYS) : 0
+        carbLoadDays: form.carbLoadEnabled ? Math.max(1, parseInt(form.carbLoadDays) || CARB_LOAD_DAYS) : 0,
+        ...goal
       };
     }
     if (form.kind === "single") return { kind: "single", ...base, date: form.date };
@@ -4639,7 +4663,11 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         kind: "race",
         raceDate: s.raceDate,
         carbLoadEnabled: raceCarbLoadDays(s) > 0,
-        carbLoadDays: String(raceCarbLoadDays(s) || CARB_LOAD_DAYS)
+        carbLoadDays: String(raceCarbLoadDays(s) || CARB_LOAD_DAYS),
+        goalTime: s.goalTime || "",
+        goalPriority: s.goalPriority || "",
+        goalNotes: s.goalNotes || "",
+        raceDistanceKm: s.raceDistanceKm ? String(s.raceDistanceKm) : ""
       };
     }
     if (s.kind === "single") return { ...common, kind: "single", date: s.date };
@@ -4858,7 +4886,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         onChange: (e) => setForm((f) => ({ ...f, carbLoadDays: e.target.value })),
         style: { opacity: form.carbLoadEnabled ? 1 : 0.5 }
       }
-    ))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.carbLoadEnabled, onChange: (e) => setForm((f) => ({ ...f, carbLoadEnabled: e.target.checked })) }), "Enable carb-loading"), form.carbLoadEnabled && (parseInt(form.durationMin) || 0) < CARB_LOAD_MIN_DURATION && /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100%", fontSize: 11, color: dim } }, "Carb-loading only kicks in for races of ", CARB_LOAD_MIN_DURATION, "+ min \u2014 shorter efforts don't deplete enough glycogen to benefit.")) : form.kind === "single" ? /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Date" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: form.date, onChange: (e) => setForm((f) => ({ ...f, date: e.target.value })) }))) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Days of week"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 } }, weekdayOrder(weekStart).map((n) => [WEEKDAY_LABELS[n], n]).map(([label, n]) => /* @__PURE__ */ React.createElement(
+    ))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.carbLoadEnabled, onChange: (e) => setForm((f) => ({ ...f, carbLoadEnabled: e.target.checked })) }), "Enable carb-loading"), form.carbLoadEnabled && (parseInt(form.durationMin) || 0) < CARB_LOAD_MIN_DURATION && /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100%", fontSize: 11, color: dim } }, "Carb-loading only kicks in for races of ", CARB_LOAD_MIN_DURATION, "+ min \u2014 shorter efforts don't deplete enough glycogen to benefit."), /* @__PURE__ */ React.createElement(RaceGoalFields, { form, setForm })) : form.kind === "single" ? /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Date" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: form.date, onChange: (e) => setForm((f) => ({ ...f, date: e.target.value })) }))) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Days of week"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 } }, weekdayOrder(weekStart).map((n) => [WEEKDAY_LABELS[n], n]).map(([label, n]) => /* @__PURE__ */ React.createElement(
       "button",
       {
         key: n,
@@ -7069,6 +7097,357 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const sc = cal.sessionCost || {};
     const inUse = ACTIVITY_TYPES.reduce((n, t) => n + (sc[t] && sc[t].readyZones || []).length, 0);
     return /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: toggle, style: { padding: "4px 10px", fontSize: 11.5 } }, open ? "Hide" : "Show", " your burn rates by sport and heart-rate zone (", inUse, " of ", ACTIVITY_TYPES.length * 5, " in use)"), open && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 8 } }, /* @__PURE__ */ React.createElement(RtBurnRateTable, { cal })));
+  }
+  const COACH_STANCES = ["conservative", "balanced", "aggressive"];
+  const COACH_VERDICT = {
+    push: { label: "PUSH", color: mint },
+    on_track: { label: "ON TRACK", color: cyan },
+    hold: { label: "HOLD", color: amber },
+    back_off: { label: "BACK OFF", color: coral }
+  };
+  const COACH_SEVERITY = { warn: coral, watch: amber, info: cyan, good: mint };
+  const COACH_FEASIBILITY = {
+    realistic: { label: "realistic", color: mint },
+    stretch: { label: "stretch", color: cyan },
+    ambitious: { label: "ambitious", color: amber },
+    unlikely: { label: "unlikely", color: coral },
+    insufficient_data: { label: "not enough data", color: dim },
+    no_goal: { label: "no goal yet", color: dim }
+  };
+  const COACH_ASSESSMENT = {
+    on_track: { label: "training on course", color: mint },
+    at_risk: { label: "at risk", color: amber },
+    off_track: { label: "off course", color: coral },
+    too_early: { label: "too early to tell", color: dim }
+  };
+  const COACH_HORIZON = { today: "Today", this_week: "This week", this_block: "This block" };
+  const COACH_PHASE = { base: "base", build: "build", peak: "peak", taper: "taper", race_week: "race week" };
+  const COACH_POLL_MS = 2e3;
+  function parseGoalTime(text) {
+    const t = String(text || "").trim();
+    const m = t.match(/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/);
+    if (!m) return null;
+    const h = +m[1], mi = +m[2], s = +(m[3] || 0);
+    if (mi >= 60 || s >= 60) return null;
+    return h * 3600 + mi * 60 + s || null;
+  }
+  function fmtGoalTime(sec) {
+    const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = Math.round(sec % 60);
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  function readCoachDismissed() {
+    try {
+      return JSON.parse(localStorage.getItem("coach-dismissed") || "{}") || {};
+    } catch {
+      return {};
+    }
+  }
+  function coachSuggestionKey(s) {
+    return `${s.kind}:${s.raceId || ""}:${s.key}:${s.value}`;
+  }
+  function fmtSettingValue(v, unit, step) {
+    if (typeof v === "boolean") return v ? "on" : "off";
+    const n = typeof v === "number" ? v : parseFloat(v);
+    if (typeof v === "string" && isNaN(n)) return v;
+    if (isNaN(n)) return String(v);
+    const decimals = step && step < 1 ? (String(step).split(".")[1] || "").length : 0;
+    const u = unit === "days" && n === 1 ? "day" : unit;
+    return `${fmt(n, decimals)}${u ? ` ${u}` : ""}`;
+  }
+  function CoachChip({ color, children, title }) {
+    return /* @__PURE__ */ React.createElement("span", { title, style: {
+      fontFamily: mono,
+      fontSize: 10.5,
+      fontWeight: 600,
+      padding: "2px 7px",
+      borderRadius: 3,
+      border: `1px solid ${color}`,
+      color,
+      whiteSpace: "nowrap"
+    } }, children);
+  }
+  function RaceGoalFields({ form, setForm, compact = false }) {
+    const bad = (form.goalTime || "").trim() && !parseGoalTime(form.goalTime);
+    return /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100%", display: "flex", flexWrap: "wrap", gap: 12, alignItems: "end", marginTop: compact ? 0 : 4 } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 120px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Goal finish time" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        value: form.goalTime || "",
+        placeholder: "h:mm:ss",
+        onChange: (e) => setForm((f) => ({ ...f, goalTime: e.target.value })),
+        style: bad ? { borderColor: coral } : null
+      }
+    ))), /* @__PURE__ */ React.createElement("div", { style: { flex: "0 1 110px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Priority" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: form.goalPriority || "", onChange: (e) => setForm((f) => ({ ...f, goalPriority: e.target.value })) }, /* @__PURE__ */ React.createElement("option", { value: "" }, "\u2014"), /* @__PURE__ */ React.createElement("option", { value: "A" }, "A (target race)"), /* @__PURE__ */ React.createElement("option", { value: "B" }, "B"), /* @__PURE__ */ React.createElement("option", { value: "C" }, "C (training race)")))), !compact && /* @__PURE__ */ React.createElement("div", { style: { flex: "0 1 120px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Distance (km, optional)" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: "number",
+        min: "0",
+        step: "0.1",
+        value: form.raceDistanceKm || "",
+        placeholder: "from name",
+        onChange: (e) => setForm((f) => ({ ...f, raceDistanceKm: e.target.value }))
+      }
+    ))), /* @__PURE__ */ React.createElement("div", { style: { flex: "2 1 220px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Course & goal notes (optional)" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        value: form.goalNotes || "",
+        placeholder: "e.g. hilly bike, hot; last year 5:52",
+        onChange: (e) => setForm((f) => ({ ...f, goalNotes: e.target.value }))
+      }
+    ))), bad && /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 100%", fontSize: 11, color: coral } }, "Use hours and minutes, like 5:30 or 3:05:30."));
+  }
+  function CoachGoalQuestion({ q, race, onSaveRace }) {
+    const [form, setForm] = useState({ goalTime: "", goalPriority: (race == null ? void 0 : race.goalPriority) || "", goalNotes: (race == null ? void 0 : race.goalNotes) || "" });
+    const ok = !!parseGoalTime(form.goalTime);
+    if (!race) return null;
+    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, fontWeight: 600 } }, q.question), q.why && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 2 } }, q.why), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginTop: 4 } }, /* @__PURE__ */ React.createElement(RaceGoalFields, { form, setForm, compact: true }), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-primary",
+        disabled: !ok,
+        style: { marginBottom: 10 },
+        onClick: () => onSaveRace(race, {
+          goalTime: fmtGoalTime(parseGoalTime(form.goalTime)),
+          goalPriority: form.goalPriority || void 0,
+          goalNotes: form.goalNotes.trim() || void 0
+        })
+      },
+      "Save goal"
+    )));
+  }
+  function CoachTextQuestion({ q, onAnswer }) {
+    const [text, setText] = useState("");
+    const [busy, setBusy] = useState(false);
+    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, fontWeight: 600 } }, q.question), q.why && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 2 } }, q.why), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 6 } }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        value: text,
+        onChange: (e) => setText(e.target.value),
+        style: { flex: 1 },
+        placeholder: "Your answer (used in the next AI review)"
+      }
+    ), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        disabled: !text.trim() || busy,
+        onClick: async () => {
+          setBusy(true);
+          try {
+            await onAnswer(q, text.trim());
+            setText("");
+          } finally {
+            setBusy(false);
+          }
+        }
+      },
+      "Answer"
+    )));
+  }
+  function CoachRaceRow({ o, race, onEditGoal }) {
+    const feas = COACH_FEASIBILITY[o.goalFeasibility] || COACH_FEASIBILITY.no_goal;
+    const asm = COACH_ASSESSMENT[o.assessment];
+    const pred = o.predicted;
+    return /* @__PURE__ */ React.createElement("div", { style: { padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 13, color: gold }), /* @__PURE__ */ React.createElement("b", { style: { fontSize: 13 } }, o.name), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, o.date, " \xB7 ", o.daysOut, " days \xB7 ", COACH_PHASE[o.phase] || o.phase), (race == null ? void 0 : race.goalPriority) && /* @__PURE__ */ React.createElement(CoachChip, { color: lavender }, race.goalPriority, "-RACE"), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }), asm && /* @__PURE__ */ React.createElement(CoachChip, { color: asm.color }, asm.label.toUpperCase()), /* @__PURE__ */ React.createElement(CoachChip, { color: feas.color, title: "Goal feasibility" }, o.goalTime ? `GOAL ${o.goalTime} \xB7 ${feas.label.toUpperCase()}` : feas.label.toUpperCase()), race && /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: () => onEditGoal(race), style: { fontSize: 11.5 } }, o.goalTime ? "Edit goal" : "Set goal")), pred && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 6 } }, "Rough estimate from training: ", /* @__PURE__ */ React.createElement("b", { style: { color: "inherit" } }, pred.time), pred.splits && ` (swim ${pred.splits.swim}, bike ${pred.splits.bike}, run ${pred.splits.run}, T ${pred.splits.transitions})`, " ", "\xB7 ", pred.basis), o.reasoning && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginTop: 6, lineHeight: 1.5 } }, o.reasoning), (race == null ? void 0 : race.goalNotes) && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 4 } }, "Notes: ", race.goalNotes));
+  }
+  function CoachSuggestion({ s, current, onApply, onDismiss }) {
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "flex-start", padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.settings, size: 14, color: cyan }), /* @__PURE__ */ React.createElement("div", { style: { flex: 1, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, s.label), s.kind === "race" && /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \xB7 ", s.raceName), ":", " ", fmtSettingValue(current, s.unit, s.step), " \u2192 ", /* @__PURE__ */ React.createElement("b", { style: { color: cyan } }, fmtSettingValue(s.value, s.unit, s.step)), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: dim, marginLeft: 6 } }, s.source === "coach" ? "AI coach" : "rule")), s.reason && /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 3, lineHeight: 1.45 } }, s.reason)), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => onApply(s), style: { padding: "4px 10px", fontSize: 12 } }, "Apply"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => onDismiss(s), style: { padding: "4px 10px", fontSize: 12 } }, "Dismiss"));
+  }
+  function CoachPanel({ profile, setProfile, schedule, onUpdateRace, rows, onOpenSetup }) {
+    var _a, _b, _c, _d, _e, _f, _g;
+    const [ov, setOv] = useState(null);
+    const [error, setError] = useState(null);
+    const [view, setView] = useState(null);
+    const [shown, setShown] = useState(null);
+    const [dismissed, setDismissed] = useState(readCoachDismissed);
+    const [goalEditor, setGoalEditor] = useState(null);
+    const stance = COACH_STANCES.includes(profile.coachStance) ? profile.coachStance : "balanced";
+    const pollRef = useRef(null);
+    const load = useCallback(async () => {
+      try {
+        const res = await fetch(`/api/coach?stance=${stance}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `Coach unavailable (${res.status}).`);
+        setOv(data);
+        setError(null);
+        return data;
+      } catch (e) {
+        setError(e.message || "Coach unavailable.");
+        return null;
+      }
+    }, [stance]);
+    useEffect(() => {
+      const t = setTimeout(load, ov ? 1200 : 0);
+      return () => clearTimeout(t);
+    }, [load, schedule, profile]);
+    useEffect(() => {
+      var _a2;
+      clearTimeout(pollRef.current);
+      if (((_a2 = ov == null ? void 0 : ov.job) == null ? void 0 : _a2.state) === "running") pollRef.current = setTimeout(load, COACH_POLL_MS);
+      return () => clearTimeout(pollRef.current);
+    }, [ov, load]);
+    const runReview = async (ai) => {
+      setError(null);
+      const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
+      const targets = (rows || []).filter((r) => !r.blank && r.date < todayKey && r.target != null).map((r) => ({
+        date: r.date,
+        target: Math.round(r.target),
+        carbTargetG: r.carbTargetG != null ? Math.round(r.carbTargetG) : null,
+        proteinTargetG: r.proteinTargetG != null ? Math.round(r.proteinTargetG) : null,
+        demand: r.demand != null ? Math.round(r.demand) : null
+      }));
+      try {
+        const res = await fetch("/api/coach/review", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stance, ai, targets, tzOffsetMin: -(/* @__PURE__ */ new Date()).getTimezoneOffset() })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok && res.status !== 409) throw new Error(data.error || `Request failed (${res.status}).`);
+        setShown(null);
+        setView(ai ? "review" : null);
+        await load();
+      } catch (e) {
+        setError(e.message);
+      }
+    };
+    const answer = async (q, text) => {
+      const res = await fetch("/api/coach/answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: q.question, answer: text, raceId: q.raceId || null })
+      });
+      if (!res.ok) {
+        setError("Couldn't save the answer.");
+        return;
+      }
+      await load();
+    };
+    const saveRaceGoal = (race, fields) => {
+      const next = { ...race };
+      for (const [k, v] of Object.entries(fields)) {
+        if (v === void 0 || v === "") delete next[k];
+        else next[k] = v;
+      }
+      onUpdateRace(race.id, next);
+      setGoalEditor(null);
+    };
+    const currentOf = (s) => {
+      var _a2, _b2, _c2, _d2, _e2, _f2, _g2;
+      if (s.kind === "race") {
+        const race = schedule.find((e) => e.id === s.raceId);
+        return race ? (_d2 = race[s.key]) != null ? _d2 : (_c2 = (_b2 = (_a2 = ov == null ? void 0 : ov.settings) == null ? void 0 : _a2.race) == null ? void 0 : _b2[s.key]) == null ? void 0 : _c2.default : void 0;
+      }
+      const spec = (_f2 = (_e2 = ov == null ? void 0 : ov.settings) == null ? void 0 : _e2.profile) == null ? void 0 : _f2[s.key];
+      const v = profile[s.key];
+      if (!spec) return v;
+      if (spec.type === "number") {
+        const n = parseFloat(v);
+        return isNaN(n) ? spec.default : n;
+      }
+      if (spec.type === "bool") return v === void 0 || v === null ? spec.default : !!v;
+      return ((_g2 = spec.values) == null ? void 0 : _g2.includes(v)) ? v : spec.default;
+    };
+    const isApplied = (s) => {
+      const cur = currentOf(s);
+      return typeof s.value === "number" ? Math.abs(parseFloat(cur) - s.value) < 1e-9 : cur === s.value;
+    };
+    const apply = (s) => {
+      if (s.kind === "race") {
+        const race = schedule.find((e) => e.id === s.raceId);
+        if (race) onUpdateRace(race.id, { ...race, [s.key]: s.value });
+        return;
+      }
+      const value = s.goalHistory ? String(s.value) : s.value;
+      setProfile((p) => s.goalHistory ? recordGoalHistory(p, { [s.key]: value }) : { ...p, [s.key]: value });
+    };
+    const dismiss = (s) => setDismissed((d) => {
+      const next = { ...d, [coachSuggestionKey(s)]: Date.now() };
+      try {
+        localStorage.setItem("coach-dismissed", JSON.stringify(next));
+      } catch {
+      }
+      return next;
+    });
+    const job = (ov == null ? void 0 : ov.job) || {};
+    const running = job.state === "running";
+    const latest = ov == null ? void 0 : ov.latest;
+    const recentAi = latest && latest.mode === "agent" && Date.now() - Date.parse(latest.createdAt) < 7 * 864e5;
+    const mode = view || (recentAi ? "review" : "live");
+    const review = shown || (mode === "review" ? latest : ov == null ? void 0 : ov.live);
+    const answeredQs = new Set(((ov == null ? void 0 : ov.answers) || []).map((a) => a.question));
+    const races = new Map(schedule.filter((e) => e.kind === "race").map((e) => [e.id, e]));
+    const questions = ((review == null ? void 0 : review.questions) || []).filter((q) => q.kind === "goal_time" ? races.get(q.raceId) && !races.get(q.raceId).goalTime : !answeredQs.has(q.question));
+    const suggestions = ((review == null ? void 0 : review.settingSuggestions) || []).filter((s) => !dismissed[coachSuggestionKey(s)] && !isApplied(s));
+    const verdict = review && (COACH_VERDICT[(_a = review.verdict) == null ? void 0 : _a.status] || COACH_VERDICT.on_track);
+    return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 20, borderColor: verdict && review.verdict.status === "back_off" ? coral : line } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.user, size: 15, color: lavender }), " Coach"), verdict && /* @__PURE__ */ React.createElement(CoachChip, { color: verdict.color }, verdict.label), review && /* @__PURE__ */ React.createElement(CoachChip, { color: review.mode === "agent" ? lavender : dim }, review.mode === "agent" ? "AI REVIEW" : "RULE-BASED CHECKS"), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 }, title: "How hard the coach pushes and how early it pulls you back" }, COACH_STANCES.map((id) => {
+      var _a2, _b2;
+      return /* @__PURE__ */ React.createElement(
+        ChipToggle,
+        {
+          key: id,
+          on: stance === id,
+          color: id === "aggressive" ? coral : id === "conservative" ? mint : cyan,
+          onClick: () => setProfile((p) => ({ ...p, coachStance: id }))
+        },
+        ((_b2 = (_a2 = ov == null ? void 0 : ov.stances) == null ? void 0 : _a2[id]) == null ? void 0 : _b2.label) || id
+      );
+    }))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, ((_b = ov == null ? void 0 : ov.stances) == null ? void 0 : _b[stance]) && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim } }, ov.stances[stance].blurb), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), (ov == null ? void 0 : ov.liveError) && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, ov.liveError), job.state === "error" && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, job.error), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 12 } }, ((_c = ov == null ? void 0 : ov.agent) == null ? void 0 : _c.connected) ? /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => runReview(true), disabled: running }, running && job.useAgent ? "Coach is reviewing\u2026" : "Ask the coach") : /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: dim } }, "For an AI review, connect Claude in", " ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: onOpenSetup, style: { fontSize: 12 } }, "Setup \u2192 Connected apps"), "."), latest && latest.mode === "agent" && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 } }, /* @__PURE__ */ React.createElement(ChipToggle, { on: mode === "review" && !shown, onClick: () => {
+      setShown(null);
+      setView("review");
+    } }, "Last AI review"), /* @__PURE__ */ React.createElement(ChipToggle, { on: mode === "live" && !shown, onClick: () => {
+      setShown(null);
+      setView("live");
+    } }, "Live checks")), ((ov == null ? void 0 : ov.history) || []).length > 1 && /* @__PURE__ */ React.createElement(
+      "select",
+      {
+        className: "inp",
+        value: (shown == null ? void 0 : shown.id) || "",
+        style: { width: "auto", fontSize: 12, padding: "4px 8px" },
+        onChange: async (e) => {
+          if (!e.target.value) {
+            setShown(null);
+            return;
+          }
+          const res = await fetch(`/api/coach/review?id=${encodeURIComponent(e.target.value)}`);
+          if (res.ok) setShown(await res.json());
+        }
+      },
+      /* @__PURE__ */ React.createElement("option", { value: "" }, "Earlier reviews\u2026"),
+      ov.history.slice(1).map((h) => /* @__PURE__ */ React.createElement("option", { key: h.id, value: h.id }, new Date(h.createdAt).toLocaleDateString(), " \xB7 ", h.mode === "agent" ? "AI" : "rules", " \xB7 ", (COACH_VERDICT[h.status] || {}).label || h.status))
+    ), running && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: dim } }, job.stage || "working", "\u2026")), !ov && !error && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginTop: 12 } }, "Looking at your training\u2026"), review && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 13.5, fontWeight: 600 } }, (_d = review.verdict) == null ? void 0 : _d.headline), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginTop: 6, lineHeight: 1.55 } }, review.summary), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, review.mode === "agent" ? `AI review \xB7 ${new Date(review.createdAt).toLocaleString()} \xB7 ${review.model || ""} \xB7 ${(((_e = ov == null ? void 0 : ov.stances) == null ? void 0 : _e[review.stance]) || {}).label || review.stance}` : `Live checks \xB7 ${(((_f = ov == null ? void 0 : ov.stances) == null ? void 0 : _f[review.stance]) || {}).label || review.stance} stance`), questions.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 12, marginTop: 14, padding: "12px 14px", border: `1px solid ${lavender}`, borderRadius: 5 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, fontFamily: mono, color: lavender, fontWeight: 600 } }, "THE COACH ASKS"), questions.map((q) => q.kind === "goal_time" ? /* @__PURE__ */ React.createElement(CoachGoalQuestion, { key: q.id || q.question, q, race: races.get(q.raceId), onSaveRace: saveRaceGoal }) : /* @__PURE__ */ React.createElement(CoachTextQuestion, { key: q.id || q.question, q, onAnswer: answer }))), (review.raceOutlook || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "Races & goals"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, review.raceOutlook.map((o) => /* @__PURE__ */ React.createElement(
+      CoachRaceRow,
+      {
+        key: o.raceId,
+        o,
+        race: races.get(o.raceId),
+        onEditGoal: (race) => setGoalEditor({ race, form: {
+          goalTime: race.goalTime || "",
+          goalPriority: race.goalPriority || "",
+          goalNotes: race.goalNotes || "",
+          raceDistanceKm: race.raceDistanceKm ? String(race.raceDistanceKm) : ""
+        } })
+      }
+    )))), (review.recommendations || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What to do"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.recommendations.map((r, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { fontSize: 12.5, display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 10.5, color: r.priority === 1 ? amber : dim, minWidth: 72 } }, COACH_HORIZON[r.horizon] || r.horizon), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, r.title), r.detail ? ` \u2014 ${r.detail}` : ""))))), suggestions.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "Suggested app settings"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, suggestions.map((s) => /* @__PURE__ */ React.createElement(CoachSuggestion, { key: coachSuggestionKey(s), s, current: currentOf(s), onApply: apply, onDismiss: dismiss })))), (review.findings || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What the coach sees"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.findings.map((f, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { display: "flex", gap: 8, fontSize: 12.5, alignItems: "baseline" } }, /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, background: COACH_SEVERITY[f.severity] || dim, flex: "none", transform: "translateY(-1px)" } }), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, f.title), f.detail ? /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \u2014 ", f.detail) : null)))))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 16, lineHeight: 1.5 } }, "Live checks run on this server. ", /* @__PURE__ */ React.createElement("b", null, "Ask the coach"), " sends a summary of your training, heart rate, HRV / resting HR, food log, weight and race goals to the Anthropic API (billed to the connected key)", ((_g = ov == null ? void 0 : ov.agent) == null ? void 0 : _g.connected) ? `; model ${ov.agent.model}` : "", ". Coaching, not medical advice.")), goalEditor && /* @__PURE__ */ React.createElement(Modal, { title: `Goal for ${goalEditor.race.notes || "race"}`, icon: ICONS.trophy, iconColor: gold, onClose: () => setGoalEditor(null), maxWidth: 620 }, /* @__PURE__ */ React.createElement(RaceGoalFields, { form: goalEditor.form, setForm: (fn) => setGoalEditor((g) => ({ ...g, form: fn(g.form) })) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 14 } }, /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-primary",
+        disabled: (goalEditor.form.goalTime || "").trim() !== "" && !parseGoalTime(goalEditor.form.goalTime),
+        onClick: () => {
+          const f = goalEditor.form, sec = parseGoalTime(f.goalTime);
+          saveRaceGoal(goalEditor.race, {
+            goalTime: sec ? fmtGoalTime(sec) : void 0,
+            goalPriority: f.goalPriority || void 0,
+            goalNotes: (f.goalNotes || "").trim() || void 0,
+            raceDistanceKm: parseFloat(f.raceDistanceKm) > 0 ? parseFloat(f.raceDistanceKm) : void 0
+          });
+        }
+      },
+      "Save"
+    ), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setGoalEditor(null) }, "Cancel"))));
   }
   function RaceTrainingPanel({ status, units, calibrating, calError, onRecalibrate }) {
     const { today, trend, weightKg, cal, active } = status;
