@@ -798,9 +798,10 @@
     const weeks = [];
     const push = raceBuildPush(weeks, startWeek);
     for (let i = 0; i < frame.lead; i++) push({ phase: "lead", label: `Lead-in ${i + 1}` });
+    const span = [0, up + down - 1];
     for (let c = 0; c < frame.cycles; c++) {
-      for (let k = 0; k < up; k++) push({ phase: "build", cycle: c, step: k, label: `Cycle ${c + 1} \xB7 build ${k + 1}` });
-      for (let k = 0; k < down; k++) push({ phase: "recovery", cycle: c, label: `Cycle ${c + 1} \xB7 recovery${down > 1 ? ` ${k + 1}` : ""}` });
+      for (let k = 0; k < up; k++) push({ phase: "build", cycle: c, step: k, n: c, pos: k, span, label: `Cycle ${c + 1} \xB7 build ${k + 1}` });
+      for (let k = 0; k < down; k++) push({ phase: "recovery", cycle: c, n: c, pos: up + k, span, label: `Cycle ${c + 1} \xB7 recovery${down > 1 ? ` ${k + 1}` : ""}` });
     }
     push({ phase: "peak", cycle: frame.cycles, step: Math.max(0, up - 1), label: "Peak week" });
     pushTaper(push, taperWeeks, 0);
@@ -822,10 +823,21 @@
     const name = (src) => `base week ${src + 1}${isDown(src) ? ", recovery" : ""}`;
     const weeks = [];
     const push = raceBuildPush(weeks, startWeek);
+    const leadSpan = [cycleLen - frame.lead, cycleLen - 1];
     for (let i = 0; i < frame.lead; i++) {
       const src = seq[cycleLen - frame.lead + i];
-      push({ phase: "lead", src, down: isDown(src), tick: tick(src), label: `Lead-in (${name(src)})` });
+      push({
+        phase: "lead",
+        src,
+        down: isDown(src),
+        tick: tick(src),
+        n: -1,
+        pos: cycleLen - frame.lead + i,
+        span: leadSpan,
+        label: `Lead-in (${name(src)})`
+      });
     }
+    const span = [0, cycleLen - 1];
     for (let c = 0; c < frame.cycles; c++) {
       seq.forEach((src, k) => push({
         phase: "cycle",
@@ -833,6 +845,9 @@
         src,
         down: isDown(src),
         tick: tick(src),
+        n: c,
+        pos: k,
+        span,
         label: `Cycle ${c + 1} \xB7 week ${k + 1} (${name(src)})`
       }));
     }
@@ -894,7 +909,208 @@
   }
   function designerCopy(schedule, plan, targetFrom, targetTo, replace) {
     const base = replace ? designerDelete(schedule, expandPlannedOccurrences(schedule, targetFrom, targetTo)) : schedule;
-    return base.concat(plan.map((p) => singleFromOccurrence(p.occ, p.date, p.durationMin)));
+    return base.concat(plan.map((p) => {
+      const e = singleFromOccurrence(p.occ, p.date, p.durationMin);
+      if (p.block) e.block = p.block;
+      return e;
+    }));
+  }
+  function newBlockPlanId() {
+    return `build-${newScheduleId()}`;
+  }
+  function blockTagFor(week, plan, slot, q, len) {
+    const tag = { plan, phase: week.phase, slot, q: q || 0 };
+    if (Number.isInteger(week.n)) Object.assign(tag, { n: week.n, pos: week.pos, len, span: week.span });
+    return tag;
+  }
+  function blockOf(s) {
+    return s && s.kind === "single" && s.block && s.block.plan && Number.isInteger(s.block.n) ? s.block : null;
+  }
+  function blockName(n) {
+    return n < 0 ? "Lead-in block" : `Block ${n + 1}`;
+  }
+  function blockWeekMap(schedule, ws) {
+    const votes = /* @__PURE__ */ new Map();
+    for (const s of schedule) {
+      const b = blockOf(s);
+      if (!b) continue;
+      const wk = weekStartKey(s.date, ws);
+      const m = votes.get(wk) || votes.set(wk, /* @__PURE__ */ new Map()).get(wk);
+      const k = `${b.plan}|${b.n}|${b.pos}`;
+      const v = m.get(k) || m.set(k, { b, count: 0 }).get(k);
+      v.count++;
+    }
+    const out = /* @__PURE__ */ new Map();
+    for (const [wk, m] of votes) {
+      let best = null;
+      for (const v of m.values()) if (!best || v.count > best.count) best = v;
+      out.set(wk, { plan: best.b.plan, n: best.b.n, pos: best.b.pos, len: best.b.len, phase: best.b.phase });
+    }
+    return out;
+  }
+  function blockStartIn(weekMap, plan, n) {
+    for (const [wk, w] of weekMap) if (w.plan === plan && w.n === n) return shiftDateKey(wk, -7 * w.pos);
+    return null;
+  }
+  function planBlocks(schedule, plan, ws) {
+    const byN = /* @__PURE__ */ new Map();
+    for (const s of schedule) {
+      const b = blockOf(s);
+      if (b && b.plan === plan && !byN.has(b.n)) byN.set(b.n, { n: b.n, span: b.span || [0, (b.len || 1) - 1] });
+    }
+    const map = blockWeekMap(schedule, ws);
+    return Array.from(byN.values()).map((t) => ({ ...t, start: blockStartIn(map, plan, t.n) })).filter((t) => t.start).sort((a, b) => a.n - b.n);
+  }
+  function findBlockEdit(before, after, ws) {
+    if (before === after) return null;
+    const beforeById = new Map(before.map((s) => [s.id, s]));
+    const afterIds = new Set(after.map((s) => s.id));
+    const changed = [];
+    for (const s of after) {
+      const o = beforeById.get(s.id);
+      if (!o) changed.push(s);
+      else if (o !== s && JSON.stringify(o) !== JSON.stringify(s)) changed.push(o, s);
+    }
+    for (const o of before) if (!afterIds.has(o.id)) changed.push(o);
+    if (!changed.length) return null;
+    const mapB = blockWeekMap(before, ws), mapA = blockWeekMap(after, ws);
+    let hit = null;
+    for (const e of changed) {
+      if (e.kind !== "single" || !e.date) continue;
+      const wk = weekStartKey(e.date, ws);
+      const w = mapB.get(wk) || mapA.get(wk);
+      if (!w) continue;
+      if (hit && (hit.plan !== w.plan || hit.n !== w.n)) return null;
+      if (!hit) hit = { plan: w.plan, n: w.n, len: w.len, positions: /* @__PURE__ */ new Set() };
+      hit.positions.add(w.pos);
+    }
+    return hit && { ...hit, positions: Array.from(hit.positions).sort((a, b) => a - b) };
+  }
+  function propagateBlockEdit(before, after, edit, targets, { ws = 0, dayLimits = null } = {}) {
+    var _a, _b;
+    const { plan, n } = edit;
+    const none = { schedule: after, targets: [] };
+    const inBlock = (s, nn) => {
+      const b = blockOf(s);
+      return !!b && b.plan === plan && b.n === nn;
+    };
+    const srcBefore = before.filter((s) => inBlock(s, n));
+    const srcBeforeById = new Map(srcBefore.map((s) => [s.id, s]));
+    const beforeIds = new Set(before.map((s) => s.id));
+    const planTags = before.concat(after).map((s) => blockOf(s)).filter((b) => b && b.plan === plan);
+    const proto = planTags.find((b) => b.n === n) || planTags[0];
+    if (!proto) return none;
+    const len = proto.len || 1, q = proto.q || 0;
+    let nextSlot = 1 + planTags.reduce((m, b) => Number.isInteger(b.slot) && b.slot > m ? b.slot : m, -1);
+    const phaseAt = (nn, p) => {
+      let any = null;
+      for (const b of planTags) if (b.pos === p) {
+        if (b.n === nn) return b.phase;
+        any = any || b.phase;
+      }
+      return any || proto.phase;
+    };
+    const spanOf = (nn) => {
+      const b = planTags.find((t) => t.n === nn && t.span);
+      return b ? b.span : [0, len - 1];
+    };
+    const tagFor = (nn, p, slot) => ({ plan, phase: phaseAt(nn, p), slot, q, n: nn, pos: p, len, span: spanOf(nn) });
+    const mapB = blockWeekMap(before, ws), mapA = blockWeekMap(after, ws);
+    const srcStart = blockStartIn(mapB, plan, n) || blockStartIn(mapA, plan, n);
+    if (!srcStart) return none;
+    const retag = /* @__PURE__ */ new Map();
+    const arrangement = /* @__PURE__ */ new Map();
+    const memberIds = /* @__PURE__ */ new Set();
+    for (const p of edit.positions) {
+      const sw = shiftDateKey(srcStart, 7 * p), end = shiftDateKey(sw, 6);
+      const list = [];
+      for (const s of after) {
+        if (s.kind !== "single" || s.date < sw || s.date > end) continue;
+        const b = blockOf(s);
+        const was = srcBeforeById.get(s.id);
+        const mine = b && b.plan === plan && b.n === n;
+        if (!mine && !was && (beforeIds.has(s.id) || b)) continue;
+        const slot = mine && Number.isInteger(b.slot) ? b.slot : was && Number.isInteger(was.block.slot) ? was.block.slot : nextSlot++;
+        list.push({ s, slot, off: daysBetweenKeys(sw, s.date) });
+        memberIds.add(s.id);
+        const tag = tagFor(n, p, slot);
+        if (JSON.stringify(s.block) !== JSON.stringify(tag)) retag.set(s.id, { ...s, block: tag });
+      }
+      arrangement.set(p, list);
+    }
+    for (const s of after) {
+      if (inBlock(s, n) && edit.positions.includes(s.block.pos) && !memberIds.has(s.id)) {
+        const { block, ...rest } = s;
+        retag.set(s.id, rest);
+      }
+    }
+    const total = (list) => list.reduce((a, s) => a + (s.durationMin || 0), 0);
+    const typeOf = (s) => normalizeActivityType(s.activityType);
+    const ratio = (num, den) => num > 0 && den > 0 ? num / den : null;
+    const slotMinutes = (list) => {
+      const m = /* @__PURE__ */ new Map();
+      for (const s of list) m.set(s.block.slot, (m.get(s.block.slot) || 0) + (s.durationMin || 0));
+      return m;
+    };
+    const srcSlotMin = slotMinutes(srcBefore);
+    const removeIds = /* @__PURE__ */ new Set();
+    const added = [];
+    const stats = [];
+    for (const tn of targets) {
+      if (tn === n) continue;
+      const tCur = after.filter((s) => inBlock(s, tn));
+      const tStart = blockStartIn(mapA, plan, tn) || shiftDateKey(srcStart, 7 * len * (tn - n));
+      const span = spanOf(tn);
+      const tSlotMin = slotMinutes(tCur);
+      const stat = { n: tn, beforeMin: 0, afterMin: 0, sessions: 0 };
+      for (const p of edit.positions) {
+        if (p < span[0] || p > span[1]) continue;
+        const tw = shiftDateKey(tStart, 7 * p);
+        const tP = tCur.filter((s) => s.block.pos === p);
+        const sP = srcBefore.filter((s) => s.block.pos === p);
+        const weekR = (_b = (_a = ratio(total(tP), total(sP))) != null ? _a : ratio(total(tCur), total(srcBefore))) != null ? _b : 1;
+        const sportR = (t) => {
+          var _a2;
+          return (_a2 = ratio(total(tP.filter((s) => typeOf(s) === t)), total(sP.filter((s) => typeOf(s) === t)))) != null ? _a2 : weekR;
+        };
+        const reuse = /* @__PURE__ */ new Map();
+        for (const s of tP) {
+          removeIds.add(s.id);
+          if (!reuse.has(s.block.slot)) reuse.set(s.block.slot, s.id);
+        }
+        stat.beforeMin += total(tP);
+        const week = [];
+        for (const { s, slot, off } of arrangement.get(p) || []) {
+          const sb = srcSlotMin.get(slot), tb = tSlotMin.get(slot);
+          let dur;
+          if (sb > 0 && tb > 0 && s.durationMin === sb) dur = tb;
+          else {
+            dur = s.durationMin * (sb > 0 && tb > 0 ? tb / sb : sportR(typeOf(s)));
+            dur = Math.max(1, Math.round(q ? quantizeMinutes(dur, q) : dur));
+          }
+          const date = shiftDateKey(tw, off);
+          const e = singleFromOccurrence(plannedOccurrence(s, date), date, dur);
+          if (reuse.has(slot)) {
+            e.id = reuse.get(slot);
+            reuse.delete(slot);
+          }
+          e.block = tagFor(tn, p, slot);
+          week.push(e);
+        }
+        if (dayLimits) {
+          const capped = capDayDurations(week, dayLimits, q);
+          week.forEach((e, i) => {
+            e.durationMin = capped[i];
+          });
+        }
+        stat.afterMin += total(week);
+        stat.sessions += week.length;
+        added.push(...week);
+      }
+      stats.push(stat);
+    }
+    const schedule = after.filter((s) => !removeIds.has(s.id)).map((s) => retag.get(s.id) || s).concat(added);
+    return { schedule, targets: stats };
   }
   function expandRepeatingToSingles(entry) {
     const out = [];
@@ -5264,8 +5480,10 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       if (entry) setEditor({ id, dateKey, form: scheduleFormFromEntry(entry) });
     }
     function saveEditor(entry) {
-      if (editor.id) onUpdate(editor.id, entry);
-      else onAdd(entry);
+      if (editor.id) {
+        const old = schedule.find((s) => s.id === editor.id);
+        onUpdate(editor.id, old && old.block && entry.kind === "single" ? { ...entry, block: old.block } : entry);
+      } else onAdd(entry);
       setEditor(null);
     }
     function skipOccurrence(entry, dateKey) {
@@ -5888,7 +6106,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
   function DesignerTooltip({ active, payload, label }) {
     if (!active || !payload || !payload.length) return null;
     const row = payload[0].payload;
-    return /* @__PURE__ */ React.createElement("div", { style: { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper } }, /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginBottom: 6 } }, "Week of ", fmtWeekKey(label, true)), ACTIVITY_TYPES.filter((t) => row[t] > 0).map((t) => /* @__PURE__ */ React.createElement("div", { key: t, style: { display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 6 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" } }), t), /* @__PURE__ */ React.createElement("span", null, fmtHours(row[t] * 60)))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", gap: 16, marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("span", null, "Total \xB7 ", row.count, " session", row.count === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("span", null, fmtHours(row.total * 60))), row.races.map((r) => /* @__PURE__ */ React.createElement("div", { key: r.id, style: { display: "flex", alignItems: "center", gap: 6, marginTop: 4, color: paper } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 11, color: gold }), " ", r.notes || r.activityType, " \xB7 ", r.raceDate)), /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 6, fontSize: 10.5 } }, "click to select \xB7 shift-click: range \xB7 ctrl/\u2318-click: add/drop week"));
+    return /* @__PURE__ */ React.createElement("div", { style: { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper } }, /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginBottom: row.block ? 2 : 6 } }, "Week of ", fmtWeekKey(label, true)), row.block && /* @__PURE__ */ React.createElement("div", { style: { color: lavender, marginBottom: 6 } }, blockName(row.block.n), " \xB7 week ", row.block.pos + 1, " of ", row.block.len), ACTIVITY_TYPES.filter((t) => row[t] > 0).map((t) => /* @__PURE__ */ React.createElement("div", { key: t, style: { display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 6 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" } }), t), /* @__PURE__ */ React.createElement("span", null, fmtHours(row[t] * 60)))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", gap: 16, marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("span", null, "Total \xB7 ", row.count, " session", row.count === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("span", null, fmtHours(row.total * 60))), row.races.map((r) => /* @__PURE__ */ React.createElement("div", { key: r.id, style: { display: "flex", alignItems: "center", gap: 6, marginTop: 4, color: paper } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 11, color: gold }), " ", r.notes || r.activityType, " \xB7 ", r.raceDate)), /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 6, fontSize: 10.5 } }, "click to select \xB7 shift-click: range \xB7 ctrl/\u2318-click: add/drop week"));
   }
   function DesignerWeekTick({ x, y, payload, index, step, raceWeeks, selWeekSet }) {
     const wk = payload.value;
@@ -5994,6 +6212,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     )), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 9.5, color: dim, marginTop: 2 } }, setProgress ? `scale % \xB7 +%/${progressWord}` : "scale %"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10.5, color: dim, fontFamily: mono, marginTop: 2 } }, srcBySport[t] > 0 ? /* @__PURE__ */ React.createElement(React.Fragment, null, fmtHours(srcBySport[t]), " \u2192 ", fmtHours(afterBySport[t]), lastBySport && (lastLabel || reps > 1) ? /* @__PURE__ */ React.createElement(React.Fragment, null, " \u2026 ", lastLabel || `#${reps}`, " ", fmtHours(lastBySport[t])) : null) : "none selected"))), /* @__PURE__ */ React.createElement("button", { type: "button", className: "btn-ghost", onClick: onReset, style: { alignSelf: "center", padding: "6px 10px", fontSize: 12 } }, "Reset"));
   }
   const PHASE_TICK = { lead: "L", build: "B", recovery: "R", peak: "P", taper: "T" };
+  const BLOCK_PHASE_LABELS = { build: "build week", recovery: "recovery week", cycle: "base-cycle week", lead: "lead-in" };
   function PlanPreviewTooltip({ active, payload }) {
     if (!active || !payload || !payload.length) return null;
     const row = payload[0].payload;
@@ -6128,7 +6347,10 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const cycleDesc = isCycle ? `${cycleLen}-week` : `${X}:${Y}`;
     function apply() {
       if (!plan.length || overlaps) return;
-      const next = designerCopy(schedule, plan, startWeek, dayBeforeRace, replace);
+      const planId = newBlockPlanId();
+      const slotOf = new Map(base.map((o, i) => [o, i]));
+      const tagged = plan.map((p) => ({ ...p, block: blockTagFor(layout.weeks[p.rep], planId, slotOf.get(p.occ), quant, cycleLen) }));
+      const next = designerCopy(schedule, tagged, startWeek, dayBeforeRace, replace);
       commit(next, `${isCycle ? "Base-cycle" : "Periodized"} build \u2192 ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}\xD7 ${cycleDesc}${isCycle ? " cycle" : ""}, peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " \u2014 switch the chart to Planned to see them" : ""}`);
       onShowRange(startWeek, layout.raceWeek);
     }
@@ -6270,6 +6492,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const chartTo = shiftDateKey(chartFrom, chartWeeks * 7 - 1);
     const occsFor = (from, to) => source === "planned" ? expandPlannedOccurrences(schedule, from, to) : actualOccurrences(activityLibrary, from, to);
     const races = useMemo(() => getRaces(schedule), [schedule]);
+    const weekBlocks = useMemo(() => blockWeekMap(schedule, ws), [schedule, ws]);
     const weeks = useMemo(() => {
       const rows = [];
       for (let i = 0; i < chartWeeks; i++) {
@@ -6292,9 +6515,10 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       }
       for (const row of rows) {
         for (const t of ACTIVITY_TYPES) row[t] = Math.round(row[t] * 100) / 100;
+        if (source === "planned") row.block = weekBlocks.get(row.wk) || null;
       }
       return rows;
-    }, [schedule, activityLibrary, source, chartFrom, chartWeeks]);
+    }, [schedule, activityLibrary, source, chartFrom, chartWeeks, weekBlocks]);
     const raceWeeks = useMemo(() => new Set(weeks.filter((w) => w.races.length).map((w) => w.wk)), [weeks]);
     const typeTotals = useMemo(() => {
       const out = {};
@@ -6363,7 +6587,8 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       else n.add(v);
       return n;
     });
-    function commit(next, label) {
+    function commit(next, label, { track = true } = {}) {
+      if (track) noteEdit();
       setUndo({ before: schedule, after: next, label });
       onReplaceSchedule(next);
       setNotice({ kind: "success", text: label });
@@ -6374,6 +6599,59 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       onReplaceSchedule(undo.before);
       setNotice({ kind: "success", text: `Undid: ${undo.label}` });
       setUndo(null);
+    }
+    const editBase = useRef(null);
+    const [blockEdit, setBlockEdit] = useState(null);
+    const [blockSync, setBlockSync] = useState(null);
+    function noteEdit() {
+      editBase.current = schedule;
+    }
+    const onAddTracked = (e) => {
+      noteEdit();
+      onAdd(e);
+    };
+    const onUpdateTracked = (id, e) => {
+      noteEdit();
+      onUpdate(id, e);
+    };
+    const onDeleteTracked = (id) => {
+      noteEdit();
+      onDelete(id);
+    };
+    useEffect(() => {
+      const base = editBase.current;
+      editBase.current = null;
+      const hit = base ? findBlockEdit(base, schedule, ws) : null;
+      setBlockEdit((cur) => {
+        if (cur) {
+          const again = findBlockEdit(cur.before, schedule, ws);
+          if (again && again.plan === cur.plan && again.n === cur.n) return { ...cur, positions: again.positions };
+          if (hit && hit.plan === cur.plan && hit.n === cur.n) return null;
+        }
+        if (!hit) return null;
+        return planBlocks(schedule, hit.plan, ws).some((b) => b.n !== hit.n) ? { ...hit, before: base } : null;
+      });
+    }, [schedule]);
+    useEffect(() => {
+      setBlockEdit(null);
+      setBlockSync(null);
+    }, [ws]);
+    const editBlocks = blockEdit ? planBlocks(schedule, blockEdit.plan, ws) : [];
+    const blockHasWeek = (b, p) => p >= b.span[0] && p <= b.span[1];
+    const blockSyncTargets = blockEdit ? editBlocks.filter((b) => b.n !== blockEdit.n && blockEdit.positions.some((p) => blockHasWeek(b, p))) : [];
+    const blockIsPast = (b) => blockEdit.positions.every((p) => !blockHasWeek(b, p) || shiftDateKey(b.start, 7 * p) < thisWeek);
+    const blockWeeksText = (positions) => `week${positions.length === 1 ? "" : "s"} ${positions.map((p) => p + 1).join(", ")}`;
+    function openBlockSync() {
+      setBlockSync({ targets: new Set(blockSyncTargets.filter((b) => !blockIsPast(b)).map((b) => b.n)), cap: !!dayLimits });
+    }
+    function applyBlockSync() {
+      const targets = blockSyncTargets.filter((b) => blockSync.targets.has(b.n)).map((b) => b.n);
+      if (!targets.length) return;
+      const res = propagateBlockEdit(blockEdit.before, schedule, blockEdit, targets, { ws, dayLimits: blockSync.cap ? dayLimits : null });
+      const sessions = res.targets.reduce((a, t) => a + t.sessions, 0);
+      commit(res.schedule, `Gave ${targets.length} other block${targets.length === 1 ? "" : "s"} the arrangement of ${blockName(blockEdit.n)}'s ${blockWeeksText(blockEdit.positions)} (${sessions} session${sessions === 1 ? "" : "s"})`, { track: false });
+      setBlockEdit(null);
+      setBlockSync(null);
     }
     const sportMinutes = (list, typeOf, minOf) => {
       const out = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, 0]));
@@ -6530,6 +6808,12 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["limits", "Day limits"], ["templates", "Templates"], ["shift", "Shift"], ["repeat", "Add repeating"], ["delete", "Delete"]];
     const smallInp = { width: 90, padding: "6px 8px", fontSize: 13 };
     const needSel = !sel ? "Select a week on the chart (or set a date range) first." : selected.length === 0 ? "Nothing in the selection \u2014 widen the range or relax the filters." : null;
+    const blockSyncPreview = blockEdit && blockSync ? propagateBlockEdit(blockEdit.before, schedule, blockEdit, blockSyncTargets.map((b) => b.n), { ws, dayLimits: blockSync.cap ? dayLimits : null }) : null;
+    const selBlock = !isActual && isSingleWeek ? weekBlocks.get(selFrom) : null;
+    const selBlockInfo = selBlock ? (() => {
+      const bs = planBlocks(schedule, selBlock.plan, ws);
+      return { ...selBlock, count: bs.filter((b) => b.n >= 0).length, me: bs.find((b) => b.n === selBlock.n) };
+    })() : null;
     return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 20, gridTemplateColumns: "repeat(auto-fit, minmax(min(440px, 100%), 1fr))", alignItems: "start" } }, /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22, gridColumn: "1 / -1" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7, marginRight: "auto" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.barChart, size: 16, color: cyan }), " Training designer \xB7 weekly volume"), /* @__PURE__ */ React.createElement("div", { role: "tablist", "aria-label": "Volume source", style: { display: "flex", gap: 4 } }, [["planned", "Planned"], ["actual", "Actual (synced)"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
       "button",
       {
@@ -6647,7 +6931,15 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         style: { padding: "8px 10px", display: "flex" }
       },
       /* @__PURE__ */ React.createElement(Icon, { path: ICONS.chevronRight, size: 15, color: paper })
-    ))), /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Zones"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 } }, [1, 2, 3, 4, 5].map((z) => /* @__PURE__ */ React.createElement(ChipToggle, { key: z, on: zoneFilter.has(z), onClick: () => toggleIn(setZoneFilter, z) }, "Z", z))), /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Weekdays"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 } }, weekdayOrder(ws).map((n) => /* @__PURE__ */ React.createElement(ChipToggle, { key: n, on: dayFilter.has(n), onClick: () => toggleIn(setDayFilter, n) }, WEEKDAY_LABELS[n]))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginBottom: 12 } }, /* @__PURE__ */ React.createElement(Field, { label: "Min duration (min)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", value: minDur, onChange: (e) => setMinDur(e.target.value), style: smallInp })), /* @__PURE__ */ React.createElement(Field, { label: "Max duration (min)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", value: maxDur, onChange: (e) => setMaxDur(e.target.value), style: smallInp })), (filtersActive || excluded.size > 0) && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: resetFilters, style: { padding: "7px 10px", fontSize: 12 } }, "Reset filters")), !sel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "No selection yet \u2014 click a week on the chart.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("b", null, selected.length), " of ", rangeOccs.length, " session", rangeOccs.length === 1 ? "" : "s", " selected \xB7 ", /* @__PURE__ */ React.createElement("b", null, fmtHours(selectedMin)), /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \xB7 ", isMultiRange ? `${selWeeks.length} weeks: ${ranges.map((r) => `${r.from} \u2192 ${r.to}`).join(", ")}` : `${selFrom} \u2192 ${selTo}`)), /* @__PURE__ */ React.createElement("div", { style: { maxHeight: 320, overflowY: "auto", border: `1px solid ${line}`, borderRadius: 5 } }, rangeOccs.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, padding: 10 } }, "No ", isActual ? "synced activities" : "planned sessions", " in this range."), rangeOccs.map((o) => {
+    ))), selBlockInfo && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginBottom: 12, lineHeight: 1.5, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", { style: { flex: "1 1 240px" } }, /* @__PURE__ */ React.createElement("span", { style: { color: lavender, fontWeight: 600 } }, blockName(selBlockInfo.n), selBlockInfo.n >= 0 ? ` of ${selBlockInfo.count}` : "", " \xB7 week ", selBlockInfo.pos + 1, " of ", selBlockInfo.len), BLOCK_PHASE_LABELS[selBlockInfo.phase] ? ` (${BLOCK_PHASE_LABELS[selBlockInfo.phase]})` : "", " of a template build. Change its sessions (here, or in the week below) and you can then give the same week of the other blocks the same arrangement."), selBlockInfo.me && /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        style: { padding: "5px 10px", fontSize: 12 },
+        onClick: () => setRange(shiftDateKey(selBlockInfo.me.start, 7 * selBlockInfo.me.span[0]), shiftDateKey(selBlockInfo.me.start, 7 * selBlockInfo.me.span[1] + 6))
+      },
+      "Select whole block"
+    )), /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Zones"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 } }, [1, 2, 3, 4, 5].map((z) => /* @__PURE__ */ React.createElement(ChipToggle, { key: z, on: zoneFilter.has(z), onClick: () => toggleIn(setZoneFilter, z) }, "Z", z))), /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Weekdays"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 } }, weekdayOrder(ws).map((n) => /* @__PURE__ */ React.createElement(ChipToggle, { key: n, on: dayFilter.has(n), onClick: () => toggleIn(setDayFilter, n) }, WEEKDAY_LABELS[n]))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginBottom: 12 } }, /* @__PURE__ */ React.createElement(Field, { label: "Min duration (min)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", value: minDur, onChange: (e) => setMinDur(e.target.value), style: smallInp })), /* @__PURE__ */ React.createElement(Field, { label: "Max duration (min)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", value: maxDur, onChange: (e) => setMaxDur(e.target.value), style: smallInp })), (filtersActive || excluded.size > 0) && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: resetFilters, style: { padding: "7px 10px", fontSize: 12 } }, "Reset filters")), !sel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "No selection yet \u2014 click a week on the chart.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("b", null, selected.length), " of ", rangeOccs.length, " session", rangeOccs.length === 1 ? "" : "s", " selected \xB7 ", /* @__PURE__ */ React.createElement("b", null, fmtHours(selectedMin)), /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \xB7 ", isMultiRange ? `${selWeeks.length} weeks: ${ranges.map((r) => `${r.from} \u2192 ${r.to}`).join(", ")}` : `${selFrom} \u2192 ${selTo}`)), /* @__PURE__ */ React.createElement("div", { style: { maxHeight: 320, overflowY: "auto", border: `1px solid ${line}`, borderRadius: 5 } }, rangeOccs.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, padding: 10 } }, "No ", isActual ? "synced activities" : "planned sessions", " in this range."), rangeOccs.map((o) => {
       const ok = passesFilter(o);
       const on = ok && !excluded.has(o.key);
       return /* @__PURE__ */ React.createElement("label", { key: o.key, style: { display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", fontSize: 12, borderBottom: `1px solid ${line}`, cursor: ok ? "pointer" : "default", opacity: ok ? 1 : 0.45 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: on, disabled: !ok, onChange: () => toggleIn(setExcluded, o.key) }), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, color: dim, minWidth: 92 } }, WEEKDAY_LABELS[weekdayOfKey(o.date)], " ", o.date.slice(5)), /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[o.activityType] || dim, display: "inline-block", flexShrink: 0 } }), /* @__PURE__ */ React.createElement("span", { style: { fontWeight: 600 } }, o.activityType, " Z", o.zone, " \xB7 ", o.durationMin, "m"), /* @__PURE__ */ React.createElement("span", { style: { color: dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 } }, o.notes, o.recurring ? " \xB7 recurring" : "", o.source ? ` \xB7 plan: ${o.source}` : "", !ok ? " \xB7 filtered out" : ""));
@@ -6817,9 +7109,9 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       ScheduleTab,
       {
         schedule,
-        onAdd,
-        onUpdate,
-        onDelete,
+        onAdd: onAddTracked,
+        onUpdate: onUpdateTracked,
+        onDelete: onDeleteTracked,
         stravaData,
         intervalsData,
         matchOverrides,
@@ -6834,7 +7126,42 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         embedWeekStart: selFrom,
         highlightKeys: isActual ? null : selectedKeys
       }
-    )), repeatForm && /* @__PURE__ */ React.createElement(Modal, { title: "Add repeating sessions", onClose: () => setRepeatForm(null), icon: ICONS.calendar, maxWidth: 720 }, /* @__PURE__ */ React.createElement(
+    )), blockEdit && blockSyncTargets.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { gridColumn: "1 / -1", position: "sticky", bottom: 12, zIndex: 5 } }, /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "12px 16px", border: `1px solid ${lavender}`, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", boxShadow: "0 6px 24px rgba(0,0,0,0.35)" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.copy, size: 15, color: lavender }), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12.5, flex: "1 1 260px", lineHeight: 1.5 } }, "You changed ", /* @__PURE__ */ React.createElement("b", null, blockName(blockEdit.n)), "'s ", blockWeeksText(blockEdit.positions), " of a template build. Update the same ", blockEdit.positions.length === 1 ? "week" : "weeks", " in the other ", blockSyncTargets.length, " block", blockSyncTargets.length === 1 ? "" : "s", " too?"), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: openBlockSync, style: { padding: "7px 12px", fontSize: 12.5 } }, "Update other blocks\u2026"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setBlockEdit(null), style: { padding: "7px 12px", fontSize: 12.5 } }, "Just this block"))), blockEdit && blockSync && /* @__PURE__ */ React.createElement(Modal, { title: "Update the other blocks", onClose: () => setBlockSync(null), icon: ICONS.copy, iconColor: lavender, maxWidth: 620 }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, lineHeight: 1.55, marginBottom: 12 } }, "Each block ticked below gets ", blockName(blockEdit.n), "'s ", blockWeeksText(blockEdit.positions), " as ", blockEdit.positions.length === 1 ? "it is" : "they are", " now \u2014 the same sessions on the same weekdays, with the same sport, zone, notes and start time \u2014 at its own level: a session it already has changes by the same % you changed it here (unchanged here stays as it is there); a new one is sized by that block's volume of the sport. Other sessions in those weeks are left alone."), /* @__PURE__ */ React.createElement("div", { style: { border: `1px solid ${line}`, borderRadius: 5, marginBottom: 12 } }, blockSyncTargets.map((b) => {
+      const st = blockSyncPreview && blockSyncPreview.targets.find((t) => t.n === b.n);
+      const on = blockSync.targets.has(b.n);
+      const past = blockIsPast(b);
+      const missing = blockEdit.positions.filter((p) => !blockHasWeek(b, p));
+      return /* @__PURE__ */ React.createElement("label", { key: b.n, style: { display: "flex", alignItems: "center", gap: 8, padding: "7px 10px", fontSize: 12.5, borderBottom: `1px solid ${line}`, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: on, onChange: () => setBlockSync((bs) => {
+        const t = new Set(bs.targets);
+        if (t.has(b.n)) t.delete(b.n);
+        else t.add(b.n);
+        return { ...bs, targets: t };
+      }) }), /* @__PURE__ */ React.createElement("span", { style: { fontWeight: 600, minWidth: 110 } }, blockName(b.n)), /* @__PURE__ */ React.createElement("span", { style: { color: dim, flex: 1 } }, "from ", fmtWeekKey(shiftDateKey(b.start, 7 * b.span[0]), true), past ? " \xB7 past" : "", missing.length ? ` \xB7 has no ${blockWeeksText(missing)}` : ""), st && /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono } }, fmtHours(st.beforeMin), " \u2192 ", fmtHours(st.afterMin)));
+    })), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginBottom: 10 } }, /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        style: { padding: "4px 9px", fontSize: 11.5 },
+        onClick: () => setBlockSync((bs) => ({ ...bs, targets: new Set(blockSyncTargets.map((b) => b.n)) }))
+      },
+      "All"
+    ), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        style: { padding: "4px 9px", fontSize: 11.5 },
+        onClick: () => setBlockSync((bs) => ({ ...bs, targets: new Set(blockSyncTargets.filter((b) => b.n > blockEdit.n).map((b) => b.n)) }))
+      },
+      "Later blocks only"
+    ), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        style: { padding: "4px 9px", fontSize: 11.5 },
+        onClick: () => setBlockSync((bs) => ({ ...bs, targets: /* @__PURE__ */ new Set() }))
+      },
+      "None"
+    )), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 14, opacity: dayLimits ? 1 : 0.55 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: blockSync.cap && !!dayLimits, disabled: !dayLimits, onChange: (e) => setBlockSync((bs) => ({ ...bs, cap: e.target.checked })) }), "Cap each day at its day limit", !dayLimits ? " (none set \u2014 see Day limits)" : ""), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: !blockSync.targets.size, onClick: applyBlockSync }, "Update ", blockSync.targets.size, " block", blockSync.targets.size === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setBlockSync(null) }, "Cancel")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 10 } }, "Undo is available afterwards, until the schedule changes again.")), repeatForm && /* @__PURE__ */ React.createElement(Modal, { title: "Add repeating sessions", onClose: () => setRepeatForm(null), icon: ICONS.calendar, maxWidth: 720 }, /* @__PURE__ */ React.createElement(
       ScheduleEntryEditor,
       {
         initialForm: repeatForm,

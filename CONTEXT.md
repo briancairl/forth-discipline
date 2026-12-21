@@ -468,6 +468,26 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
     before the peak ends with its recovery. Lead-in weeks are the cycle's last weeks in that order, unscaled; the
     peak and taper are built from one base week ("Peak from", default the biggest build week) at Peak % of the
     next cycle's level.
+  **Template blocks** (the N-week blocks as semantic groups). Every session a race-build template writes carries
+  `block: { plan, phase, slot, q }` (`blockTagFor`): `plan` = one id per build, `slot` = the base session it was built
+  from (the same slot in every week built from it), `q` = the build's quantize step; sessions in the repeating blocks
+  also get `n` (block number; -1 = the partial lead-in block of a base-cycle build), `pos` (week within the block),
+  `len` (N) and `span` ([first, last] pos that block has). Week-mode lead-in weeks, the peak and the taper have no `n`.
+  The tag survives designer operations and calendar edits (`ScheduleTab.saveEditor` keeps it); Copy forward copies
+  don't get one. `blockWeekMap` (week → block week, by majority of its tagged sessions) drives the chart tooltip
+  ("Block 2 · week 3 of 4") and, for a single-week selection, a line in the Selection card with "Select whole block".
+  **Pushing an edit to the other blocks**: every designer edit (operations via `commit`, and the embedded week's
+  add/edit/delete) notes the schedule it started from; an effect runs `findBlockEdit(before, now)` and, when the change
+  lands in the weeks of one block of a plan, a sticky bar offers "Update other blocks…" (further edits to the same
+  block keep the first starting point; editing it back, undo, or an edit in another block clears it). The dialog lists
+  the plan's other blocks that have those weeks (past ones unticked; All / Later blocks only / None), each with its
+  hours before → after, and a cap-at-day-limits box. `propagateBlockEdit` then, per touched week, replaces the target
+  block's tagged sessions in that week with a copy of the edited week (same weekdays, sport, zone, notes, start time,
+  brick links, fueling) at the target's level: a session whose slot the target has gets the target's duration × the
+  change made here (unchanged stays exactly as it was, and keeps its id); a new one is scaled by the target's / source's
+  minutes of that sport in that week before (else the week's, else the block's), quantized to `q`; then the day cap.
+  Untagged sessions in target weeks are left alone. New sessions in the edited block get a fresh slot. One commit,
+  undoable.
   Rules: races are never selected, edited, copied
   or deleted; a changed day of a recurring series is split out as a single (series gets a `skipDates` entry);
   an edited plan-imported single loses `source` (kept as `editedFrom`) so a re-import doesn't undo it — the
