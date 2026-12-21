@@ -923,16 +923,31 @@ function finishPlan(plan, { quantStep = 0, quantMode = "nearest", dayLimits = nu
 //
 // Both race-build templates lay weeks out from startWeek to the race:
 // lead-in weeks first (whatever is left over that doesn't fill a whole
-// cycle), full cycles, one peak week, then `taperWeeks` taper weeks, the
-// last of which is race week. Each laid-out week names the base week it's
+// cycle), the cycles, then the peak block — always 2 weeks: a recovery week,
+// then the peak week — then `taperWeeks` taper weeks, the last of which is
+// race week. The peak block breaks the N-week sequence: the last cycle stops
+// after its build weeks (its trailing recovery weeks, `tail`, are dropped),
+// since the peak block's own recovery week takes their place; so the peak
+// always follows a recovery week, and never two in a row. Each laid-out week names the base week it's
 // built from (`src`, an index into the base weeks; 0 when there's one).
-// Both return null when the race is too close for the peak + taper.
-function raceBuildFrame(startWeek, raceDate, weekStart, cycleLen, taperWeeks) {
+// Weeks of the repeating N-week blocks also carry `n` (the block: 0, 1, …;
+// -1 for the partial block of lead-in weeks in a base cycle), `pos` (the
+// week's place in an N-week block, 0-based, so the same pos in two blocks is
+// the same week of the arrangement) and `span` ([first, last] pos that
+// block has). The template tags the sessions it writes with these (see
+// blockTagFor), which is what lets an edit to one block be pushed to the
+// others (propagateBlockEdit). Peak and taper weeks are not in a block.
+// Both return null when the race is too close for the peak block + taper.
+// Frame: `cycles` (the last one `truncate` weeks short), `lead` weeks first.
+function raceBuildFrame(startWeek, raceDate, weekStart, cycleLen, taperWeeks, tail = 0) {
   const raceWeek = weekStartKey(raceDate, weekStart);
-  const avail = Math.round(daysBetweenKeys(startWeek, shiftDateKey(raceWeek, -7 * taperWeeks)) / 7);
+  // Weeks before the peak block.
+  const avail = Math.round(daysBetweenKeys(startWeek, shiftDateKey(raceWeek, -7 * (taperWeeks + 1))) / 7);
   if (avail < 0) return null;
-  const cycles = Math.floor(avail / cycleLen);
-  return { raceWeek, cycles, lead: avail - cycles * cycleLen };
+  const t = Math.max(0, Math.min(tail, cycleLen - 1));
+  const cycles = Math.floor((avail + t) / cycleLen);
+  if (!cycles) return { raceWeek, cycles, lead: avail, truncate: 0 };
+  return { raceWeek, cycles, lead: avail + t - cycles * cycleLen, truncate: t };
 }
 function raceBuildPush(weeks, startWeek) {
   return (w) => weeks.push({ wk: shiftDateKey(startWeek, 7 * weeks.length), src: 0, ...w });
@@ -940,20 +955,28 @@ function raceBuildPush(weeks, startWeek) {
 function pushTaper(push, taperWeeks, src) {
   for (let i = 1; i <= taperWeeks; i++) push({ phase: "taper", taper: i, src, label: i === taperWeeks ? "Race week" : `Taper ${i}` });
 }
-// From one base week: cycles of `up` build weeks + `down` recovery weeks;
-// lead-in weeks sit at the base week's level.
+// From one base week: cycles of `up` build weeks + `down` recovery weeks
+// (the last cycle without its recovery weeks); lead-in weeks sit at the base
+// week's level. The peak block's recovery week is at Recovery % of the last
+// cycle's level.
 function periodizedWeeks({ startWeek, raceDate, weekStart = 0, up = 3, down = 1, taperWeeks = 3 }) {
-  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, up + down), taperWeeks);
+  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, up + down), taperWeeks, down);
   if (!frame) return null;
   const weeks = [];
   const push = raceBuildPush(weeks, startWeek);
   for (let i = 0; i < frame.lead; i++) push({ phase: "lead", label: `Lead-in ${i + 1}` });
   for (let c = 0; c < frame.cycles; c++) {
-    for (let k = 0; k < up; k++) push({ phase: "build", cycle: c, step: k, label: `Cycle ${c + 1} · build ${k + 1}` });
-    for (let k = 0; k < down; k++) push({ phase: "recovery", cycle: c, label: `Cycle ${c + 1} · recovery${down > 1 ? ` ${k + 1}` : ""}` });
+    const last = c === frame.cycles - 1;
+    const span = [0, up + down - 1 - (last ? frame.truncate : 0)];
+    for (let k = 0; k < up; k++) push({ phase: "build", cycle: c, step: k, n: c, pos: k, span, label: `Cycle ${c + 1} · build ${k + 1}` });
+    for (let k = 0; k < down - (last ? frame.truncate : 0); k++) {
+      push({ phase: "recovery", cycle: c, n: c, pos: up + k, span, label: `Cycle ${c + 1} · recovery${down > 1 ? ` ${k + 1}` : ""}` });
+    }
   }
-  // The peak builds on the last cycle: the next cycle's level, top build step.
-  push({ phase: "peak", cycle: frame.cycles, step: Math.max(0, up - 1), label: "Peak week" });
+  // The peak block: a recovery week at the last cycle's level, then the peak
+  // — the next cycle's level, top build step.
+  push({ phase: "recovery", peakBlock: true, cycle: Math.max(0, frame.cycles - 1), label: "Peak block · recovery" });
+  push({ phase: "peak", peakBlock: true, cycle: frame.cycles, step: Math.max(0, up - 1), label: "Peak block · peak week" });
   pushTaper(push, taperWeeks, 0);
   return { weeks, ...frame };
 }
@@ -974,26 +997,43 @@ function baseCycleOrder(cycleLen, downSet) {
 // recovery weeks) in `order` (base-week indices, see baseCycleOrder).
 // downSet marks the recovery weeks (labels only: they keep their designed
 // volume). Lead-in weeks are the cycle's last weeks in that order, unscaled,
-// so the first full cycle follows on naturally. The peak and taper weeks are
+// so the first full cycle follows on naturally. The last cycle stops before
+// its trailing recovery weeks; the peak block's recovery week is the cycle's
+// last recovery week at the last cycle's level (no recovery week in the
+// cycle: base week `peakSrc` at Recovery %). The peak and taper weeks are
 // built from base week `peakSrc` (default: the biggest build week).
 function baseCycleWeeks({ startWeek, raceDate, weekStart = 0, cycleLen, order = null, downSet = null, peakSrc = 0, taperWeeks = 3 }) {
-  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, cycleLen), taperWeeks);
-  if (!frame) return null;
   const seq = order || Array.from({ length: cycleLen }, (_, i) => i);
   const isDown = (src) => !!(downSet && downSet.has(src));
+  let tail = 0;
+  while (tail < seq.length && isDown(seq[seq.length - 1 - tail])) tail++;
+  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, cycleLen), taperWeeks, tail);
+  if (!frame) return null;
   const tick = (src) => (isDown(src) ? "R" : String(src + 1));
   const name = (src) => `base week ${src + 1}${isDown(src) ? ", recovery" : ""}`;
   const weeks = [];
   const push = raceBuildPush(weeks, startWeek);
+  // Lead-in weeks are the tail of a cycle: a partial block (n = -1).
+  const leadSpan = [cycleLen - frame.lead, cycleLen - 1];
   for (let i = 0; i < frame.lead; i++) {
     const src = seq[cycleLen - frame.lead + i];
-    push({ phase: "lead", src, down: isDown(src), tick: tick(src), label: `Lead-in (${name(src)})` });
+    push({ phase: "lead", src, down: isDown(src), tick: tick(src), n: -1, pos: cycleLen - frame.lead + i, span: leadSpan,
+      label: `Lead-in (${name(src)})` });
   }
   for (let c = 0; c < frame.cycles; c++) {
-    seq.forEach((src, k) => push({ phase: "cycle", cycle: c, src, down: isDown(src), tick: tick(src),
+    const weeksIn = cycleLen - (c === frame.cycles - 1 ? frame.truncate : 0);
+    const span = [0, weeksIn - 1];
+    seq.slice(0, weeksIn).forEach((src, k) => push({ phase: "cycle", cycle: c, src, down: isDown(src), tick: tick(src), n: c, pos: k, span,
       label: `Cycle ${c + 1} · week ${k + 1} (${name(src)})` }));
   }
-  push({ phase: "peak", cycle: frame.cycles, step: 0, src: peakSrc, label: `Peak week (base week ${peakSrc + 1})` });
+  const lastCycle = Math.max(0, frame.cycles - 1);
+  const downSrc = tail ? seq[seq.length - 1] : [...seq].reverse().find(isDown);
+  if (downSrc !== undefined) {
+    push({ phase: "cycle", peakBlock: true, cycle: lastCycle, src: downSrc, down: true, tick: "R", label: `Peak block · recovery (${name(downSrc)})` });
+  } else {
+    push({ phase: "recovery", peakBlock: true, cycle: lastCycle, src: peakSrc, tick: "R", label: `Peak block · recovery (base week ${peakSrc + 1} at Recovery %)` });
+  }
+  push({ phase: "peak", peakBlock: true, cycle: frame.cycles, step: 0, src: peakSrc, label: `Peak block · peak week (base week ${peakSrc + 1})` });
   pushTaper(push, taperWeeks, peakSrc);
   return { weeks, ...frame };
 }
@@ -1049,9 +1089,231 @@ function weeksToRanges(weekKeys) {
 }
 // Pastes a finished plan. With replace, planned sessions in targetFrom..targetTo
 // go first (races never do).
+// A plan item's `block` (a template's block tag) is kept on its session.
 function designerCopy(schedule, plan, targetFrom, targetTo, replace) {
   const base = replace ? designerDelete(schedule, expandPlannedOccurrences(schedule, targetFrom, targetTo)) : schedule;
-  return base.concat(plan.map((p) => singleFromOccurrence(p.occ, p.date, p.durationMin)));
+  return base.concat(plan.map((p) => {
+    const e = singleFromOccurrence(p.occ, p.date, p.durationMin);
+    if (p.block) e.block = p.block;
+    return e;
+  }));
+}
+// ---------- template blocks ----------
+// A race-build template tags each session it writes with
+// `block: { plan, phase, slot, q }` — plan: one id per build; slot: the base
+// session it was built from (the same slot in every week built from it);
+// q: the build's quantize step — plus, in the weeks of the repeating N-week
+// blocks, `n`, `pos`, `span` (see raceBuildFrame) and `len` (N). Those
+// blocks are the semantic groups: the same pos in every block is the same
+// week of the arrangement, so an edit to one block can be pushed to the
+// others (propagateBlockEdit). A tag survives designer and calendar edits;
+// copies (Copy forward) don't get one.
+function newBlockPlanId() { return `build-${newScheduleId()}`; }
+function blockTagFor(week, plan, slot, q, len) {
+  const tag = { plan, phase: week.phase, slot, q: q || 0 };
+  if (Number.isInteger(week.n)) Object.assign(tag, { n: week.n, pos: week.pos, len, span: week.span });
+  return tag;
+}
+// The block tag of a session that's in an N-week block, else null.
+function blockOf(s) {
+  return s && s.kind === "single" && s.block && s.block.plan && Number.isInteger(s.block.n) ? s.block : null;
+}
+function blockName(n) { return n < 0 ? "Lead-in block" : `Block ${n + 1}`; }
+// Week start -> the block week { plan, n, pos, len, phase } it is: the one
+// most of that week's tagged sessions belong to.
+function blockWeekMap(schedule, ws) {
+  const votes = new Map();
+  for (const s of schedule) {
+    const b = blockOf(s);
+    if (!b) continue;
+    const wk = weekStartKey(s.date, ws);
+    const m = votes.get(wk) || votes.set(wk, new Map()).get(wk);
+    const k = `${b.plan}|${b.n}|${b.pos}`;
+    const v = m.get(k) || m.set(k, { b, count: 0 }).get(k);
+    v.count++;
+  }
+  const out = new Map();
+  for (const [wk, m] of votes) {
+    let best = null;
+    for (const v of m.values()) if (!best || v.count > best.count) best = v;
+    out.set(wk, { plan: best.b.plan, n: best.b.n, pos: best.b.pos, len: best.b.len, phase: best.b.phase });
+  }
+  return out;
+}
+// The week block n of a plan starts on (where its pos 0 is, or would be).
+function blockStartIn(weekMap, plan, n) {
+  for (const [wk, w] of weekMap) if (w.plan === plan && w.n === n) return shiftDateKey(wk, -7 * w.pos);
+  return null;
+}
+// The blocks of a plan, by n: [{ n, start, span }].
+function planBlocks(schedule, plan, ws) {
+  const byN = new Map();
+  for (const s of schedule) {
+    const b = blockOf(s);
+    if (b && b.plan === plan && !byN.has(b.n)) byN.set(b.n, { n: b.n, span: b.span || [0, (b.len || 1) - 1] });
+  }
+  const map = blockWeekMap(schedule, ws);
+  return Array.from(byN.values()).map((t) => ({ ...t, start: blockStartIn(map, plan, t.n) }))
+    .filter((t) => t.start).sort((a, b) => a.n - b.n);
+}
+// What a change from `before` to `after` did to the template blocks: when
+// every changed single session (its old and new version) that sits in a
+// block week sits in a week of the same block, { plan, n, len, positions }
+// (the block's weeks touched, sorted); null when no block week changed or
+// several blocks did. Races, recurring series and changes outside any
+// block week don't count.
+function findBlockEdit(before, after, ws) {
+  if (before === after) return null;
+  const beforeById = new Map(before.map((s) => [s.id, s]));
+  const afterIds = new Set(after.map((s) => s.id));
+  const changed = [];
+  for (const s of after) {
+    const o = beforeById.get(s.id);
+    if (!o) changed.push(s);
+    else if (o !== s && JSON.stringify(o) !== JSON.stringify(s)) changed.push(o, s);
+  }
+  for (const o of before) if (!afterIds.has(o.id)) changed.push(o);
+  if (!changed.length) return null;
+  const mapB = blockWeekMap(before, ws), mapA = blockWeekMap(after, ws);
+  let hit = null;
+  for (const e of changed) {
+    if (e.kind !== "single" || !e.date) continue;
+    const wk = weekStartKey(e.date, ws);
+    const w = mapB.get(wk) || mapA.get(wk);
+    if (!w) continue;
+    if (hit && (hit.plan !== w.plan || hit.n !== w.n)) return null;
+    if (!hit) hit = { plan: w.plan, n: w.n, len: w.len, positions: new Set() };
+    hit.positions.add(w.pos);
+  }
+  return hit && { ...hit, positions: Array.from(hit.positions).sort((a, b) => a - b) };
+}
+// Pushes an edited block's arrangement to other blocks of the same plan.
+// edit = { plan, n, positions } (findBlockEdit), `before` = the schedule
+// before the edit, `after` = now, targets = the block numbers to update.
+// For each touched week (pos), the arrangement is the sessions of the
+// edited block dated in that week now: its tagged ones plus any the edit
+// added. In each target block, that week's tagged sessions are replaced by
+// a copy of the arrangement on the same weekdays (type, zone, notes, start
+// time, brick links, fueling), each at the target's own level:
+//  - a session the target has a counterpart of (same slot): the target's
+//    duration × the change made here — unchanged here = unchanged there;
+//  - a new one: × the target's / this block's minutes of that sport in that
+//    week before (else of the whole week, else of the whole block, else 1:1),
+//    quantized to the build's step;
+// then capped at the day limits when dayLimits is given. A target block
+// without that week (a partial lead-in block) is skipped for it. The edited
+// block's own sessions are (re)tagged: a new one gets a new slot, one that
+// left the touched weeks loses its tag. Returns
+// { schedule, targets: [{ n, beforeMin, afterMin, sessions }] }.
+function propagateBlockEdit(before, after, edit, targets, { ws = 0, dayLimits = null } = {}) {
+  const { plan, n } = edit;
+  const none = { schedule: after, targets: [] };
+  const inBlock = (s, nn) => { const b = blockOf(s); return !!b && b.plan === plan && b.n === nn; };
+  const srcBefore = before.filter((s) => inBlock(s, n));
+  const srcBeforeById = new Map(srcBefore.map((s) => [s.id, s]));
+  const beforeIds = new Set(before.map((s) => s.id));
+  const planTags = before.concat(after).map((s) => blockOf(s)).filter((b) => b && b.plan === plan);
+  const proto = planTags.find((b) => b.n === n) || planTags[0];
+  if (!proto) return none;
+  const len = proto.len || 1, q = proto.q || 0;
+  let nextSlot = 1 + planTags.reduce((m, b) => (Number.isInteger(b.slot) && b.slot > m ? b.slot : m), -1);
+  const phaseAt = (nn, p) => {
+    let any = null;
+    for (const b of planTags) if (b.pos === p) { if (b.n === nn) return b.phase; any = any || b.phase; }
+    return any || proto.phase;
+  };
+  const spanOf = (nn) => { const b = planTags.find((t) => t.n === nn && t.span); return b ? b.span : [0, len - 1]; };
+  const tagFor = (nn, p, slot) => ({ plan, phase: phaseAt(nn, p), slot, q, n: nn, pos: p, len, span: spanOf(nn) });
+  const mapB = blockWeekMap(before, ws), mapA = blockWeekMap(after, ws);
+  const srcStart = blockStartIn(mapB, plan, n) || blockStartIn(mapA, plan, n);
+  if (!srcStart) return none;
+
+  // The arrangement of each touched week; the edited block's sessions re-tagged.
+  const retag = new Map();
+  const arrangement = new Map();
+  const memberIds = new Set();
+  for (const p of edit.positions) {
+    const sw = shiftDateKey(srcStart, 7 * p), end = shiftDateKey(sw, 6);
+    const list = [];
+    for (const s of after) {
+      if (s.kind !== "single" || s.date < sw || s.date > end) continue;
+      const b = blockOf(s);
+      const was = srcBeforeById.get(s.id);
+      const mine = b && b.plan === plan && b.n === n;
+      // Sessions of this block, and sessions the edit added (new ids).
+      if (!mine && !was && (beforeIds.has(s.id) || b)) continue;
+      const slot = mine && Number.isInteger(b.slot) ? b.slot
+        : was && Number.isInteger(was.block.slot) ? was.block.slot : nextSlot++;
+      list.push({ s, slot, off: daysBetweenKeys(sw, s.date) });
+      memberIds.add(s.id);
+      const tag = tagFor(n, p, slot);
+      if (JSON.stringify(s.block) !== JSON.stringify(tag)) retag.set(s.id, { ...s, block: tag });
+    }
+    arrangement.set(p, list);
+  }
+  for (const s of after) {
+    if (inBlock(s, n) && edit.positions.includes(s.block.pos) && !memberIds.has(s.id)) {
+      const { block, ...rest } = s;
+      retag.set(s.id, rest);
+    }
+  }
+
+  const total = (list) => list.reduce((a, s) => a + (s.durationMin || 0), 0);
+  const typeOf = (s) => normalizeActivityType(s.activityType);
+  const ratio = (num, den) => (num > 0 && den > 0 ? num / den : null);
+  const slotMinutes = (list) => {
+    const m = new Map();
+    for (const s of list) m.set(s.block.slot, (m.get(s.block.slot) || 0) + (s.durationMin || 0));
+    return m;
+  };
+  const srcSlotMin = slotMinutes(srcBefore);
+  const removeIds = new Set();
+  const added = [];
+  const stats = [];
+  for (const tn of targets) {
+    if (tn === n) continue;
+    const tCur = after.filter((s) => inBlock(s, tn));
+    const tStart = blockStartIn(mapA, plan, tn) || shiftDateKey(srcStart, 7 * len * (tn - n));
+    const span = spanOf(tn);
+    const tSlotMin = slotMinutes(tCur);
+    const stat = { n: tn, beforeMin: 0, afterMin: 0, sessions: 0 };
+    for (const p of edit.positions) {
+      if (p < span[0] || p > span[1]) continue;
+      const tw = shiftDateKey(tStart, 7 * p);
+      const tP = tCur.filter((s) => s.block.pos === p);
+      const sP = srcBefore.filter((s) => s.block.pos === p);
+      const weekR = ratio(total(tP), total(sP)) ?? ratio(total(tCur), total(srcBefore)) ?? 1;
+      const sportR = (t) => ratio(total(tP.filter((s) => typeOf(s) === t)), total(sP.filter((s) => typeOf(s) === t))) ?? weekR;
+      const reuse = new Map();
+      for (const s of tP) { removeIds.add(s.id); if (!reuse.has(s.block.slot)) reuse.set(s.block.slot, s.id); }
+      stat.beforeMin += total(tP);
+      const week = [];
+      for (const { s, slot, off } of arrangement.get(p) || []) {
+        const sb = srcSlotMin.get(slot), tb = tSlotMin.get(slot);
+        let dur;
+        if (sb > 0 && tb > 0 && s.durationMin === sb) dur = tb;
+        else {
+          dur = s.durationMin * (sb > 0 && tb > 0 ? tb / sb : sportR(typeOf(s)));
+          dur = Math.max(1, Math.round(q ? quantizeMinutes(dur, q) : dur));
+        }
+        const date = shiftDateKey(tw, off);
+        const e = singleFromOccurrence(plannedOccurrence(s, date), date, dur);
+        if (reuse.has(slot)) { e.id = reuse.get(slot); reuse.delete(slot); }
+        e.block = tagFor(tn, p, slot);
+        week.push(e);
+      }
+      if (dayLimits) {
+        const capped = capDayDurations(week, dayLimits, q);
+        week.forEach((e, i) => { e.durationMin = capped[i]; });
+      }
+      stat.afterMin += total(week);
+      stat.sessions += week.length;
+      added.push(...week);
+    }
+    stats.push(stat);
+  }
+  const schedule = after.filter((s) => !removeIds.has(s.id)).map((s) => retag.get(s.id) || s).concat(added);
+  return { schedule, targets: stats };
 }
 // A bounded weekly pattern expanded into single sessions, so each day can
 // later be edited, scaled or deleted on its own.
@@ -6970,7 +7232,11 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     if (entry) setEditor({ id, dateKey, form: scheduleFormFromEntry(entry) });
   }
   function saveEditor(entry) {
-    if (editor.id) onUpdate(editor.id, entry); else onAdd(entry);
+    if (editor.id) {
+      // A template build's block tag (blockTagFor) stays with the session.
+      const old = schedule.find((s) => s.id === editor.id);
+      onUpdate(editor.id, old && old.block && entry.kind === "single" ? { ...entry, block: old.block } : entry);
+    } else onAdd(entry);
     setEditor(null);
   }
   function skipOccurrence(entry, dateKey) {
@@ -7653,7 +7919,8 @@ function DesignerTooltip({ active, payload, label }) {
   const row = payload[0].payload;
   return (
     <div style={{ background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper }}>
-      <div style={{ color: dim, marginBottom: 6 }}>Week of {fmtWeekKey(label, true)}</div>
+      <div style={{ color: dim, marginBottom: row.block ? 2 : 6 }}>Week of {fmtWeekKey(label, true)}</div>
+      {row.block && <div style={{ color: lavender, marginBottom: 6 }}>{blockName(row.block.n)} · week {row.block.pos + 1} of {row.block.len}</div>}
       {ACTIVITY_TYPES.filter((t) => row[t] > 0).map((t) => (
         <div key={t} style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
           <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -7763,6 +8030,8 @@ function SportScaleFields({ scale, setScale, progress = null, setProgress = null
 // dated plan that finishPlan + designerCopy paste. Add more templates to
 // DESIGNER_TEMPLATES; each gets the same props (see TemplatesPanel).
 const PHASE_TICK = { lead: "L", build: "B", recovery: "R", peak: "P", taper: "T" };
+// What a block week is, by its tag's phase (blockTagFor).
+const BLOCK_PHASE_LABELS = { build: "build week", recovery: "recovery week", cycle: "base-cycle week", lead: "lead-in" };
 function PlanPreviewTooltip({ active, payload }) {
   if (!active || !payload || !payload.length) return null;
   const row = payload[0].payload;
@@ -7858,7 +8127,8 @@ function defaultProgressKeys(occs) {
 // A build to a race, from the selection. mode "week": one base week, built
 // into X:Y cycles here (periodizedWeeks). mode "cycle": the selected weeks
 // are a whole base cycle, repeated as is and grown each time
-// (baseCycleWeeks). Both end with a peak week and an N-week taper.
+// (baseCycleWeeks). Both end with a 2-week peak block (recovery week, then
+// peak week) and an N-week taper.
 function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWeek, dayLimits, commit, onShowRange, isActual, smallInp }) {
   const isCycle = mode === "cycle";
   const [start, setStart] = useState("");
@@ -7950,8 +8220,13 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
 
   function apply() {
     if (!plan.length || overlaps) return;
-    const next = designerCopy(schedule, plan, startWeek, dayBeforeRace, replace);
-    commit(next, `${isCycle ? "Base-cycle" : "Periodized"} build → ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}× ${cycleDesc}${isCycle ? " cycle" : ""}, peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
+    // Every session is tagged with its block (see blockTagFor), so an edit
+    // to one block can later be pushed to the others.
+    const planId = newBlockPlanId();
+    const slotOf = new Map(base.map((o, i) => [o, i]));
+    const tagged = plan.map((p) => ({ ...p, block: blockTagFor(layout.weeks[p.rep], planId, slotOf.get(p.occ), quant, cycleLen) }));
+    const next = designerCopy(schedule, tagged, startWeek, dayBeforeRace, replace);
+    commit(next, `${isCycle ? "Base-cycle" : "Periodized"} build → ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}× ${cycleDesc}${isCycle ? " cycle" : ""}${layout.truncate ? " (the last without its recovery)" : ""}, recovery + peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
     onShowRange(startWeek, layout.raceWeek);
   }
 
@@ -7997,7 +8272,7 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
           <Field label="+% / build wk"><input className="inp" type="number" step="1" value={buildPct} onChange={(e) => setBuildPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
         </>}
         <Field label="+% / cycle"><input className="inp" type="number" step="1" value={growthPct} onChange={(e) => setGrowthPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
-        {!isCycle && <Field label="Recovery %"><input className="inp" type="number" min="0" step="5" value={downPct} onChange={(e) => setDownPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>}
+        {(!isCycle || !downSet.size) && <Field label="Recovery %"><input className="inp" type="number" min="0" step="5" value={downPct} onChange={(e) => setDownPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>}
         {isCycle && (
           <Field label="Peak from">
             <select className="inp" value={peakSrc} onChange={(e) => setPeakSrcSel(e.target.value)} style={{ ...smallInp, width: 180 }}>
@@ -8012,12 +8287,14 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
       <div style={{ fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 }}>
         {isCycle ? <>
           The selected weeks are repeated as one cycle, in order (rotated so the recovery weeks come last), with every session growing <b>+% / cycle</b> each time round; recovery weeks keep their designed share.
-          The peak week is base week <b>Peak from</b> at <b>Peak %</b> of the next cycle's level; the taper steps down from the peak to <b>Race wk %</b> in race week
+          Then a 2-week peak block: a recovery week ({downSet.size ? "the cycle's recovery week at the last cycle's level — it stands in for the last cycle's own recovery" : <>base week <b>Peak from</b> at <b>Recovery %</b> of the last cycle's level</>}),
+          then the peak week, base week <b>Peak from</b> at <b>Peak %</b> of the next cycle's level. The taper steps down from the peak to <b>Race wk %</b> in race week
           (nothing is placed on or after race day). Weeks left over that don't make a whole cycle come first: the cycle's last weeks, unscaled.
         </> : <>
           Every session grows <b>+% / cycle</b>; the ticked sessions below also grow <b>+% / build wk</b> within each cycle's build weeks.
-          Recovery weeks run at <b>Recovery %</b> of their cycle's base; the peak week is <b>Peak %</b> of what the next build would be;
-          the taper steps down from the peak to <b>Race wk %</b> in race week (nothing is placed on or after race day).
+          Recovery weeks run at <b>Recovery %</b> of their cycle's base. Then a 2-week peak block: a recovery week at <b>Recovery %</b> of the last
+          cycle (in place of that cycle's own recovery), then the peak week at <b>Peak %</b> of what the next build would be.
+          The taper steps down from the peak to <b>Race wk %</b> in race week (nothing is placed on or after race day).
           Weeks left over that don't make a whole cycle come first, at the base week's level.
         </>}
       </div>
@@ -8049,12 +8326,12 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
         dayLimits={dayLimits} replace={replace} setReplace={setReplace} smallInp={smallInp}
         replaceNote={`Replace planned sessions from the start week to the day before the race (${existing.length} there now; races are kept)`} />
       {!race ? <div style={{ fontSize: 12.5, color: dim }}>No race after {fmtWeekKey(startWeek, true)} — pick an earlier start week.</div>
-        : !layout ? <Banner kind="warning">{raceName} is too close: the peak week and a {N}-week taper need the start to be on or before {fmtWeekKey(shiftDateKey(weekStartKey(race.raceDate, ws), -7 * N), true)}.</Banner>
+        : !layout ? <Banner kind="warning">{raceName} is too close: the 2-week peak block and a {N}-week taper need the start to be on or before {fmtWeekKey(shiftDateKey(weekStartKey(race.raceDate, ws), -7 * (N + 1)), true)}.</Banner>
         : (
           <>
             <div style={{ fontSize: 12, color: dim, marginBottom: 6, lineHeight: 1.6 }}>
               {fmtWeekKey(startWeek, true)} → 🏆 {raceName} ({race.raceDate}): {layout.weeks.length} weeks ·{" "}
-              {layout.lead ? `${layout.lead} lead-in · ` : ""}{layout.cycles} × {cycleDesc} cycle{layout.cycles === 1 ? "" : "s"} · peak · {N}-week taper.
+              {layout.lead ? `${layout.lead} lead-in · ` : ""}{layout.cycles} × {cycleDesc} cycle{layout.cycles === 1 ? "" : "s"}{layout.truncate ? " (the last without its recovery)" : ""} · recovery + peak · {N}-week taper.
               {layout.cycles === 0 && <div style={{ color: amber }}>Not enough weeks for a whole cycle before the peak — start earlier{isCycle ? " or use a shorter base cycle" : ""}.</div>}
               <div style={{ fontFamily: mono, color: paper }}>base {fmtHours(isCycle ? baseMin / cycleLen : baseMin)}{isCycle ? "/wk" : ""} · peak {peakRow ? fmtHours(peakRow.total * 60) : "—"} · race week {fmtHours(rows[rows.length - 1].total * 60)}</div>
               {cappedCount > 0 && <div>{cappedCount} session{cappedCount === 1 ? "" : "s"} capped at day limits.</div>}
@@ -8074,10 +8351,10 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
 // weeks: "one" = the selection must be a single week; "many" = any number
 // of weeks (taken in order, back to back).
 const DESIGNER_TEMPLATES = [
-  { id: "periodized", label: "Base week → build cycles → peak → taper", weeks: "one", Component: RaceBuildTemplate, props: { mode: "week" },
-    blurb: "Repeating build/recovery cycles made from one base week (the selected week), growing over time, then a peak week and a taper into a race." },
-  { id: "base-cycle", label: "Base cycle → repeat & grow → peak → taper", weeks: "many", Component: RaceBuildTemplate, props: { mode: "cycle" },
-    blurb: "Select a whole cycle you've already designed (e.g. 3 build weeks + 1 recovery week). It's repeated up to a race, growing each time round, then a peak week and a taper." },
+  { id: "periodized", label: "Base week → build cycles → recovery + peak → taper", weeks: "one", Component: RaceBuildTemplate, props: { mode: "week" },
+    blurb: "Repeating build/recovery cycles made from one base week (the selected week), growing over time, then a 2-week peak block (a recovery week, then the peak week) and a taper into a race." },
+  { id: "base-cycle", label: "Base cycle → repeat & grow → recovery + peak → taper", weeks: "many", Component: RaceBuildTemplate, props: { mode: "cycle" },
+    blurb: "Select a whole cycle you've already designed (e.g. 3 build weeks + 1 recovery week). It's repeated up to a race, growing each time round, then a 2-week peak block (a recovery week, then the peak week) and a taper." },
 ];
 // The Templates tab: pick a template, which then works off the selection.
 function TemplatesPanel({ selected, selWeeks, needSel, ...rest }) {
@@ -8160,6 +8437,8 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
     : actualOccurrences(activityLibrary, from, to));
 
   const races = useMemo(() => getRaces(schedule), [schedule]);
+  // Week start -> the template block week it is (blockWeekMap).
+  const weekBlocks = useMemo(() => blockWeekMap(schedule, ws), [schedule, ws]);
   const weeks = useMemo(() => {
     const rows = [];
     for (let i = 0; i < chartWeeks; i++) {
@@ -8180,9 +8459,12 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
       if (r.raceDate < chartFrom || r.raceDate > chartTo) continue;
       rows[Math.floor(daysBetweenKeys(chartFrom, r.raceDate) / 7)].races.push(r);
     }
-    for (const row of rows) { for (const t of ACTIVITY_TYPES) row[t] = Math.round(row[t] * 100) / 100; }
+    for (const row of rows) {
+      for (const t of ACTIVITY_TYPES) row[t] = Math.round(row[t] * 100) / 100;
+      if (source === "planned") row.block = weekBlocks.get(row.wk) || null;
+    }
     return rows;
-  }, [schedule, activityLibrary, source, chartFrom, chartWeeks]);
+  }, [schedule, activityLibrary, source, chartFrom, chartWeeks, weekBlocks]);
   const raceWeeks = useMemo(() => new Set(weeks.filter((w) => w.races.length).map((w) => w.wk)), [weeks]);
   const typeTotals = useMemo(() => {
     const out = {};
@@ -8246,7 +8528,10 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   const toggleIn = (setter, v) => setter((prev) => { const n = new Set(prev); if (n.has(v)) n.delete(v); else n.add(v); return n; });
 
   // ----- commits (with one level of undo) -----
-  function commit(next, label) {
+  // track: false for a commit that isn't an edit to watch for block changes
+  // (pushing a block edit to the other blocks).
+  function commit(next, label, { track = true } = {}) {
+    if (track) noteEdit();
     setUndo({ before: schedule, after: next, label });
     onReplaceSchedule(next);
     setNotice({ kind: "success", text: label });
@@ -8259,6 +8544,56 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
     onReplaceSchedule(undo.before);
     setNotice({ kind: "success", text: `Undid: ${undo.label}` });
     setUndo(null);
+  }
+
+  // ----- template blocks: push an edit of one block to the others -----
+  // Every edit made here (the operations, or the embedded week's calendar)
+  // notes the schedule it started from. When the change lands in the weeks
+  // of one block of a template build (findBlockEdit), a bar offers to give
+  // the same week(s) of the other blocks the same arrangement
+  // (propagateBlockEdit). Further edits to that block keep the first
+  // starting point, so a run of edits is pushed together.
+  const editBase = useRef(null);
+  const [blockEdit, setBlockEdit] = useState(null); // { plan, n, len, positions, before }
+  const [blockSync, setBlockSync] = useState(null); // the dialog: { targets: Set of block n, cap }
+  function noteEdit() { editBase.current = schedule; }
+  const onAddTracked = (e) => { noteEdit(); onAdd(e); };
+  const onUpdateTracked = (id, e) => { noteEdit(); onUpdate(id, e); };
+  const onDeleteTracked = (id) => { noteEdit(); onDelete(id); };
+  useEffect(() => {
+    const base = editBase.current;
+    editBase.current = null;
+    const hit = base ? findBlockEdit(base, schedule, ws) : null;
+    setBlockEdit((cur) => {
+      if (cur) {
+        const again = findBlockEdit(cur.before, schedule, ws);
+        if (again && again.plan === cur.plan && again.n === cur.n) return { ...cur, positions: again.positions };
+        // Edited back to how it was: nothing to push.
+        if (hit && hit.plan === cur.plan && hit.n === cur.n) return null;
+      }
+      if (!hit) return null;
+      return planBlocks(schedule, hit.plan, ws).some((b) => b.n !== hit.n) ? { ...hit, before: base } : null;
+    });
+  }, [schedule]);
+  useEffect(() => { setBlockEdit(null); setBlockSync(null); }, [ws]);
+  const editBlocks = blockEdit ? planBlocks(schedule, blockEdit.plan, ws) : [];
+  const blockHasWeek = (b, p) => p >= b.span[0] && p <= b.span[1];
+  const blockSyncTargets = blockEdit
+    ? editBlocks.filter((b) => b.n !== blockEdit.n && blockEdit.positions.some((p) => blockHasWeek(b, p))) : [];
+  // A block whose touched weeks are all before this week.
+  const blockIsPast = (b) => blockEdit.positions.every((p) => !blockHasWeek(b, p) || shiftDateKey(b.start, 7 * p) < thisWeek);
+  const blockWeeksText = (positions) => `week${positions.length === 1 ? "" : "s"} ${positions.map((p) => p + 1).join(", ")}`;
+  function openBlockSync() {
+    setBlockSync({ targets: new Set(blockSyncTargets.filter((b) => !blockIsPast(b)).map((b) => b.n)), cap: !!dayLimits });
+  }
+  function applyBlockSync() {
+    const targets = blockSyncTargets.filter((b) => blockSync.targets.has(b.n)).map((b) => b.n);
+    if (!targets.length) return;
+    const res = propagateBlockEdit(blockEdit.before, schedule, blockEdit, targets, { ws, dayLimits: blockSync.cap ? dayLimits : null });
+    const sessions = res.targets.reduce((a, t) => a + t.sessions, 0);
+    commit(res.schedule, `Gave ${targets.length} other block${targets.length === 1 ? "" : "s"} the arrangement of ${blockName(blockEdit.n)}'s ${blockWeeksText(blockEdit.positions)} (${sessions} session${sessions === 1 ? "" : "s"})`, { track: false });
+    setBlockEdit(null);
+    setBlockSync(null);
   }
 
   // Per-sport hours of a list (selection, a copy, an adjusted selection).
@@ -8437,6 +8772,16 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["limits", "Day limits"], ["templates", "Templates"], ["shift", "Shift"], ["repeat", "Add repeating"], ["delete", "Delete"]];
   const smallInp = { width: 90, padding: "6px 8px", fontSize: 13 };
   const needSel = !sel ? "Select a week on the chart (or set a date range) first." : selected.length === 0 ? "Nothing in the selection — widen the range or relax the filters." : null;
+  // Every candidate block's hours before → after, for the dialog.
+  const blockSyncPreview = blockEdit && blockSync
+    ? propagateBlockEdit(blockEdit.before, schedule, blockEdit, blockSyncTargets.map((b) => b.n), { ws, dayLimits: blockSync.cap ? dayLimits : null })
+    : null;
+  // The selected week's place in a template build, if it's a block week.
+  const selBlock = !isActual && isSingleWeek ? weekBlocks.get(selFrom) : null;
+  const selBlockInfo = selBlock ? (() => {
+    const bs = planBlocks(schedule, selBlock.plan, ws);
+    return { ...selBlock, count: bs.filter((b) => b.n >= 0).length, me: bs.find((b) => b.n === selBlock.n) };
+  })() : null;
 
   return (
     <div style={{ display: "grid", gap: 20, gridTemplateColumns: "repeat(auto-fit, minmax(min(440px, 100%), 1fr))", alignItems: "start" }}>
@@ -8537,6 +8882,21 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
             </div>
           )}
         </div>
+        {selBlockInfo && (
+          <div style={{ fontSize: 12, color: dim, marginBottom: 12, lineHeight: 1.5, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <span style={{ flex: "1 1 240px" }}>
+              <span style={{ color: lavender, fontWeight: 600 }}>{blockName(selBlockInfo.n)}{selBlockInfo.n >= 0 ? ` of ${selBlockInfo.count}` : ""} · week {selBlockInfo.pos + 1} of {selBlockInfo.len}</span>
+              {BLOCK_PHASE_LABELS[selBlockInfo.phase] ? ` (${BLOCK_PHASE_LABELS[selBlockInfo.phase]})` : ""} of a template build.
+              Change its sessions (here, or in the week below) and you can then give the same week of the other blocks the same arrangement.
+            </span>
+            {selBlockInfo.me && (
+              <button className="btn-ghost" style={{ padding: "5px 10px", fontSize: 12 }}
+                onClick={() => setRange(shiftDateKey(selBlockInfo.me.start, 7 * selBlockInfo.me.span[0]), shiftDateKey(selBlockInfo.me.start, 7 * selBlockInfo.me.span[1] + 6))}>
+                Select whole block
+              </button>
+            )}
+          </div>
+        )}
 
         <span className="fieldlabel">Zones</span>
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 }}>
@@ -8912,13 +9272,78 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
       {/* ---------- single-week calendar ---------- */}
       {isSingleWeek && (
         <div style={{ gridColumn: "1 / -1" }}>
-          <ScheduleTab schedule={schedule} onAdd={onAdd} onUpdate={onUpdate} onDelete={onDelete}
+          <ScheduleTab schedule={schedule} onAdd={onAddTracked} onUpdate={onUpdateTracked} onDelete={onDeleteTracked}
             stravaData={stravaData} intervalsData={intervalsData} matchOverrides={matchOverrides}
             onSetMatchOverride={onSetMatchOverride} profile={profile} setProfile={setProfile}
             kcalOverrides={kcalOverrides} onSetKcalOverride={onSetKcalOverride}
             weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal}
             embedWeekStart={selFrom} highlightKeys={isActual ? null : selectedKeys} />
         </div>
+      )}
+
+      {/* ---------- an edited template block: offer to update the others ---------- */}
+      {blockEdit && blockSyncTargets.length > 0 && (
+        <div style={{ gridColumn: "1 / -1", position: "sticky", bottom: 12, zIndex: 5 }}>
+          <div className="card" style={{ padding: "12px 16px", border: `1px solid ${lavender}`, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", boxShadow: "0 6px 24px rgba(0,0,0,0.35)" }}>
+            <Icon path={ICONS.copy} size={15} color={lavender} />
+            <span style={{ fontSize: 12.5, flex: "1 1 260px", lineHeight: 1.5 }}>
+              You changed <b>{blockName(blockEdit.n)}</b>'s {blockWeeksText(blockEdit.positions)} of a template build.
+              Update the same {blockEdit.positions.length === 1 ? "week" : "weeks"} in the other {blockSyncTargets.length} block{blockSyncTargets.length === 1 ? "" : "s"} too?
+            </span>
+            <button className="btn-primary" onClick={openBlockSync} style={{ padding: "7px 12px", fontSize: 12.5 }}>Update other blocks…</button>
+            <button className="btn-ghost" onClick={() => setBlockEdit(null)} style={{ padding: "7px 12px", fontSize: 12.5 }}>Just this block</button>
+          </div>
+        </div>
+      )}
+
+      {blockEdit && blockSync && (
+        <Modal title="Update the other blocks" onClose={() => setBlockSync(null)} icon={ICONS.copy} iconColor={lavender} maxWidth={620}>
+          <div style={{ fontSize: 12.5, lineHeight: 1.55, marginBottom: 12 }}>
+            Each block ticked below gets {blockName(blockEdit.n)}'s {blockWeeksText(blockEdit.positions)} as {blockEdit.positions.length === 1 ? "it is" : "they are"} now — the same sessions on
+            the same weekdays, with the same sport, zone, notes and start time — at its own level: a session it already has changes by the same % you changed it
+            here (unchanged here stays as it is there); a new one is sized by that block's volume of the sport. Other sessions in those weeks are left alone.
+          </div>
+          <div style={{ border: `1px solid ${line}`, borderRadius: 5, marginBottom: 12 }}>
+            {blockSyncTargets.map((b) => {
+              const st = blockSyncPreview && blockSyncPreview.targets.find((t) => t.n === b.n);
+              const on = blockSync.targets.has(b.n);
+              const past = blockIsPast(b);
+              const missing = blockEdit.positions.filter((p) => !blockHasWeek(b, p));
+              return (
+                <label key={b.n} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 10px", fontSize: 12.5, borderBottom: `1px solid ${line}`, cursor: "pointer" }}>
+                  <input type="checkbox" checked={on} onChange={() => setBlockSync((bs) => {
+                    const t = new Set(bs.targets); if (t.has(b.n)) t.delete(b.n); else t.add(b.n); return { ...bs, targets: t };
+                  })} />
+                  <span style={{ fontWeight: 600, minWidth: 110 }}>{blockName(b.n)}</span>
+                  <span style={{ color: dim, flex: 1 }}>
+                    from {fmtWeekKey(shiftDateKey(b.start, 7 * b.span[0]), true)}{past ? " · past" : ""}
+                    {missing.length ? ` · has no ${blockWeeksText(missing)}` : ""}
+                  </span>
+                  {st && <span style={{ fontFamily: mono }}>{fmtHours(st.beforeMin)} → {fmtHours(st.afterMin)}</span>}
+                </label>
+              );
+            })}
+          </div>
+          <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+            <button className="btn-ghost" style={{ padding: "4px 9px", fontSize: 11.5 }}
+              onClick={() => setBlockSync((bs) => ({ ...bs, targets: new Set(blockSyncTargets.map((b) => b.n)) }))}>All</button>
+            <button className="btn-ghost" style={{ padding: "4px 9px", fontSize: 11.5 }}
+              onClick={() => setBlockSync((bs) => ({ ...bs, targets: new Set(blockSyncTargets.filter((b) => b.n > blockEdit.n).map((b) => b.n)) }))}>Later blocks only</button>
+            <button className="btn-ghost" style={{ padding: "4px 9px", fontSize: 11.5 }}
+              onClick={() => setBlockSync((bs) => ({ ...bs, targets: new Set() }))}>None</button>
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: dayLimits ? "pointer" : "default", marginBottom: 14, opacity: dayLimits ? 1 : 0.55 }}>
+            <input type="checkbox" checked={blockSync.cap && !!dayLimits} disabled={!dayLimits} onChange={(e) => setBlockSync((bs) => ({ ...bs, cap: e.target.checked }))} />
+            Cap each day at its day limit{!dayLimits ? " (none set — see Day limits)" : ""}
+          </label>
+          <div style={{ display: "flex", gap: 10 }}>
+            <button className="btn-primary" disabled={!blockSync.targets.size} onClick={applyBlockSync}>
+              Update {blockSync.targets.size} block{blockSync.targets.size === 1 ? "" : "s"}
+            </button>
+            <button className="btn-ghost" onClick={() => setBlockSync(null)}>Cancel</button>
+          </div>
+          <div style={{ fontSize: 11.5, color: dim, marginTop: 10 }}>Undo is available afterwards, until the schedule changes again.</div>
+        </Modal>
       )}
 
       {repeatForm && (

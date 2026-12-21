@@ -452,22 +452,46 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   Component, props }`; each Component gets `base` = the selected occurrences and `baseWeeks` = the selected weeks
   in order, plus schedule/races/ws/dayLimits/commit, and shares `PlanFinishFields` and `PlanPreviewChart`). Both
   current templates are `RaceBuildTemplate` (`mode`), building from a start week to a chosen race: lead-in weeks
-  (whatever doesn't fill a whole cycle), full cycles, one peak week, then an N-week taper (default 3, the last
-  being race week; nothing placed on or after race day). Layouts come from `periodizedWeeks` / `baseCycleWeeks`
+  (whatever doesn't fill a whole cycle), the cycles, a 2-week **peak block** (a recovery week, then the peak week),
+  then an N-week taper (default 3, the last being race week; nothing placed on or after race day). The peak block
+  breaks the N-week sequence: the last cycle stops after its build weeks (its trailing recovery weeks — `tail` /
+  `frame.truncate` in `raceBuildFrame` — are dropped, and its block `span` is shorter), so the peak always follows
+  exactly one recovery week, never two. The peak-block weeks are flagged `peakBlock` and are not in any block. Layouts come from `periodizedWeeks` / `baseCycleWeeks`
   (shared frame `raceBuildFrame`; each laid-out week names its base week, `src`), durations from `raceBuildPlan`.
   Every session grows +%/cycle (per-sport override available); the taper steps linearly from the peak to a
   race-week %. Default quantize 5 min.
   - `mode: "week"` ("Base week → build cycles → peak → taper", one base week): X:Y cycles (default 3 build :
     1 recovery); the ticked "builds within a cycle" sessions (default: the longest Run, Ride and Swim) also grow
-    +%/build week; recovery weeks are a % of their cycle's level; the peak is a % of what the next build would
-    be; lead-in weeks are the base week unscaled.
+    +%/build week; recovery weeks are a % of their cycle's level; the peak block's recovery week is Recovery % of
+    the last cycle's level; the peak is a % of what the next build would be; lead-in weeks are the base week unscaled.
   - `mode: "cycle"` ("Base cycle → repeat & grow → peak → taper", any number of weeks): the selected weeks are a
     hand-designed cycle, repeated and grown each time round (its own build/recovery shape is kept). Its recovery
     weeks are marked by clicking the base-week chips (auto: any week under 80% of the biggest); `baseCycleOrder`
     rotates the selected order so the cycle ends on a recovery week (R B B B runs B B B R), so the last full cycle
-    before the peak ends with its recovery. Lead-in weeks are the cycle's last weeks in that order, unscaled; the
-    peak and taper are built from one base week ("Peak from", default the biggest build week) at Peak % of the
-    next cycle's level.
+    before the peak ends with its recovery. Lead-in weeks are the cycle's last weeks in that order, unscaled. The
+    peak block's recovery week is the cycle's last recovery week at the last cycle's level (no recovery week marked:
+    the "Peak from" week at Recovery %, a field shown only then); the peak and taper are built from one base week
+    ("Peak from", default the biggest build week) at Peak % of the next cycle's level.
+  **Template blocks** (the N-week blocks as semantic groups). Every session a race-build template writes carries
+  `block: { plan, phase, slot, q }` (`blockTagFor`): `plan` = one id per build, `slot` = the base session it was built
+  from (the same slot in every week built from it), `q` = the build's quantize step; sessions in the repeating blocks
+  also get `n` (block number; -1 = the partial lead-in block of a base-cycle build), `pos` (week within the block),
+  `len` (N) and `span` ([first, last] pos that block has). Week-mode lead-in weeks, the peak and the taper have no `n`.
+  The tag survives designer operations and calendar edits (`ScheduleTab.saveEditor` keeps it); Copy forward copies
+  don't get one. `blockWeekMap` (week → block week, by majority of its tagged sessions) drives the chart tooltip
+  ("Block 2 · week 3 of 4") and, for a single-week selection, a line in the Selection card with "Select whole block".
+  **Pushing an edit to the other blocks**: every designer edit (operations via `commit`, and the embedded week's
+  add/edit/delete) notes the schedule it started from; an effect runs `findBlockEdit(before, now)` and, when the change
+  lands in the weeks of one block of a plan, a sticky bar offers "Update other blocks…" (further edits to the same
+  block keep the first starting point; editing it back, undo, or an edit in another block clears it). The dialog lists
+  the plan's other blocks that have those weeks (past ones unticked; All / Later blocks only / None), each with its
+  hours before → after, and a cap-at-day-limits box. `propagateBlockEdit` then, per touched week, replaces the target
+  block's tagged sessions in that week with a copy of the edited week (same weekdays, sport, zone, notes, start time,
+  brick links, fueling) at the target's level: a session whose slot the target has gets the target's duration × the
+  change made here (unchanged stays exactly as it was, and keeps its id); a new one is scaled by the target's / source's
+  minutes of that sport in that week before (else the week's, else the block's), quantized to `q`; then the day cap.
+  Untagged sessions in target weeks are left alone. New sessions in the edited block get a fresh slot. One commit,
+  undoable.
   Rules: races are never selected, edited, copied
   or deleted; a changed day of a recurring series is split out as a single (series gets a `skipDates` entry);
   an edited plan-imported single loses `source` (kept as `editedFrom`) so a re-import doesn't undo it — the
