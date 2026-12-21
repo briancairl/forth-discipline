@@ -5469,6 +5469,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       }
     };
     const [weekOffset, setWeekOffset] = useState(0);
+    const [monthOffset, setMonthOffset] = useState(0);
     const weekListRef = useRef(null);
     const [scrollTodayTick, setScrollTodayTick] = useState(0);
     const showActual = profile.scheduleShowActual !== false;
@@ -5508,7 +5509,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     }
     const embedded = !!embedWeekStart;
     const ws = getWeekStart(profile);
-    const calendarStart = embedded ? /* @__PURE__ */ new Date(embedWeekStart + "T00:00:00") : daysAgo(((/* @__PURE__ */ new Date()).getDay() - ws + 7) % 7 - (calView === "week" ? weekOffset * 7 : 0));
+    const calendarStart = embedded ? /* @__PURE__ */ new Date(embedWeekStart + "T00:00:00") : daysAgo(((/* @__PURE__ */ new Date()).getDay() - ws + 7) % 7 - (calView === "week" ? weekOffset * 7 : monthOffset * 28));
     const calendarLength = embedded || calView === "week" ? 7 : 28;
     const calendarDays = [];
     for (let i = 0; i < calendarLength; i++) {
@@ -5549,7 +5550,10 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     const weekStats = [];
     for (let w = 0; w * 7 < calendarDays.length; w++) weekStats.push(weekCompletion(calendarDays.slice(w * 7, w * 7 + 7), todayKey));
     const weekRelLabel = weekOffset === 0 ? "This week" : weekOffset === 1 ? "Next week" : weekOffset === -1 ? "Last week" : weekOffset > 0 ? `In ${weekOffset} weeks` : `${-weekOffset} weeks ago`;
-    const rangeLabel = isWeekView ? weekRelLabel : "Next 4 weeks";
+    const monthRelLabel = monthOffset === 0 ? "This week + the next 3" : monthOffset === 1 ? "The 4 weeks after" : monthOffset === -1 ? "The 4 weeks before" : monthOffset > 0 ? `${monthOffset * 4} weeks ahead` : `${-monthOffset * 4} weeks back`;
+    const fmtDay = (d, year) => d.toLocaleDateString(void 0, { month: "short", day: "numeric", ...year ? { year: "numeric" } : {} });
+    const monthRangeLabel = calendarDays.length ? `${fmtDay(calendarDays[0].date, calendarDays[0].date.getFullYear() !== calendarDays[calendarDays.length - 1].date.getFullYear())} \u2013 ${fmtDay(calendarDays[calendarDays.length - 1].date, true)}` : "";
+    const rangeLabel = isWeekView ? weekRelLabel : monthOffset === 0 ? "Next 4 weeks" : monthRangeLabel;
     useEffect(() => {
       if (!scrollTodayTick || !isWeekView) return;
       const el = weekListRef.current && weekListRef.current.querySelector('[data-today="true"]');
@@ -5567,7 +5571,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           if (id === "week") {
             setWeekOffset(0);
             setScrollTodayTick((n) => n + 1);
-          }
+          } else setMonthOffset(0);
         },
         style: { padding: "6px 11px", fontSize: 12 }
       },
@@ -5617,7 +5621,27 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         checked: showCalories,
         onChange: (e) => setProfile((p) => ({ ...p, scheduleShowCalories: e.target.checked }))
       }
-    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit", showActual && onSetKcalOverride ? ", click a matched workout to set its calories" : ""), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), hasDateOverrides && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " limit override"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"), isWeekView && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 per session: ~ estimated", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, ", * personal rate")))), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
+    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit", showActual && onSetKcalOverride ? ", click a matched workout to set its calories" : ""), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), hasDateOverrides && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " limit override"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"), isWeekView && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 per session: ~ estimated", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, ", * personal rate")))), !isWeekView && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setMonthOffset((o) => o - 1),
+        "aria-label": "Previous 4 weeks",
+        title: "Previous 4 weeks",
+        style: { padding: "6px 10px", display: "flex" }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.chevronLeft, size: 16, color: paper })
+    ), /* @__PURE__ */ React.createElement("div", { style: { textAlign: "center", minWidth: 190 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14.5 } }, monthRangeLabel), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: monthOffset === 0 ? cyan : dim } }, monthRelLabel)), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setMonthOffset((o) => o + 1),
+        "aria-label": "Next 4 weeks",
+        title: "Next 4 weeks",
+        style: { padding: "6px 10px", display: "flex" }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.chevronRight, size: 16, color: paper })
+    ), monthOffset !== 0 && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setMonthOffset(0), style: { padding: "6px 10px", fontSize: 12 } }, "Today")), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-ghost",

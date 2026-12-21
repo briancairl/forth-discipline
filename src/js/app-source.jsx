@@ -7196,6 +7196,8 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   });
   const setCalView = (v) => { setCalViewState(v); try { localStorage.setItem("schedule-view", v); } catch { /* ignore */ } };
   const [weekOffset, setWeekOffset] = useState(0);
+  // Month view pages: the 4-week grid, monthOffset grids (×4 weeks) from the one starting this week.
+  const [monthOffset, setMonthOffset] = useState(0);
   const weekListRef = useRef(null);
   // Bumped when the user opens Week view or presses Today, to bring today's
   // row into view (the list scrolls with the page, not in its own box).
@@ -7248,11 +7250,11 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   // view), so the schedule's actual effect (including any carb-loading a
   // race triggers) is visible as a calendar before it shows up on the
   // dashboard. Week view shows one Sun–Sat (or Mon–Sun) week, weekOffset weeks
-  // from this one.
+  // from this one; Month view pages by whole grids (monthOffset × 4 weeks).
   const embedded = !!embedWeekStart;
   const ws = getWeekStart(profile);
   const calendarStart = embedded ? new Date(embedWeekStart + "T00:00:00")
-    : daysAgo((new Date().getDay() - ws + 7) % 7 - (calView === "week" ? weekOffset * 7 : 0));
+    : daysAgo((new Date().getDay() - ws + 7) % 7 - (calView === "week" ? weekOffset * 7 : monthOffset * 28));
   const calendarLength = embedded || calView === "week" ? 7 : 28;
   const calendarDays = [];
   for (let i = 0; i < calendarLength; i++) {
@@ -7297,7 +7299,13 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   for (let w = 0; w * 7 < calendarDays.length; w++) weekStats.push(weekCompletion(calendarDays.slice(w * 7, w * 7 + 7), todayKey));
   const weekRelLabel = weekOffset === 0 ? "This week" : weekOffset === 1 ? "Next week" : weekOffset === -1 ? "Last week"
     : weekOffset > 0 ? `In ${weekOffset} weeks` : `${-weekOffset} weeks ago`;
-  const rangeLabel = isWeekView ? weekRelLabel : "Next 4 weeks";
+  const monthRelLabel = monthOffset === 0 ? "This week + the next 3" : monthOffset === 1 ? "The 4 weeks after"
+    : monthOffset === -1 ? "The 4 weeks before" : monthOffset > 0 ? `${monthOffset * 4} weeks ahead` : `${-monthOffset * 4} weeks back`;
+  const fmtDay = (d, year) => d.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(year ? { year: "numeric" } : {}) });
+  const monthRangeLabel = calendarDays.length
+    ? `${fmtDay(calendarDays[0].date, calendarDays[0].date.getFullYear() !== calendarDays[calendarDays.length - 1].date.getFullYear())} – ${fmtDay(calendarDays[calendarDays.length - 1].date, true)}`
+    : "";
+  const rangeLabel = isWeekView ? weekRelLabel : monthOffset === 0 ? "Next 4 weeks" : monthRangeLabel;
 
   useEffect(() => {
     if (!scrollTodayTick || !isWeekView) return;
@@ -7317,7 +7325,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
           {!embedded && <div role="tablist" aria-label="Calendar view" style={{ display: "flex", gap: 4 }}>
             {[["month", "Month"], ["week", "Week"]].map(([id, label]) => (
               <button key={id} role="tab" aria-selected={calView === id} className={`subtab ${calView === id ? "active" : ""}`}
-                onClick={() => { setCalView(id); if (id === "week") { setWeekOffset(0); setScrollTodayTick((n) => n + 1); } }} style={{ padding: "6px 11px", fontSize: 12 }}>{label}</button>
+                onClick={() => { setCalView(id); if (id === "week") { setWeekOffset(0); setScrollTodayTick((n) => n + 1); } else setMonthOffset(0); }} style={{ padding: "6px 11px", fontSize: 12 }}>{label}</button>
             ))}
           </div>}
           <button className="btn-primary" onClick={() => openAdd(null)} style={{ padding: "7px 12px", fontSize: 12 }}>
@@ -7368,6 +7376,21 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             </span>
           )}
         </div>
+        {!isWeekView && (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 }}>
+            <button className="btn-ghost" onClick={() => setMonthOffset((o) => o - 1)} aria-label="Previous 4 weeks" title="Previous 4 weeks"
+              style={{ padding: "6px 10px", display: "flex" }}><Icon path={ICONS.chevronLeft} size={16} color={paper} /></button>
+            <div style={{ textAlign: "center", minWidth: 190 }}>
+              <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14.5 }}>{monthRangeLabel}</div>
+              <div style={{ fontSize: 11.5, color: monthOffset === 0 ? cyan : dim }}>{monthRelLabel}</div>
+            </div>
+            <button className="btn-ghost" onClick={() => setMonthOffset((o) => o + 1)} aria-label="Next 4 weeks" title="Next 4 weeks"
+              style={{ padding: "6px 10px", display: "flex" }}><Icon path={ICONS.chevronRight} size={16} color={paper} /></button>
+            {monthOffset !== 0 && (
+              <button className="btn-ghost" onClick={() => setMonthOffset(0)} style={{ padding: "6px 10px", fontSize: 12 }}>Today</button>
+            )}
+          </div>
+        )}
         {isWeekView && !embedded && (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 }}>
             <button className="btn-ghost" onClick={() => setWeekOffset((o) => o - 1)} aria-label="Previous week" title="Previous week"
