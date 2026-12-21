@@ -384,7 +384,8 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   read-only: every cached Strava + intervals.icu activity, with intervals.icu rows on Strava days dimmed
   (the model ignores them there). A kcal with `*` is a manual override (set from the Schedule calendar).
 - Schedule: the calendar has two views (per-browser `localStorage` key `schedule-view`): **Month** (default;
-  4-week grid from this Sunday) and **Week** (one Sunday–Saturday week as a column of day rows, all as tall as
+  4-week grid from the start of this week; ‹ › page by whole grids, 4 weeks at a time (`monthOffset`), with the
+  date range, how far it is from now, and a Today button; reopening Month returns to this week) and **Week** (one Sunday–Saturday week as a column of day rows, all as tall as
   the week's busiest day; sessions stack vertically with the matched actual beside each, like the grid; the list
   scrolls with the page; ‹ "Week of …" › navigation and a Today button; `weekOffset` is relative to this week).
   Both share the same day/chip rendering. With "Show expected/actual calories burned" on, Week view also puts
