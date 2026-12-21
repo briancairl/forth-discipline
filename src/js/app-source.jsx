@@ -923,8 +923,12 @@ function finishPlan(plan, { quantStep = 0, quantMode = "nearest", dayLimits = nu
 //
 // Both race-build templates lay weeks out from startWeek to the race:
 // lead-in weeks first (whatever is left over that doesn't fill a whole
-// cycle), full cycles, one peak week, then `taperWeeks` taper weeks, the
-// last of which is race week. Each laid-out week names the base week it's
+// cycle), the cycles, then the peak block — always 2 weeks: a recovery week,
+// then the peak week — then `taperWeeks` taper weeks, the last of which is
+// race week. The peak block breaks the N-week sequence: the last cycle stops
+// after its build weeks (its trailing recovery weeks, `tail`, are dropped),
+// since the peak block's own recovery week takes their place; so the peak
+// always follows a recovery week, and never two in a row. Each laid-out week names the base week it's
 // built from (`src`, an index into the base weeks; 0 when there's one).
 // Weeks of the repeating N-week blocks also carry `n` (the block: 0, 1, …;
 // -1 for the partial block of lead-in weeks in a base cycle), `pos` (the
@@ -933,13 +937,17 @@ function finishPlan(plan, { quantStep = 0, quantMode = "nearest", dayLimits = nu
 // block has). The template tags the sessions it writes with these (see
 // blockTagFor), which is what lets an edit to one block be pushed to the
 // others (propagateBlockEdit). Peak and taper weeks are not in a block.
-// Both return null when the race is too close for the peak + taper.
-function raceBuildFrame(startWeek, raceDate, weekStart, cycleLen, taperWeeks) {
+// Both return null when the race is too close for the peak block + taper.
+// Frame: `cycles` (the last one `truncate` weeks short), `lead` weeks first.
+function raceBuildFrame(startWeek, raceDate, weekStart, cycleLen, taperWeeks, tail = 0) {
   const raceWeek = weekStartKey(raceDate, weekStart);
-  const avail = Math.round(daysBetweenKeys(startWeek, shiftDateKey(raceWeek, -7 * taperWeeks)) / 7);
+  // Weeks before the peak block.
+  const avail = Math.round(daysBetweenKeys(startWeek, shiftDateKey(raceWeek, -7 * (taperWeeks + 1))) / 7);
   if (avail < 0) return null;
-  const cycles = Math.floor(avail / cycleLen);
-  return { raceWeek, cycles, lead: avail - cycles * cycleLen };
+  const t = Math.max(0, Math.min(tail, cycleLen - 1));
+  const cycles = Math.floor((avail + t) / cycleLen);
+  if (!cycles) return { raceWeek, cycles, lead: avail, truncate: 0 };
+  return { raceWeek, cycles, lead: avail + t - cycles * cycleLen, truncate: t };
 }
 function raceBuildPush(weeks, startWeek) {
   return (w) => weeks.push({ wk: shiftDateKey(startWeek, 7 * weeks.length), src: 0, ...w });
@@ -947,21 +955,28 @@ function raceBuildPush(weeks, startWeek) {
 function pushTaper(push, taperWeeks, src) {
   for (let i = 1; i <= taperWeeks; i++) push({ phase: "taper", taper: i, src, label: i === taperWeeks ? "Race week" : `Taper ${i}` });
 }
-// From one base week: cycles of `up` build weeks + `down` recovery weeks;
-// lead-in weeks sit at the base week's level.
+// From one base week: cycles of `up` build weeks + `down` recovery weeks
+// (the last cycle without its recovery weeks); lead-in weeks sit at the base
+// week's level. The peak block's recovery week is at Recovery % of the last
+// cycle's level.
 function periodizedWeeks({ startWeek, raceDate, weekStart = 0, up = 3, down = 1, taperWeeks = 3 }) {
-  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, up + down), taperWeeks);
+  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, up + down), taperWeeks, down);
   if (!frame) return null;
   const weeks = [];
   const push = raceBuildPush(weeks, startWeek);
   for (let i = 0; i < frame.lead; i++) push({ phase: "lead", label: `Lead-in ${i + 1}` });
-  const span = [0, up + down - 1];
   for (let c = 0; c < frame.cycles; c++) {
+    const last = c === frame.cycles - 1;
+    const span = [0, up + down - 1 - (last ? frame.truncate : 0)];
     for (let k = 0; k < up; k++) push({ phase: "build", cycle: c, step: k, n: c, pos: k, span, label: `Cycle ${c + 1} · build ${k + 1}` });
-    for (let k = 0; k < down; k++) push({ phase: "recovery", cycle: c, n: c, pos: up + k, span, label: `Cycle ${c + 1} · recovery${down > 1 ? ` ${k + 1}` : ""}` });
+    for (let k = 0; k < down - (last ? frame.truncate : 0); k++) {
+      push({ phase: "recovery", cycle: c, n: c, pos: up + k, span, label: `Cycle ${c + 1} · recovery${down > 1 ? ` ${k + 1}` : ""}` });
+    }
   }
-  // The peak builds on the last cycle: the next cycle's level, top build step.
-  push({ phase: "peak", cycle: frame.cycles, step: Math.max(0, up - 1), label: "Peak week" });
+  // The peak block: a recovery week at the last cycle's level, then the peak
+  // — the next cycle's level, top build step.
+  push({ phase: "recovery", peakBlock: true, cycle: Math.max(0, frame.cycles - 1), label: "Peak block · recovery" });
+  push({ phase: "peak", peakBlock: true, cycle: frame.cycles, step: Math.max(0, up - 1), label: "Peak block · peak week" });
   pushTaper(push, taperWeeks, 0);
   return { weeks, ...frame };
 }
@@ -982,13 +997,18 @@ function baseCycleOrder(cycleLen, downSet) {
 // recovery weeks) in `order` (base-week indices, see baseCycleOrder).
 // downSet marks the recovery weeks (labels only: they keep their designed
 // volume). Lead-in weeks are the cycle's last weeks in that order, unscaled,
-// so the first full cycle follows on naturally. The peak and taper weeks are
+// so the first full cycle follows on naturally. The last cycle stops before
+// its trailing recovery weeks; the peak block's recovery week is the cycle's
+// last recovery week at the last cycle's level (no recovery week in the
+// cycle: base week `peakSrc` at Recovery %). The peak and taper weeks are
 // built from base week `peakSrc` (default: the biggest build week).
 function baseCycleWeeks({ startWeek, raceDate, weekStart = 0, cycleLen, order = null, downSet = null, peakSrc = 0, taperWeeks = 3 }) {
-  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, cycleLen), taperWeeks);
-  if (!frame) return null;
   const seq = order || Array.from({ length: cycleLen }, (_, i) => i);
   const isDown = (src) => !!(downSet && downSet.has(src));
+  let tail = 0;
+  while (tail < seq.length && isDown(seq[seq.length - 1 - tail])) tail++;
+  const frame = raceBuildFrame(startWeek, raceDate, weekStart, Math.max(1, cycleLen), taperWeeks, tail);
+  if (!frame) return null;
   const tick = (src) => (isDown(src) ? "R" : String(src + 1));
   const name = (src) => `base week ${src + 1}${isDown(src) ? ", recovery" : ""}`;
   const weeks = [];
@@ -1000,12 +1020,20 @@ function baseCycleWeeks({ startWeek, raceDate, weekStart = 0, cycleLen, order = 
     push({ phase: "lead", src, down: isDown(src), tick: tick(src), n: -1, pos: cycleLen - frame.lead + i, span: leadSpan,
       label: `Lead-in (${name(src)})` });
   }
-  const span = [0, cycleLen - 1];
   for (let c = 0; c < frame.cycles; c++) {
-    seq.forEach((src, k) => push({ phase: "cycle", cycle: c, src, down: isDown(src), tick: tick(src), n: c, pos: k, span,
+    const weeksIn = cycleLen - (c === frame.cycles - 1 ? frame.truncate : 0);
+    const span = [0, weeksIn - 1];
+    seq.slice(0, weeksIn).forEach((src, k) => push({ phase: "cycle", cycle: c, src, down: isDown(src), tick: tick(src), n: c, pos: k, span,
       label: `Cycle ${c + 1} · week ${k + 1} (${name(src)})` }));
   }
-  push({ phase: "peak", cycle: frame.cycles, step: 0, src: peakSrc, label: `Peak week (base week ${peakSrc + 1})` });
+  const lastCycle = Math.max(0, frame.cycles - 1);
+  const downSrc = tail ? seq[seq.length - 1] : [...seq].reverse().find(isDown);
+  if (downSrc !== undefined) {
+    push({ phase: "cycle", peakBlock: true, cycle: lastCycle, src: downSrc, down: true, tick: "R", label: `Peak block · recovery (${name(downSrc)})` });
+  } else {
+    push({ phase: "recovery", peakBlock: true, cycle: lastCycle, src: peakSrc, tick: "R", label: `Peak block · recovery (base week ${peakSrc + 1} at Recovery %)` });
+  }
+  push({ phase: "peak", peakBlock: true, cycle: frame.cycles, step: 0, src: peakSrc, label: `Peak block · peak week (base week ${peakSrc + 1})` });
   pushTaper(push, taperWeeks, peakSrc);
   return { weeks, ...frame };
 }
@@ -8099,7 +8127,8 @@ function defaultProgressKeys(occs) {
 // A build to a race, from the selection. mode "week": one base week, built
 // into X:Y cycles here (periodizedWeeks). mode "cycle": the selected weeks
 // are a whole base cycle, repeated as is and grown each time
-// (baseCycleWeeks). Both end with a peak week and an N-week taper.
+// (baseCycleWeeks). Both end with a 2-week peak block (recovery week, then
+// peak week) and an N-week taper.
 function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWeek, dayLimits, commit, onShowRange, isActual, smallInp }) {
   const isCycle = mode === "cycle";
   const [start, setStart] = useState("");
@@ -8197,7 +8226,7 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
     const slotOf = new Map(base.map((o, i) => [o, i]));
     const tagged = plan.map((p) => ({ ...p, block: blockTagFor(layout.weeks[p.rep], planId, slotOf.get(p.occ), quant, cycleLen) }));
     const next = designerCopy(schedule, tagged, startWeek, dayBeforeRace, replace);
-    commit(next, `${isCycle ? "Base-cycle" : "Periodized"} build → ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}× ${cycleDesc}${isCycle ? " cycle" : ""}, peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
+    commit(next, `${isCycle ? "Base-cycle" : "Periodized"} build → ${raceName}: ${layout.weeks.length} weeks (${layout.lead ? `${layout.lead} lead-in, ` : ""}${layout.cycles}× ${cycleDesc}${isCycle ? " cycle" : ""}${layout.truncate ? " (the last without its recovery)" : ""}, recovery + peak, ${N}-week taper), ${plan.length} sessions${replace && existing.length ? `, replaced ${existing.length}` : ""}${cappedCount ? `, ${cappedCount} capped at day limits` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
     onShowRange(startWeek, layout.raceWeek);
   }
 
@@ -8243,7 +8272,7 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
           <Field label="+% / build wk"><input className="inp" type="number" step="1" value={buildPct} onChange={(e) => setBuildPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
         </>}
         <Field label="+% / cycle"><input className="inp" type="number" step="1" value={growthPct} onChange={(e) => setGrowthPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>
-        {!isCycle && <Field label="Recovery %"><input className="inp" type="number" min="0" step="5" value={downPct} onChange={(e) => setDownPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>}
+        {(!isCycle || !downSet.size) && <Field label="Recovery %"><input className="inp" type="number" min="0" step="5" value={downPct} onChange={(e) => setDownPct(e.target.value)} style={{ ...smallInp, width: 70 }} /></Field>}
         {isCycle && (
           <Field label="Peak from">
             <select className="inp" value={peakSrc} onChange={(e) => setPeakSrcSel(e.target.value)} style={{ ...smallInp, width: 180 }}>
@@ -8258,12 +8287,14 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
       <div style={{ fontSize: 11.5, color: dim, marginBottom: 10, lineHeight: 1.5 }}>
         {isCycle ? <>
           The selected weeks are repeated as one cycle, in order (rotated so the recovery weeks come last), with every session growing <b>+% / cycle</b> each time round; recovery weeks keep their designed share.
-          The peak week is base week <b>Peak from</b> at <b>Peak %</b> of the next cycle's level; the taper steps down from the peak to <b>Race wk %</b> in race week
+          Then a 2-week peak block: a recovery week ({downSet.size ? "the cycle's recovery week at the last cycle's level — it stands in for the last cycle's own recovery" : <>base week <b>Peak from</b> at <b>Recovery %</b> of the last cycle's level</>}),
+          then the peak week, base week <b>Peak from</b> at <b>Peak %</b> of the next cycle's level. The taper steps down from the peak to <b>Race wk %</b> in race week
           (nothing is placed on or after race day). Weeks left over that don't make a whole cycle come first: the cycle's last weeks, unscaled.
         </> : <>
           Every session grows <b>+% / cycle</b>; the ticked sessions below also grow <b>+% / build wk</b> within each cycle's build weeks.
-          Recovery weeks run at <b>Recovery %</b> of their cycle's base; the peak week is <b>Peak %</b> of what the next build would be;
-          the taper steps down from the peak to <b>Race wk %</b> in race week (nothing is placed on or after race day).
+          Recovery weeks run at <b>Recovery %</b> of their cycle's base. Then a 2-week peak block: a recovery week at <b>Recovery %</b> of the last
+          cycle (in place of that cycle's own recovery), then the peak week at <b>Peak %</b> of what the next build would be.
+          The taper steps down from the peak to <b>Race wk %</b> in race week (nothing is placed on or after race day).
           Weeks left over that don't make a whole cycle come first, at the base week's level.
         </>}
       </div>
@@ -8295,12 +8326,12 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
         dayLimits={dayLimits} replace={replace} setReplace={setReplace} smallInp={smallInp}
         replaceNote={`Replace planned sessions from the start week to the day before the race (${existing.length} there now; races are kept)`} />
       {!race ? <div style={{ fontSize: 12.5, color: dim }}>No race after {fmtWeekKey(startWeek, true)} — pick an earlier start week.</div>
-        : !layout ? <Banner kind="warning">{raceName} is too close: the peak week and a {N}-week taper need the start to be on or before {fmtWeekKey(shiftDateKey(weekStartKey(race.raceDate, ws), -7 * N), true)}.</Banner>
+        : !layout ? <Banner kind="warning">{raceName} is too close: the 2-week peak block and a {N}-week taper need the start to be on or before {fmtWeekKey(shiftDateKey(weekStartKey(race.raceDate, ws), -7 * (N + 1)), true)}.</Banner>
         : (
           <>
             <div style={{ fontSize: 12, color: dim, marginBottom: 6, lineHeight: 1.6 }}>
               {fmtWeekKey(startWeek, true)} → 🏆 {raceName} ({race.raceDate}): {layout.weeks.length} weeks ·{" "}
-              {layout.lead ? `${layout.lead} lead-in · ` : ""}{layout.cycles} × {cycleDesc} cycle{layout.cycles === 1 ? "" : "s"} · peak · {N}-week taper.
+              {layout.lead ? `${layout.lead} lead-in · ` : ""}{layout.cycles} × {cycleDesc} cycle{layout.cycles === 1 ? "" : "s"}{layout.truncate ? " (the last without its recovery)" : ""} · recovery + peak · {N}-week taper.
               {layout.cycles === 0 && <div style={{ color: amber }}>Not enough weeks for a whole cycle before the peak — start earlier{isCycle ? " or use a shorter base cycle" : ""}.</div>}
               <div style={{ fontFamily: mono, color: paper }}>base {fmtHours(isCycle ? baseMin / cycleLen : baseMin)}{isCycle ? "/wk" : ""} · peak {peakRow ? fmtHours(peakRow.total * 60) : "—"} · race week {fmtHours(rows[rows.length - 1].total * 60)}</div>
               {cappedCount > 0 && <div>{cappedCount} session{cappedCount === 1 ? "" : "s"} capped at day limits.</div>}
@@ -8320,10 +8351,10 @@ function RaceBuildTemplate({ mode, base, baseWeeks, schedule, races, ws, thisWee
 // weeks: "one" = the selection must be a single week; "many" = any number
 // of weeks (taken in order, back to back).
 const DESIGNER_TEMPLATES = [
-  { id: "periodized", label: "Base week → build cycles → peak → taper", weeks: "one", Component: RaceBuildTemplate, props: { mode: "week" },
-    blurb: "Repeating build/recovery cycles made from one base week (the selected week), growing over time, then a peak week and a taper into a race." },
-  { id: "base-cycle", label: "Base cycle → repeat & grow → peak → taper", weeks: "many", Component: RaceBuildTemplate, props: { mode: "cycle" },
-    blurb: "Select a whole cycle you've already designed (e.g. 3 build weeks + 1 recovery week). It's repeated up to a race, growing each time round, then a peak week and a taper." },
+  { id: "periodized", label: "Base week → build cycles → recovery + peak → taper", weeks: "one", Component: RaceBuildTemplate, props: { mode: "week" },
+    blurb: "Repeating build/recovery cycles made from one base week (the selected week), growing over time, then a 2-week peak block (a recovery week, then the peak week) and a taper into a race." },
+  { id: "base-cycle", label: "Base cycle → repeat & grow → recovery + peak → taper", weeks: "many", Component: RaceBuildTemplate, props: { mode: "cycle" },
+    blurb: "Select a whole cycle you've already designed (e.g. 3 build weeks + 1 recovery week). It's repeated up to a race, growing each time round, then a 2-week peak block (a recovery week, then the peak week) and a taper." },
 ];
 // The Templates tab: pick a template, which then works off the selection.
 function TemplatesPanel({ selected, selWeeks, needSel, ...rest }) {
