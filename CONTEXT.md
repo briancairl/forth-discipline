@@ -313,6 +313,15 @@ src/js/app.js` confirms the compiled output is valid JS.
   untimed; cycles don't hang. The editor's "Right after another session (brick)" lists sessions on that date
   (single) or sharing a weekday (recurring), minus anything that already follows this one. Chips show `↳`; the
   calendar export gets the resolved time and a "Brick: starts right after …" line.
+- **Brick transition times** (`buildBrickTransitions` + `BrickTransitionsCard`, below the Schedule calendar): for logged
+  bricks, the gap from the end of one sport to the start of the next. The plan designates the brick (a `followsId` chain,
+  or one session hand-matched to several sports; races excluded); the recordings matched to it (same `matchDayActivities`
+  + overrides as the calendar) give the times and the type (Bike → Run, Swim → Bike…). Consecutive recordings of one
+  sport are one leg, including an unmatched recording of a brick sport inside the brick, so 2 rides + a run is timed from
+  the end of the 2nd ride. Ends use `elapsed_time`; older Strava cache entries without it fall back to moving time and are
+  marked `~`. Listed as "not counted", with the reason: gaps over 2 h (`TRANSITION_MAX_SEC`), overlapping recordings, a
+  planned leg in between that isn't logged. Over 1.25 × its own type's mean = slow: amber in the histogram, a warning list,
+  and a warning icon on that calendar day. With no timed bricks the card shows placeholder text instead of the graph.
 - **Events** (`calendar_export.py`): timed event of `durationMin` if a start time is set, otherwise an all-day event
   marked free. Summary like `Run Z2 · 45 min · notes`; races `🏆 <name>`. Window: `pastDays` (7) before local today
   to `weeksAhead` (12) after. "Today" uses the browser's IANA time zone (`zoneinfo`) or, without tzdata in the image,

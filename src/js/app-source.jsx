@@ -589,6 +589,7 @@ function getActivityLibrary(stravaData, intervalsData, kcalOverrides) {
         // before elapsed_time was stored fall back to moving_time.
         startSec: localStartSec(a.start_date_local),
         elapsedSec: a.elapsed_time || a.moving_time || 0,
+        elapsedKnown: !!a.elapsed_time,
         kcal: Math.round(kcal),
         kcalOverridden: override !== null,
         deviceKcal: Math.round(deviceKcal),
@@ -6590,6 +6591,321 @@ function brickCandidates(schedule, form, selfId) {
   return out;
 }
 
+// ---------- brick transition times (logged workouts) ----------
+// How long each logged brick's changeover took: the end of everything done
+// in one sport to the start of the next. A brick is designated on the plan (a
+// chain of sessions linked by followsId, or one session hand-matched to
+// recordings of several sports); the times and the sports are the matched
+// recordings', so the type reads the way it was actually done. Races are
+// left out: T1/T2 on race day aren't a training transition.
+//
+// Recordings of the same sport in a row are one leg however many there are
+// (2 rides, then a run = one Ride → Run, timed from the end of the 2nd ride),
+// including a recording no planned session claimed, if it falls inside the brick.
+const TRANSITION_SLOW_RATIO = 1.25; // slower than this × its type's mean -> warning
+const TRANSITION_MAX_SEC = 2 * 3600; // longer than this wasn't done as a brick
+const TRANSITION_OVERLAP_SEC = 60;   // rounding between devices, as in groupBackToBackActivities
+const SPORT_NOUN = { Ride: "Bike" };
+function sportNoun(t) { return SPORT_NOUN[t] || t; }
+function activityEndSec(a) { return a.startSec + (a.elapsedSec || a.durationMin * 60); }
+
+// → { transitions, skipped }, newest first. transition: { id, date, type,
+// label, sec, from: [activities], to: [activities], approx, mean, slow };
+// skipped: { id, date, label, reason } for bricks logged but not measurable.
+function buildBrickTransitions(schedule, activityLibrary, matchOverrides) {
+  const byDate = {};
+  for (const a of activityLibrary) (byDate[a.date] || (byDate[a.date] = [])).push(a);
+  const races = getRaces(schedule);
+  const transitions = [], skipped = [];
+
+  for (const date of Object.keys(byDate).sort().reverse()) {
+    const sessions = orderDaySessions(getScheduledSessionsForDate(schedule, date));
+    if (!sessions.length) continue;
+    // Same planned list as the calendar, so both show the same matches.
+    const race = races.find((r) => r.raceDate === date);
+    const { pairs, extras } = matchDayActivities(race ? [{ ...race, isRace: true }, ...sessions] : sessions,
+      byDate[date], (matchOverrides || {})[date]);
+    const loggedFor = new Map(pairs.map((p) => [p.planned.id, p.actual ? [].concat(p.actual) : []]));
+
+    rtDayEfforts(sessions).forEach(({ legs }, n) => {
+      const recs = legs.flatMap((l, leg) => loggedFor.get(l.id).map((a) => ({ a, leg })));
+      const sports = new Set(recs.map((r) => r.a.activityType));
+      if (sports.size < 2) return; // not a brick, or only one sport of it logged
+      const skip = (key, label, reason) => skipped.push({ id: `${date}-${n}-${key}`, date, label, reason });
+      if (recs.some((r) => r.a.startSec == null)) {
+        return skip("t", [...sports].map(sportNoun).join(" + "), "a workout has no start time");
+      }
+      const first = Math.min(...recs.map((r) => r.a.startSec)), last = Math.max(...recs.map((r) => r.a.startSec));
+      for (const a of extras) {
+        if (a.startSec != null && sports.has(a.activityType) && a.startSec > first && a.startSec < last) recs.push({ a, leg: null });
+      }
+      recs.sort((x, y) => x.a.startSec - y.a.startSec);
+      const blocks = [];
+      for (const r of recs) {
+        const cur = blocks[blocks.length - 1];
+        if (cur && cur[0].a.activityType === r.a.activityType) cur.push(r);
+        else blocks.push([r]);
+      }
+      for (let i = 1; i < blocks.length; i++) {
+        const from = blocks[i - 1], to = blocks[i];
+        const fromType = from[0].a.activityType, toType = to[0].a.activityType;
+        const label = `${sportNoun(fromType)} → ${sportNoun(toType)}`;
+        // A planned leg of another sport in between that was never logged
+        // (swim → [bike] → run) would count as transition time.
+        const fromLeg = Math.max(...from.map((r) => (r.leg == null ? -1 : r.leg)));
+        const toLeg = Math.min(...to.map((r) => (r.leg == null ? legs.length : r.leg)));
+        const missing = legs.find((l, k) => k > fromLeg && k < toLeg && fromLeg >= 0 && toLeg < legs.length
+          && !loggedFor.get(l.id).length && l.activityType !== fromType && l.activityType !== toType);
+        if (missing) { skip(i, label, `the ${sportNoun(missing.activityType).toLowerCase()} in between isn't logged`); continue; }
+        const lastFrom = from.reduce((m, r) => (activityEndSec(r.a) > activityEndSec(m.a) ? r : m));
+        const sec = to[0].a.startSec - activityEndSec(lastFrom.a);
+        if (sec < -TRANSITION_OVERLAP_SEC) { skip(i, label, "the recordings overlap"); continue; }
+        if (sec > TRANSITION_MAX_SEC) { skip(i, label, `${fmtTransition(sec)} apart, so not counted as a brick`); continue; }
+        transitions.push({
+          id: `${date}-${n}-${i}`, date, type: `${fromType}>${toType}`, label, sec: Math.max(0, sec),
+          from: from.map((r) => r.a), to: to.map((r) => r.a), approx: !lastFrom.a.elapsedKnown,
+        });
+      }
+    });
+  }
+  const byType = {};
+  for (const t of transitions) (byType[t.type] || (byType[t.type] = [])).push(t);
+  for (const list of Object.values(byType)) {
+    const mean = list.reduce((sum, t) => sum + t.sec, 0) / list.length;
+    for (const t of list) { t.mean = mean; t.slow = t.sec > mean * TRANSITION_SLOW_RATIO; }
+  }
+  return { transitions, skipped };
+}
+// Seconds as m:ss (h:mm:ss from an hour).
+function fmtTransition(sec) {
+  const s = Math.round(sec), h = Math.floor(s / 3600), pad = (n) => String(n).padStart(2, "0");
+  return h ? `${h}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${Math.floor(s / 60)}:${pad(s % 60)}`;
+}
+function transitionOverPct(t) { return Math.round((t.sec / t.mean - 1) * 100); }
+function transitionLegsText(t) {
+  const side = (acts) => acts.map((a) => `${sportNoun(a.activityType)} ${a.durationMin}m`).join(" + ");
+  return `${side(t.from)} → ${side(t.to)}`;
+}
+
+const TRANSITION_BIN_STEPS = [15, 30, 60, 120, 300, 600, 900];
+const TRANSITION_MAX_BINS = 12;
+function transitionBins(list) {
+  const secs = list.map((t) => t.sec);
+  const lo = Math.min(...secs), hi = Math.max(...secs);
+  const from = (st) => Math.floor(lo / st) * st;
+  const count = (st) => Math.floor((hi - from(st)) / st) + 1;
+  const step = TRANSITION_BIN_STEPS.find((st) => count(st) <= TRANSITION_MAX_BINS) || TRANSITION_BIN_STEPS[TRANSITION_BIN_STEPS.length - 1];
+  // One empty bin of air on each side, so a lone bar still reads as a histogram.
+  const start = Math.max(0, from(step) - step);
+  const n = Math.round((from(step) - start) / step) + count(step) + 1;
+  const bins = Array.from({ length: n }, (_, i) => ({ x0: start + i * step, x1: start + (i + 1) * step, items: [] }));
+  for (const t of list) bins[Math.floor((t.sec - start) / step)].items.push(t);
+  return { bins, step };
+}
+
+// width/height come from ResponsiveContainer.
+function TransitionHistogram({ list, width = 0, height = 0 }) {
+  const [hover, setHover] = useState(null);
+  const { bins, step } = useMemo(() => transitionBins(list), [list]);
+  if (!width) return null;
+  const m = { top: 40, right: 12, bottom: 38, left: 34 };
+  const w = width - m.left - m.right, h = height - m.top - m.bottom;
+  const x0 = bins[0].x0, x1 = bins[bins.length - 1].x1;
+  const X = (sec) => m.left + ((sec - x0) / (x1 - x0)) * w;
+  const maxN = Math.max(...bins.map((b) => b.items.length));
+  const yStep = Math.max(1, Math.ceil(maxN / 4));
+  const yMax = Math.ceil(maxN / yStep) * yStep;
+  const Y = (n) => m.top + h - (n / yMax) * h;
+  const slot = w / bins.length;
+  const barW = slot - 2;
+  const labelEvery = Math.ceil(44 / slot);
+  const mean = list[0].mean, limit = mean * TRANSITION_SLOW_RATIO;
+  const bar = (x, yTop, yBottom, fill, round) => {
+    const r = round ? Math.min(4, yBottom - yTop, barW / 2) : 0;
+    return <path fill={fill} d={`M${x},${yBottom}V${yTop + r}q0,${-r} ${r},${-r}H${x + barW - r}q${r},0 ${r},${r}V${yBottom}Z`} />;
+  };
+  // Labels sit on two rows and point away from each other (mean left, limit
+  // right) while there's room, so close lines don't cross them.
+  const refLine = (sec, text, row) => {
+    if (sec > x1) return null;
+    const x = X(sec), room = 90, right = row === 1 ? x > room : x > width - room;
+    return (
+      <g>
+        <line x1={x} x2={x} y1={m.top - 24 + row * 15} y2={m.top + h} stroke={dim} strokeWidth={1.5} strokeDasharray="6 4" />
+        <text x={x + (right ? -5 : 5)} y={m.top - 17 + row * 15} textAnchor={right ? "end" : "start"} fontSize={11} fill={paper}>{text}</text>
+      </g>
+    );
+  };
+  const b = hover !== null ? bins[hover] : null;
+  const range = (x) => `${fmtTransition(x.x0)}–${fmtTransition(x.x1)}`;
+  return (
+    <div style={{ position: "relative", width, height }}>
+      <svg width={width} height={height} role="img" style={{ display: "block", fontFamily: mono }}
+        aria-label={`${list[0].label} transition times: ${list.length} logged, mean ${fmtTransition(mean)}. Every value is in the table below.`}>
+        {Array.from({ length: yMax / yStep + 1 }, (_, i) => i * yStep).map((n) => (
+          <g key={n}>
+            <line x1={m.left} x2={m.left + w} y1={Y(n)} y2={Y(n)} stroke={line} strokeWidth={1} />
+            <text x={m.left - 8} y={Y(n) + 4} textAnchor="end" fontSize={11} fill={dim}>{n}</text>
+          </g>
+        ))}
+        {bins.map((bin, i) => {
+          const ok = bin.items.filter((t) => !t.slow).length, slow = bin.items.length - ok;
+          const x = m.left + i * slot + (slot - barW) / 2;
+          return (
+            <g key={bin.x0}>
+              {ok > 0 && bar(x, Y(ok), Y(0), cyan, slow === 0)}
+              {slow > 0 && bar(x, Y(ok + slow), Y(ok) - (ok ? 2 : 0), amber, true)}
+            </g>
+          );
+        })}
+        {refLine(mean, `mean ${fmtTransition(mean)}`, 1)}
+        {refLine(limit, `+25% ${fmtTransition(limit)}`, 0)}
+        {bins.map((bin, i) => i % labelEvery === 0 && (
+          <text key={bin.x0} x={m.left + i * slot} y={m.top + h + 16} textAnchor="middle" fontSize={11} fill={dim}>{fmtTransition(bin.x0)}</text>
+        ))}
+        <text x={m.left + w / 2} y={height - 5} textAnchor="middle" fontSize={11} fill={dim}>transition time (min:sec)</text>
+        {bins.map((bin, i) => (
+          <rect key={bin.x0} x={m.left + i * slot} y={m.top} width={slot} height={h} fill={paper} fillOpacity={hover === i && bin.items.length ? 0.06 : 0}
+            tabIndex={bin.items.length ? 0 : undefined} style={{ outline: "none" }}
+            aria-label={bin.items.length ? `${range(bin)}: ${bin.items.length}` : undefined}
+            onMouseEnter={() => setHover(i)} onMouseLeave={() => setHover(null)}
+            onClick={() => setHover(i)} onFocus={() => setHover(i)} onBlur={() => setHover(null)} />
+        ))}
+      </svg>
+      {b && b.items.length > 0 && (
+        <div style={{
+          position: "absolute", top: m.top, pointerEvents: "none", zIndex: 2, background: panel2, border: `1px solid ${line}`, borderRadius: 4,
+          padding: "8px 10px", fontFamily: mono, fontSize: 11.5, whiteSpace: "nowrap",
+          ...(hover < bins.length / 2 ? { left: m.left + (hover + 1) * slot + 6 } : { right: width - m.left - hover * slot + 6 }),
+        }}>
+          <div style={{ color: dim, marginBottom: 4 }}>{range(b)} · {b.items.length} brick{b.items.length === 1 ? "" : "s"}</div>
+          {b.items.slice(0, 6).map((t) => (
+            <div key={t.id} style={{ display: "flex", justifyContent: "space-between", gap: 14 }}>
+              <span>{fmtCalDate(t.date)}</span><span>{fmtTransition(t.sec)}{t.slow ? ` · +${transitionOverPct(t)}%` : ""}</span>
+            </div>
+          ))}
+          {b.items.length > 6 && <div style={{ color: dim }}>+{b.items.length - 6} more</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BrickTransitionsCard({ data }) {
+  const { transitions, skipped } = data;
+  const [picked, setPicked] = useState(null);
+  // Brick types as logged, most common first; bike → run opens by default.
+  const types = useMemo(() => {
+    const map = new Map();
+    for (const t of transitions) {
+      const e = map.get(t.type) || { id: t.type, label: t.label, n: 0, slow: 0 };
+      e.n += 1;
+      if (t.slow) e.slow += 1;
+      map.set(t.type, e);
+    }
+    return [...map.values()].sort((a, b) => b.n - a.n || (a.label < b.label ? -1 : 1));
+  }, [transitions]);
+  const type = types.find((t) => t.id === picked) || types.find((t) => t.id === "Ride>Run") || types[0] || null;
+  const list = useMemo(() => transitions.filter((t) => type && t.type === type.id), [transitions, type && type.id]);
+  const slow = list.filter((t) => t.slow);
+  const sorted = list.map((t) => t.sec).sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  const median = sorted.length ? (sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2) : 0;
+  const key = (color, text) => (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+      <span style={{ width: 9, height: 9, borderRadius: 2, background: color }} /> {text}
+    </span>
+  );
+  const cell = { padding: "5px 12px 5px 0", borderBottom: `1px solid ${line}`, textAlign: "left", verticalAlign: "top" };
+  return (
+    <div className="card" style={{ padding: 22, gridColumn: "1 / -1", minWidth: 0 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+        <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7, marginRight: "auto" }}>
+          <Icon path={ICONS.barChart} size={16} color={cyan} /> Brick transition times
+        </div>
+        {types.length > 0 && (
+          <div role="group" aria-label="Brick type" style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+            {types.map((t) => (
+              <button key={t.id} aria-pressed={t === type} className={`subtab ${t === type ? "active" : ""}`} onClick={() => setPicked(t.id)}
+                title={t.slow ? `${t.slow} more than 25% over the mean` : undefined}
+                style={{ padding: "6px 11px", fontSize: 12 }}>{t.label} ({t.n})</button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.5 }}>
+        From the end of one sport to the start of the next, in logged workouts matched to a planned brick. Back-to-back workouts of
+        the same sport count as one leg. Last {ACTIVITY_LIBRARY_DAYS} days, races not included.
+      </div>
+      {!type && (
+        <div style={{ fontSize: 12.5, color: dim, marginTop: 14 }}>
+          Transition times will show here once brick workouts are scheduled and completed. To schedule one, set a session to
+          start “Right after another session (brick)”.
+        </div>
+      )}
+      {type && (
+        <>
+          <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontFamily: mono, fontSize: 12, color: dim, margin: "14px 0 2px" }}>
+            <span>mean <b style={{ color: paper }}>{fmtTransition(list[0].mean)}</b></span>
+            <span>median <b style={{ color: paper }}>{fmtTransition(median)}</b></span>
+            <span>fastest <b style={{ color: paper }}>{fmtTransition(sorted[0])}</b></span>
+            <span>slowest <b style={{ color: paper }}>{fmtTransition(sorted[sorted.length - 1])}</b></span>
+          </div>
+          <ResponsiveContainer width="100%" height={230}><TransitionHistogram list={list} /></ResponsiveContainer>
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: dim, marginTop: 6 }}>
+            {key(cyan, "bricks per time range")}{slow.length > 0 && key(amber, "more than 25% over the mean")}
+          </div>
+          {slow.length > 0 && (
+            <Banner kind="warning">
+              <b>{slow.length} slow {type.label} transition{slow.length === 1 ? "" : "s"}</b>, more than 25% over the {fmtTransition(list[0].mean)} mean:
+              <div style={{ maxHeight: 170, overflowY: "auto", marginTop: 4 }}>
+                {slow.map((t) => (
+                  <div key={t.id} style={{ lineHeight: 1.7 }}>
+                    {fmtCalDate(t.date)}: <b>{t.approx ? "~" : ""}{fmtTransition(t.sec)}</b> (+{transitionOverPct(t)}%) <span style={{ color: dim }}>· {transitionLegsText(t)}</span>
+                  </div>
+                ))}
+              </div>
+            </Banner>
+          )}
+        </>
+      )}
+      {(list.length > 0 || skipped.length > 0) && (
+        <details style={{ marginTop: 14, fontSize: 12.5 }}>
+          <summary style={{ cursor: "pointer", color: dim }}>
+            {list.length > 0 ? `All ${type.label} transitions (${list.length})` : ""}{list.length > 0 && skipped.length > 0 ? " · " : ""}{skipped.length > 0 ? `not counted, all types (${skipped.length})` : ""}
+          </summary>
+          {list.length > 0 && (
+            <div style={{ maxHeight: 280, overflow: "auto", marginTop: 8 }}>
+              <table style={{ borderCollapse: "collapse", width: "100%", fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
+                <thead><tr style={{ color: dim }}>{["Date", "Transition", "vs mean", "Workouts"].map((c) => <th key={c} style={{ ...cell, fontWeight: 500 }}>{c}</th>)}</tr></thead>
+                <tbody>
+                  {list.map((t) => (
+                    <tr key={t.id}>
+                      <td style={{ ...cell, whiteSpace: "nowrap" }}>{fmtCalDate(t.date)}</td>
+                      <td style={cell}>{t.approx ? "~" : ""}{fmtTransition(t.sec)}</td>
+                      <td style={{ ...cell, whiteSpace: "nowrap" }}>{t.mean > 0 ? `${transitionOverPct(t) > 0 ? "+" : ""}${transitionOverPct(t)}%` : "—"} {t.slow && <Icon path={ICONS.warn} size={11} color={amber} />}</td>
+                      <td style={{ ...cell, color: dim }}>{transitionLegsText(t)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {list.some((t) => t.approx) && (
+            <div style={{ color: dim, marginTop: 8 }}>~ The synced workout has no total elapsed time, so any pauses in it count as transition.</div>
+          )}
+          {skipped.length > 0 && (
+            <div style={{ marginTop: 10, color: dim, lineHeight: 1.7 }}>
+              Not counted (if a match is wrong, correct it with the pencil on that day):
+              {skipped.map((x) => <div key={x.id}>{fmtCalDate(x.date)} · {x.label}: {x.reason}</div>)}
+            </div>
+          )}
+        </details>
+      )}
+    </div>
+  );
+}
+
 // Add/edit form for one schedule entry (recurring session, single session or
 // race), shown in a pop-up. Owns its own draft so cancelling discards it.
 // New entries from the Schedule tab are single sessions or races; repeating
@@ -7218,6 +7534,16 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     return map;
   }, [activityLibrary]);
 
+  const brickData = useMemo(
+    () => buildBrickTransitions(schedule, activityLibrary, matchOverrides),
+    [schedule, activityLibrary, matchOverrides]
+  );
+  const slowTransitionsByDate = useMemo(() => {
+    const map = {};
+    for (const t of brickData.transitions) if (t.slow) (map[t.date] || (map[t.date] = [])).push(t);
+    return map;
+  }, [brickData]);
+
   const recurring = schedule.filter((s) => s.kind !== "race" && s.kind !== "single");
   const singles = schedule.filter((s) => s.kind === "single").slice().sort((a, b) => (a.date < b.date ? -1 : 1));
   const races = getRaces(schedule).slice().sort((a, b) => (a.raceDate < b.raceDate ? -1 : 1));
@@ -7366,6 +7692,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             <>
               <span style={{ display: "flex", alignItems: "center", gap: 4 }}>solid = planned, outline = actual <Icon path={ICONS.check} size={10} color={mint} /> matched</span>
               <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.pencil} size={10} color={dim} /> correct a match</span>
+              {Object.keys(slowTransitionsByDate).length > 0 && <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Icon path={ICONS.warn} size={10} color={amber} /> slow brick transition</span>}
             </>
           )}
           {showCalories && (
@@ -7620,6 +7947,16 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                     ? <>{day.date.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })}{isToday && <span style={{ fontSize: 10.5, color: cyan, marginLeft: 4 }}>today</span>}</>
                     : isFirstOfMonth ? day.date.toLocaleDateString(undefined, { month: "short", day: "numeric" }) : day.date.getDate()}
                   {day.carbLoad && <span title={`Carb-loading ahead of ${day.carbLoad.race.notes || day.carbLoad.race.activityType} in ${day.carbLoad.daysToRace}d`}><Icon path={ICONS.flame} size={9} color={gold} /></span>}
+                  {showActual && slowTransitionsByDate[day.key] && (() => {
+                    const text = slowTransitionsByDate[day.key].map((t) =>
+                      `Slow ${t.label} transition: ${fmtTransition(t.sec)}, ${transitionOverPct(t)}% over your ${fmtTransition(t.mean)} mean`).join("\n");
+                    return (
+                      <span role="img" aria-label={text} title={text} style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0, color: amber, fontSize: 10.5, fontWeight: 600 }}>
+                        <Icon path={ICONS.warn} size={isWeekView ? 12 : 11} color={amber} />
+                        {isWeekView && slowTransitionsByDate[day.key].map((t) => `${t.label} ${fmtTransition(t.sec)} (+${transitionOverPct(t)}%)`).join(", ")}
+                      </span>
+                    );
+                  })()}
                   {dateLimitOverrides[day.key] && (() => {
                     const row = dateLimitOverrides[day.key];
                     const limText = fmtLimitRow(parseLimitRow(row));
@@ -7695,6 +8032,8 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
           })}
         </div>
       </div>
+
+      {!embedded && <BrickTransitionsCard data={brickData} />}
 
       {editingMatchDay && (() => {
         const day = calendarDays.find((d) => d.key === editingMatchDay);
