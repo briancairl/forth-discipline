@@ -497,6 +497,7 @@
           // before elapsed_time was stored fall back to moving_time.
           startSec: localStartSec(a.start_date_local),
           elapsedSec: a.elapsed_time || a.moving_time || 0,
+          elapsedKnown: !!a.elapsed_time,
           kcal: Math.round(kcal),
           kcalOverridden: override !== null,
           deviceKcal: Math.round(deviceKcal),
@@ -5005,6 +5006,238 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
     }
     return out;
   }
+  const TRANSITION_SLOW_RATIO = 1.25;
+  const TRANSITION_MAX_SEC = 2 * 3600;
+  const TRANSITION_OVERLAP_SEC = 60;
+  const SPORT_NOUN = { Ride: "Bike" };
+  function sportNoun(t) {
+    return SPORT_NOUN[t] || t;
+  }
+  function activityEndSec(a) {
+    return a.startSec + (a.elapsedSec || a.durationMin * 60);
+  }
+  function buildBrickTransitions(schedule, activityLibrary, matchOverrides) {
+    const byDate = {};
+    for (const a of activityLibrary) (byDate[a.date] || (byDate[a.date] = [])).push(a);
+    const races = getRaces(schedule);
+    const transitions = [], skipped = [];
+    for (const date of Object.keys(byDate).sort().reverse()) {
+      const sessions = orderDaySessions(getScheduledSessionsForDate(schedule, date));
+      if (!sessions.length) continue;
+      const race = races.find((r) => r.raceDate === date);
+      const { pairs, extras } = matchDayActivities(
+        race ? [{ ...race, isRace: true }, ...sessions] : sessions,
+        byDate[date],
+        (matchOverrides || {})[date]
+      );
+      const loggedFor = new Map(pairs.map((p) => [p.planned.id, p.actual ? [].concat(p.actual) : []]));
+      rtDayEfforts(sessions).forEach(({ legs }, n) => {
+        const recs = legs.flatMap((l, leg) => loggedFor.get(l.id).map((a) => ({ a, leg })));
+        const sports = new Set(recs.map((r) => r.a.activityType));
+        if (sports.size < 2) return;
+        const skip = (key, label, reason) => skipped.push({ id: `${date}-${n}-${key}`, date, label, reason });
+        if (recs.some((r) => r.a.startSec == null)) {
+          return skip("t", [...sports].map(sportNoun).join(" + "), "a workout has no start time");
+        }
+        const first = Math.min(...recs.map((r) => r.a.startSec)), last = Math.max(...recs.map((r) => r.a.startSec));
+        for (const a of extras) {
+          if (a.startSec != null && sports.has(a.activityType) && a.startSec > first && a.startSec < last) recs.push({ a, leg: null });
+        }
+        recs.sort((x, y) => x.a.startSec - y.a.startSec);
+        const blocks = [];
+        for (const r of recs) {
+          const cur = blocks[blocks.length - 1];
+          if (cur && cur[0].a.activityType === r.a.activityType) cur.push(r);
+          else blocks.push([r]);
+        }
+        for (let i = 1; i < blocks.length; i++) {
+          const from = blocks[i - 1], to = blocks[i];
+          const fromType = from[0].a.activityType, toType = to[0].a.activityType;
+          const label = `${sportNoun(fromType)} \u2192 ${sportNoun(toType)}`;
+          const fromLeg = Math.max(...from.map((r) => r.leg == null ? -1 : r.leg));
+          const toLeg = Math.min(...to.map((r) => r.leg == null ? legs.length : r.leg));
+          const missing = legs.find((l, k) => k > fromLeg && k < toLeg && fromLeg >= 0 && toLeg < legs.length && !loggedFor.get(l.id).length && l.activityType !== fromType && l.activityType !== toType);
+          if (missing) {
+            skip(i, label, `the ${sportNoun(missing.activityType).toLowerCase()} in between isn't logged`);
+            continue;
+          }
+          const lastFrom = from.reduce((m, r) => activityEndSec(r.a) > activityEndSec(m.a) ? r : m);
+          const sec = to[0].a.startSec - activityEndSec(lastFrom.a);
+          if (sec < -TRANSITION_OVERLAP_SEC) {
+            skip(i, label, "the recordings overlap");
+            continue;
+          }
+          if (sec > TRANSITION_MAX_SEC) {
+            skip(i, label, `${fmtTransition(sec)} apart, so not counted as a brick`);
+            continue;
+          }
+          transitions.push({
+            id: `${date}-${n}-${i}`,
+            date,
+            type: `${fromType}>${toType}`,
+            label,
+            sec: Math.max(0, sec),
+            from: from.map((r) => r.a),
+            to: to.map((r) => r.a),
+            approx: !lastFrom.a.elapsedKnown
+          });
+        }
+      });
+    }
+    const byType = {};
+    for (const t of transitions) (byType[t.type] || (byType[t.type] = [])).push(t);
+    for (const list of Object.values(byType)) {
+      const mean = list.reduce((sum, t) => sum + t.sec, 0) / list.length;
+      for (const t of list) {
+        t.mean = mean;
+        t.slow = t.sec > mean * TRANSITION_SLOW_RATIO;
+      }
+    }
+    return { transitions, skipped };
+  }
+  function fmtTransition(sec) {
+    const s = Math.round(sec), h = Math.floor(s / 3600), pad = (n) => String(n).padStart(2, "0");
+    return h ? `${h}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${Math.floor(s / 60)}:${pad(s % 60)}`;
+  }
+  function transitionOverPct(t) {
+    return Math.round((t.sec / t.mean - 1) * 100);
+  }
+  function transitionLegsText(t) {
+    const side = (acts) => acts.map((a) => `${sportNoun(a.activityType)} ${a.durationMin}m`).join(" + ");
+    return `${side(t.from)} \u2192 ${side(t.to)}`;
+  }
+  const TRANSITION_BIN_STEPS = [15, 30, 60, 120, 300, 600, 900];
+  const TRANSITION_MAX_BINS = 12;
+  function transitionBins(list) {
+    const secs = list.map((t) => t.sec);
+    const lo = Math.min(...secs), hi = Math.max(...secs);
+    const from = (st) => Math.floor(lo / st) * st;
+    const count = (st) => Math.floor((hi - from(st)) / st) + 1;
+    const step = TRANSITION_BIN_STEPS.find((st) => count(st) <= TRANSITION_MAX_BINS) || TRANSITION_BIN_STEPS[TRANSITION_BIN_STEPS.length - 1];
+    const start = Math.max(0, from(step) - step);
+    const n = Math.round((from(step) - start) / step) + count(step) + 1;
+    const bins = Array.from({ length: n }, (_, i) => ({ x0: start + i * step, x1: start + (i + 1) * step, items: [] }));
+    for (const t of list) bins[Math.floor((t.sec - start) / step)].items.push(t);
+    return { bins, step };
+  }
+  function TransitionHistogram({ list, width = 0, height = 0 }) {
+    const [hover, setHover] = useState(null);
+    const { bins, step } = useMemo(() => transitionBins(list), [list]);
+    if (!width) return null;
+    const m = { top: 40, right: 12, bottom: 38, left: 34 };
+    const w = width - m.left - m.right, h = height - m.top - m.bottom;
+    const x0 = bins[0].x0, x1 = bins[bins.length - 1].x1;
+    const X = (sec) => m.left + (sec - x0) / (x1 - x0) * w;
+    const maxN = Math.max(...bins.map((b2) => b2.items.length));
+    const yStep = Math.max(1, Math.ceil(maxN / 4));
+    const yMax = Math.ceil(maxN / yStep) * yStep;
+    const Y = (n) => m.top + h - n / yMax * h;
+    const slot = w / bins.length;
+    const barW = slot - 2;
+    const labelEvery = Math.ceil(44 / slot);
+    const mean = list[0].mean, limit = mean * TRANSITION_SLOW_RATIO;
+    const bar = (x, yTop, yBottom, fill, round) => {
+      const r = round ? Math.min(4, yBottom - yTop, barW / 2) : 0;
+      return /* @__PURE__ */ React.createElement("path", { fill, d: `M${x},${yBottom}V${yTop + r}q0,${-r} ${r},${-r}H${x + barW - r}q${r},0 ${r},${r}V${yBottom}Z` });
+    };
+    const refLine = (sec, text, row) => {
+      if (sec > x1) return null;
+      const x = X(sec), room = 90, right = row === 1 ? x > room : x > width - room;
+      return /* @__PURE__ */ React.createElement("g", null, /* @__PURE__ */ React.createElement("line", { x1: x, x2: x, y1: m.top - 24 + row * 15, y2: m.top + h, stroke: dim, strokeWidth: 1.5, strokeDasharray: "6 4" }), /* @__PURE__ */ React.createElement("text", { x: x + (right ? -5 : 5), y: m.top - 17 + row * 15, textAnchor: right ? "end" : "start", fontSize: 11, fill: paper }, text));
+    };
+    const b = hover !== null ? bins[hover] : null;
+    const range = (x) => `${fmtTransition(x.x0)}\u2013${fmtTransition(x.x1)}`;
+    return /* @__PURE__ */ React.createElement("div", { style: { position: "relative", width, height } }, /* @__PURE__ */ React.createElement(
+      "svg",
+      {
+        width,
+        height,
+        role: "img",
+        style: { display: "block", fontFamily: mono },
+        "aria-label": `${list[0].label} transition times: ${list.length} logged, mean ${fmtTransition(mean)}. Every value is in the table below.`
+      },
+      Array.from({ length: yMax / yStep + 1 }, (_, i) => i * yStep).map((n) => /* @__PURE__ */ React.createElement("g", { key: n }, /* @__PURE__ */ React.createElement("line", { x1: m.left, x2: m.left + w, y1: Y(n), y2: Y(n), stroke: line, strokeWidth: 1 }), /* @__PURE__ */ React.createElement("text", { x: m.left - 8, y: Y(n) + 4, textAnchor: "end", fontSize: 11, fill: dim }, n))),
+      bins.map((bin, i) => {
+        const ok = bin.items.filter((t) => !t.slow).length, slow = bin.items.length - ok;
+        const x = m.left + i * slot + (slot - barW) / 2;
+        return /* @__PURE__ */ React.createElement("g", { key: bin.x0 }, ok > 0 && bar(x, Y(ok), Y(0), cyan, slow === 0), slow > 0 && bar(x, Y(ok + slow), Y(ok) - (ok ? 2 : 0), amber, true));
+      }),
+      refLine(mean, `mean ${fmtTransition(mean)}`, 1),
+      refLine(limit, `+25% ${fmtTransition(limit)}`, 0),
+      bins.map((bin, i) => i % labelEvery === 0 && /* @__PURE__ */ React.createElement("text", { key: bin.x0, x: m.left + i * slot, y: m.top + h + 16, textAnchor: "middle", fontSize: 11, fill: dim }, fmtTransition(bin.x0))),
+      /* @__PURE__ */ React.createElement("text", { x: m.left + w / 2, y: height - 5, textAnchor: "middle", fontSize: 11, fill: dim }, "transition time (min:sec)"),
+      bins.map((bin, i) => /* @__PURE__ */ React.createElement(
+        "rect",
+        {
+          key: bin.x0,
+          x: m.left + i * slot,
+          y: m.top,
+          width: slot,
+          height: h,
+          fill: paper,
+          fillOpacity: hover === i && bin.items.length ? 0.06 : 0,
+          tabIndex: bin.items.length ? 0 : void 0,
+          style: { outline: "none" },
+          "aria-label": bin.items.length ? `${range(bin)}: ${bin.items.length}` : void 0,
+          onMouseEnter: () => setHover(i),
+          onMouseLeave: () => setHover(null),
+          onClick: () => setHover(i),
+          onFocus: () => setHover(i),
+          onBlur: () => setHover(null)
+        }
+      ))
+    ), b && b.items.length > 0 && /* @__PURE__ */ React.createElement("div", { style: {
+      position: "absolute",
+      top: m.top,
+      pointerEvents: "none",
+      zIndex: 2,
+      background: panel2,
+      border: `1px solid ${line}`,
+      borderRadius: 4,
+      padding: "8px 10px",
+      fontFamily: mono,
+      fontSize: 11.5,
+      whiteSpace: "nowrap",
+      ...hover < bins.length / 2 ? { left: m.left + (hover + 1) * slot + 6 } : { right: width - m.left - hover * slot + 6 }
+    } }, /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginBottom: 4 } }, range(b), " \xB7 ", b.items.length, " brick", b.items.length === 1 ? "" : "s"), b.items.slice(0, 6).map((t) => /* @__PURE__ */ React.createElement("div", { key: t.id, style: { display: "flex", justifyContent: "space-between", gap: 14 } }, /* @__PURE__ */ React.createElement("span", null, fmtCalDate(t.date)), /* @__PURE__ */ React.createElement("span", null, fmtTransition(t.sec), t.slow ? ` \xB7 +${transitionOverPct(t)}%` : ""))), b.items.length > 6 && /* @__PURE__ */ React.createElement("div", { style: { color: dim } }, "+", b.items.length - 6, " more")));
+  }
+  function BrickTransitionsCard({ data }) {
+    const { transitions, skipped } = data;
+    const [picked, setPicked] = useState(null);
+    const types = useMemo(() => {
+      const map = /* @__PURE__ */ new Map();
+      for (const t of transitions) {
+        const e = map.get(t.type) || { id: t.type, label: t.label, n: 0, slow: 0 };
+        e.n += 1;
+        if (t.slow) e.slow += 1;
+        map.set(t.type, e);
+      }
+      return [...map.values()].sort((a, b) => b.n - a.n || (a.label < b.label ? -1 : 1));
+    }, [transitions]);
+    const type = types.find((t) => t.id === picked) || types.find((t) => t.id === "Ride>Run") || types[0] || null;
+    const list = useMemo(() => transitions.filter((t) => type && t.type === type.id), [transitions, type && type.id]);
+    const slow = list.filter((t) => t.slow);
+    const sorted = list.map((t) => t.sec).sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    const median = sorted.length ? sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2 : 0;
+    const key = (color, text) => /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: color } }), " ", text);
+    const cell = { padding: "5px 12px 5px 0", borderBottom: `1px solid ${line}`, textAlign: "left", verticalAlign: "top" };
+    return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22, gridColumn: "1 / -1", minWidth: 0 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 8, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7, marginRight: "auto" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.barChart, size: 16, color: cyan }), " Brick transition times"), types.length > 0 && /* @__PURE__ */ React.createElement("div", { role: "group", "aria-label": "Brick type", style: { display: "flex", gap: 4, flexWrap: "wrap" } }, types.map((t) => /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        key: t.id,
+        "aria-pressed": t === type,
+        className: `subtab ${t === type ? "active" : ""}`,
+        onClick: () => setPicked(t.id),
+        title: t.slow ? `${t.slow} more than 25% over the mean` : void 0,
+        style: { padding: "6px 11px", fontSize: 12 }
+      },
+      t.label,
+      " (",
+      t.n,
+      ")"
+    )))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, "From the end of one sport to the start of the next, in logged workouts matched to a planned brick. Back-to-back workouts of the same sport count as one leg. Last ", ACTIVITY_LIBRARY_DAYS, " days, races not included."), !type && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginTop: 14 } }, "Transition times will show here once brick workouts are scheduled and completed. To schedule one, set a session to start \u201CRight after another session (brick)\u201D."), type && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 18, flexWrap: "wrap", fontFamily: mono, fontSize: 12, color: dim, margin: "14px 0 2px" } }, /* @__PURE__ */ React.createElement("span", null, "mean ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmtTransition(list[0].mean))), /* @__PURE__ */ React.createElement("span", null, "median ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmtTransition(median))), /* @__PURE__ */ React.createElement("span", null, "fastest ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmtTransition(sorted[0]))), /* @__PURE__ */ React.createElement("span", null, "slowest ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmtTransition(sorted[sorted.length - 1])))), /* @__PURE__ */ React.createElement(ResponsiveContainer, { width: "100%", height: 230 }, /* @__PURE__ */ React.createElement(TransitionHistogram, { list })), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11, color: dim, marginTop: 6 } }, key(cyan, "bricks per time range"), slow.length > 0 && key(amber, "more than 25% over the mean")), slow.length > 0 && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, /* @__PURE__ */ React.createElement("b", null, slow.length, " slow ", type.label, " transition", slow.length === 1 ? "" : "s"), ", more than 25% over the ", fmtTransition(list[0].mean), " mean:", /* @__PURE__ */ React.createElement("div", { style: { maxHeight: 170, overflowY: "auto", marginTop: 4 } }, slow.map((t) => /* @__PURE__ */ React.createElement("div", { key: t.id, style: { lineHeight: 1.7 } }, fmtCalDate(t.date), ": ", /* @__PURE__ */ React.createElement("b", null, t.approx ? "~" : "", fmtTransition(t.sec)), " (+", transitionOverPct(t), "%) ", /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "\xB7 ", transitionLegsText(t))))))), (list.length > 0 || skipped.length > 0) && /* @__PURE__ */ React.createElement("details", { style: { marginTop: 14, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("summary", { style: { cursor: "pointer", color: dim } }, list.length > 0 ? `All ${type.label} transitions (${list.length})` : "", list.length > 0 && skipped.length > 0 ? " \xB7 " : "", skipped.length > 0 ? `not counted, all types (${skipped.length})` : ""), list.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { maxHeight: 280, overflow: "auto", marginTop: 8 } }, /* @__PURE__ */ React.createElement("table", { style: { borderCollapse: "collapse", width: "100%", fontSize: 12, fontVariantNumeric: "tabular-nums" } }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", { style: { color: dim } }, ["Date", "Transition", "vs mean", "Workouts"].map((c) => /* @__PURE__ */ React.createElement("th", { key: c, style: { ...cell, fontWeight: 500 } }, c)))), /* @__PURE__ */ React.createElement("tbody", null, list.map((t) => /* @__PURE__ */ React.createElement("tr", { key: t.id }, /* @__PURE__ */ React.createElement("td", { style: { ...cell, whiteSpace: "nowrap" } }, fmtCalDate(t.date)), /* @__PURE__ */ React.createElement("td", { style: cell }, t.approx ? "~" : "", fmtTransition(t.sec)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, whiteSpace: "nowrap" } }, t.mean > 0 ? `${transitionOverPct(t) > 0 ? "+" : ""}${transitionOverPct(t)}%` : "\u2014", " ", t.slow && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 11, color: amber })), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, transitionLegsText(t))))))), list.some((t) => t.approx) && /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 8 } }, "~ The synced workout has no total elapsed time, so any pauses in it count as transition."), skipped.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, color: dim, lineHeight: 1.7 } }, "Not counted (if a match is wrong, correct it with the pencil on that day):", skipped.map((x) => /* @__PURE__ */ React.createElement("div", { key: x.id }, fmtCalDate(x.date), " \xB7 ", x.label, ": ", x.reason)))));
+  }
   function ScheduleEntryEditor({
     initialForm,
     isEdit,
@@ -5484,6 +5717,15 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
       for (const a of activityLibrary) (map[a.date] || (map[a.date] = [])).push(a);
       return map;
     }, [activityLibrary]);
+    const brickData = useMemo(
+      () => buildBrickTransitions(schedule, activityLibrary, matchOverrides),
+      [schedule, activityLibrary, matchOverrides]
+    );
+    const slowTransitionsByDate = useMemo(() => {
+      const map = {};
+      for (const t of brickData.transitions) if (t.slow) (map[t.date] || (map[t.date] = [])).push(t);
+      return map;
+    }, [brickData]);
     const recurring = schedule.filter((s) => s.kind !== "race" && s.kind !== "single");
     const singles = schedule.filter((s) => s.kind === "single").slice().sort((a, b) => a.date < b.date ? -1 : 1);
     const races = getRaces(schedule).slice().sort((a, b) => a.raceDate < b.raceDate ? -1 : 1);
@@ -5621,7 +5863,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
         checked: showCalories,
         onChange: (e) => setProfile((p) => ({ ...p, scheduleShowCalories: e.target.checked }))
       }
-    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit", showActual && onSetKcalOverride ? ", click a matched workout to set its calories" : ""), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), hasDateOverrides && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " limit override"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"), isWeekView && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 per session: ~ estimated", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, ", * personal rate")))), !isWeekView && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
+    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit", showActual && onSetKcalOverride ? ", click a matched workout to set its calories" : ""), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), hasDateOverrides && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " limit override"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match"), Object.keys(slowTransitionsByDate).length > 0 && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 10, color: amber }), " slow brick transition")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"), isWeekView && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 per session: ~ estimated", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, ", * personal rate")))), !isWeekView && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-ghost",
@@ -5896,7 +6138,10 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
               opacity: isPast ? 0.5 : 1
             }
           },
-          /* @__PURE__ */ React.createElement("div", { style: { fontSize: isWeekView ? 12.5 : 11, color: isToday ? cyan : isWeekView ? paper : dim, fontWeight: isToday ? 700 : 600, display: "flex", alignItems: "center", gap: 4 } }, isWeekView ? /* @__PURE__ */ React.createElement(React.Fragment, null, day.date.toLocaleDateString(void 0, { weekday: "long", month: "short", day: "numeric" }), isToday && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: cyan, marginLeft: 4 } }, "today")) : isFirstOfMonth ? day.date.toLocaleDateString(void 0, { month: "short", day: "numeric" }) : day.date.getDate(), day.carbLoad && /* @__PURE__ */ React.createElement("span", { title: `Carb-loading ahead of ${day.carbLoad.race.notes || day.carbLoad.race.activityType} in ${day.carbLoad.daysToRace}d` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: gold })), dateLimitOverrides[day.key] && (() => {
+          /* @__PURE__ */ React.createElement("div", { style: { fontSize: isWeekView ? 12.5 : 11, color: isToday ? cyan : isWeekView ? paper : dim, fontWeight: isToday ? 700 : 600, display: "flex", alignItems: "center", gap: 4 } }, isWeekView ? /* @__PURE__ */ React.createElement(React.Fragment, null, day.date.toLocaleDateString(void 0, { weekday: "long", month: "short", day: "numeric" }), isToday && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: cyan, marginLeft: 4 } }, "today")) : isFirstOfMonth ? day.date.toLocaleDateString(void 0, { month: "short", day: "numeric" }) : day.date.getDate(), day.carbLoad && /* @__PURE__ */ React.createElement("span", { title: `Carb-loading ahead of ${day.carbLoad.race.notes || day.carbLoad.race.activityType} in ${day.carbLoad.daysToRace}d` }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: gold })), showActual && slowTransitionsByDate[day.key] && (() => {
+            const text = slowTransitionsByDate[day.key].map((t) => `Slow ${t.label} transition: ${fmtTransition(t.sec)}, ${transitionOverPct(t)}% over your ${fmtTransition(t.mean)} mean`).join("\n");
+            return /* @__PURE__ */ React.createElement("span", { role: "img", "aria-label": text, title: text, style: { display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0, color: amber, fontSize: 10.5, fontWeight: 600 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: isWeekView ? 12 : 11, color: amber }), isWeekView && slowTransitionsByDate[day.key].map((t) => `${t.label} ${fmtTransition(t.sec)} (+${transitionOverPct(t)}%)`).join(", "));
+          })(), dateLimitOverrides[day.key] && (() => {
             const row = dateLimitOverrides[day.key];
             const limText = fmtLimitRow(parseLimitRow(row));
             const note = (row.note || "").trim();
@@ -5960,7 +6205,7 @@ Data already synced stays; nothing new comes in until you connect again.`)) post
           }), day.extras.map((actual, i) => /* @__PURE__ */ React.createElement("div", { key: `extra${i}`, className: "cal-pair", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 3 } }, /* @__PURE__ */ React.createElement("div", null), actualChip(actual, false, i)))) : day.pairs.map(({ planned }, i) => plannedChip(planned, i)))
         ));
       })
-    )), editingMatchDay && (() => {
+    )), !embedded && /* @__PURE__ */ React.createElement(BrickTransitionsCard, { data: brickData }), editingMatchDay && (() => {
       const day = calendarDays.find((d) => d.key === editingMatchDay);
       if (!day) return null;
       const dayOverrides = matchOverrides[day.key] || {};
