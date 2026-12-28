@@ -113,6 +113,19 @@ class GoalTimeParsing(unittest.TestCase):
         self.assertEqual(coach.race_phase(200, 330), "base")
 
 
+class FarRace(unittest.TestCase):
+    def test_race_past_the_block_view(self):
+        store = make_store()
+        store["training-schedule"] = [
+            {"id": "race1", "kind": "race", "raceDate": (TODAY + dt.timedelta(days=320)).isoformat(),
+             "notes": "Ironman 70.3 Lake Town", "durationMin": 330, "activityType": "Other"},
+            {"id": "ride", "kind": "recurring", "activityType": "Ride", "zone": 2, "durationMin": 200, "daysOfWeek": [6],
+             "startDate": (TODAY + dt.timedelta(days=200)).isoformat()}]
+        for stance in coach.STANCES:
+            review = coach.rules_review(digest_of(store), stance, store)
+            self.assertFalse(any("Taper" in f["title"] for f in review["findings"]))
+
+
 class Digest(unittest.TestCase):
     def setUp(self):
         self.store = make_store()

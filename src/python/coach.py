@@ -1505,7 +1505,8 @@ def block_findings(d, stance):
                   "toWeek": d2s(s2d(b["peakWeek"]) - dt.timedelta(weeks=1)), "every": P["max_build_weeks"] + 1,
                   "pct": P["recovery_pct"] * 100,
                   "reason": f"A recovery week every {P['max_build_weeks'] + 1} weeks lets the build stick."})
-    if b.get("peakWeeksToRace") is not None and race["daysOut"] > 14:
+    # A race past BLOCK_MAX_WEEKS has no race week in the view: too early to judge its taper.
+    if b.get("peakWeeksToRace") is not None and race["daysOut"] > 14 and any(w["isRaceWeek"] for w in weeks):
         if b["peakWeeksToRace"] < want_taper:
             F.append(_finding("plan", "warn", f"Peak week is too close to {race['name']}",
                               f"The biggest week is {b['peakWeeksToRace']} week(s) before race week; a "
@@ -2403,14 +2404,17 @@ def add_answer(store, ans):
 
 # ------------------------------------------------------------------------ CLI
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description="Rule-based coach review of an app_store.json (no API calls).")
+def cli_parser(description):
+    ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--store", required=True)
     ap.add_argument("--stance", default=DEFAULT_STANCE, choices=STANCES)
     ap.add_argument("--fitness-cache", help="caches/intervals_cache.json (for CTL/ATL/HRV)")
     ap.add_argument("--plan", action="append", help="a plan file (configs/schedule_sources/*.json), repeatable")
-    ap.add_argument("--digest", action="store_true", help="print the digest instead of the review")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def cli_digest(args):
+    """(store, digest) from the files named on the command line."""
     with open(args.store) as f:
         store = json.load(f)
     fit = None
@@ -2421,7 +2425,14 @@ def main(argv=None):
     for path in args.plan or []:
         with open(path) as f:
             plans.append((path.rsplit("/", 1)[-1].rsplit(".", 1)[0], json.load(f)))
-    digest = build_digest(store, fitness_by_date=fit, answers=store.get(ANSWERS_KEY), plans=plans)
+    return store, build_digest(store, fitness_by_date=fit, answers=store.get(ANSWERS_KEY), plans=plans)
+
+
+def main(argv=None):
+    ap = cli_parser("Rule-based coach review of an app_store.json (no API calls).")
+    ap.add_argument("--digest", action="store_true", help="print the digest instead of the review")
+    args = ap.parse_args(argv)
+    store, digest = cli_digest(args)
     out = public_digest(digest) if args.digest else rules_review(digest, args.stance, store)
     print(json.dumps(out, indent=2, default=str))
 

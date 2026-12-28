@@ -78,6 +78,9 @@ Coach (the Coach tab, coach.py): rule-based checks of load, recovery
     GET  /api/coach/review?id=          one saved review
     POST /api/coach/review              {stance, ai, targets, tzOffsetMin}:
                                         run a review in the background
+    POST /api/coach/export              {stance, days, targets, tzOffsetMin}:
+                                        the data as a prompt to paste into an
+                                        outside AI agent (sent nowhere)
     POST /api/coach/answer[/delete]     answers to the coach's questions
     POST /api/coach/schedule-applied    {keys, reviewId[, undo]}: schedule
                                         changes the browser applied (or undid)
@@ -196,6 +199,7 @@ import expenditure_audit
 import macrosfirst_targets
 import calendar_export
 import coach
+import coach_export
 import google_calendar
 import connectors
 import auth
@@ -1160,6 +1164,30 @@ def coach_snapshot(backfill=False):
         merge_strava_hr(sc.get("activities"), strava_hr_from_disk_cache(fields), fields)
     fitness = (load_intervals_cache() or {}).get("fitness_by_date") or {}
     return snapshot, fitness
+
+
+def coach_request_inputs(body):
+    """(stance, targets) from a review or export request's body; its
+    tzOffsetMin is saved, so "today" is the athlete's date."""
+    targets = body.get("targets") if isinstance(body.get("targets"), list) else []
+    targets = [t for t in targets if isinstance(t, dict) and DATE_RE.match(str(t.get("date") or ""))]
+    off = body.get("tzOffsetMin")
+    if isinstance(off, (int, float)) and not isinstance(off, bool) and abs(off) <= 14 * 60:
+        def save_off(st):
+            st[RACE_TRAINING_TZ_KEY] = off
+            return st
+        update_store(save_off)
+    return coach.normalize_stance(body.get("stance")), targets[-COACH_MAX_TARGET_DAYS:]
+
+
+def coach_prompt_export(stance, targets, days):
+    """POST /api/coach/export: the coach's digest and rule checks as one
+    prompt for an agent outside the app. No AI call; at most a Strava
+    backfill, as before a review."""
+    snapshot, fitness = coach_snapshot(backfill=True)
+    digest = coach.build_digest(snapshot, race_training_today(snapshot), fitness, targets,
+                                snapshot.get(coach.ANSWERS_KEY), plans=load_schedule_source_plans())
+    return coach_export.export(digest, coach.rules_review(digest, stance, snapshot), stance, days)
 
 
 def coach_job_status():
@@ -2787,18 +2815,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "invalid JSON body"}, 400)
             if not isinstance(body, dict):
                 return self._send_json({"error": "expected a JSON object"}, 400)
-            stance = coach.normalize_stance(body.get("stance"))
-            targets = body.get("targets") if isinstance(body.get("targets"), list) else []
-            targets = [t for t in targets if isinstance(t, dict) and DATE_RE.match(str(t.get("date") or ""))]
-            off = body.get("tzOffsetMin")
-            if isinstance(off, (int, float)) and not isinstance(off, bool) and abs(off) <= 14 * 60:
-                def save_off(st, o=off):
-                    st[RACE_TRAINING_TZ_KEY] = o
-                    return st
-                update_store(save_off)
-            if not start_coach_review(stance, bool(body.get("ai")), targets[-COACH_MAX_TARGET_DAYS:]):
+            stance, targets = coach_request_inputs(body)
+            if not start_coach_review(stance, bool(body.get("ai")), targets):
                 return self._send_json({"error": "a review is already running", "job": coach_job_status()}, 409)
             return self._send_json({"ok": True, "job": coach_job_status()}, 202)
+
+        # The training digest as a prompt for an AI agent outside the app.
+        # Body as for a review, with days (coach_export.EXPORT_DAYS) instead
+        # of ai. Returns {text, filename, days, approxTokens}.
+        if path == "/api/coach/export":
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if not isinstance(body, dict):
+                return self._send_json({"error": "expected a JSON object"}, 400)
+            try:
+                stance, targets = coach_request_inputs(body)
+                return self._send_json(coach_prompt_export(stance, targets, body.get("days")))
+            except Exception as e:
+                print(f"[coach] export failed: {e!r}")
+                return self._send_json({"error": f"Export failed: {e}"}, 500)
 
         # Puts a version from the schedule history back as the live schedule
         # (recorded as a "restore" version itself, so it can be undone the
