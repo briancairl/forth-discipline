@@ -1505,7 +1505,8 @@ def block_findings(d, stance):
                   "toWeek": d2s(s2d(b["peakWeek"]) - dt.timedelta(weeks=1)), "every": P["max_build_weeks"] + 1,
                   "pct": P["recovery_pct"] * 100,
                   "reason": f"A recovery week every {P['max_build_weeks'] + 1} weeks lets the build stick."})
-    if b.get("peakWeeksToRace") is not None and race["daysOut"] > 14:
+    # A race past BLOCK_MAX_WEEKS has no race week in the view: too early to judge its taper.
+    if b.get("peakWeeksToRace") is not None and race["daysOut"] > 14 and any(w["isRaceWeek"] for w in weeks):
         if b["peakWeeksToRace"] < want_taper:
             F.append(_finding("plan", "warn", f"Peak week is too close to {race['name']}",
                               f"The biggest week is {b['peakWeeksToRace']} week(s) before race week; a "
