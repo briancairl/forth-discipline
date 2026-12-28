@@ -10795,6 +10795,72 @@ function CoachBlockChange({ ch, onApply, onDismiss }) {
   );
 }
 
+// The training digest as a prompt for an AI agent outside the app
+// (POST /api/coach/export): read it, copy it or save it as a file.
+const COACH_EXPORT_DAYS = [14, 28, 42];
+function CoachExportModal({ request, onClose }) {
+  const [days, setDays] = useState(28);
+  const [out, setOut] = useState(null); // { text, filename, approxTokens }
+  const [error, setError] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const textRef = useRef(null);
+  useEffect(() => {
+    let stale = false;
+    setOut(null); setError(null); setCopied(false);
+    (async () => {
+      try {
+        const res = await fetch("/api/coach/export", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...request, days }) });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Export failed (${res.status}).`);
+        if (!stale) setOut(data);
+      } catch (e) { if (!stale) setError(e.message || "Export failed."); }
+    })();
+    return () => { stale = true; };
+  }, [request, days]);
+
+  const copy = async () => {
+    let ok = false;
+    try { await navigator.clipboard.writeText(out.text); ok = true; } catch {
+      // No clipboard API over plain http (a phone on the LAN): copy the selected text instead.
+      const el = textRef.current;
+      if (el) { el.focus(); el.setSelectionRange(0, el.value.length); try { ok = document.execCommand("copy"); } catch {} }
+    }
+    setCopied(ok);
+    setError(ok ? null : "Couldn't copy. Select the text and copy it by hand, or download the file.");
+  };
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([out.text], { type: "text/markdown;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = out.filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  return (
+    <Modal title="Export a coaching prompt" icon={ICONS.user} iconColor={lavender} onClose={onClose} maxWidth={820}>
+      <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.5 }}>
+        Paste this into any AI agent for coaching feedback without using your API key. It holds your training, heart rate,
+        recovery, food log, weight, races and planned sessions, and asks for specific changes to your plan.
+      </div>
+      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 14 }}>
+        <span style={{ fontSize: 12, color: dim }}>Daily detail for the last</span>
+        {COACH_EXPORT_DAYS.map((n) => <ChipToggle key={n} on={days === n} onClick={() => setDays(n)}>{n} days</ChipToggle>)}
+        <span style={{ flex: 1 }} />
+        {out && <span style={{ fontSize: 11.5, color: dim, fontFamily: mono }}>about {out.approxTokens.toLocaleString()} tokens</span>}
+      </div>
+      {error && <Banner kind="error">{error}</Banner>}
+      <textarea ref={textRef} readOnly value={out ? out.text : error ? "" : "Preparing…"} aria-label="Coaching prompt" spellCheck={false}
+        style={{ width: "100%", boxSizing: "border-box", height: "45vh", marginTop: 10, resize: "vertical", fontFamily: mono,
+          fontSize: 11.5, lineHeight: 1.5, color: "inherit", background: panel, border: `1px solid ${line}`, borderRadius: 4, padding: 10 }} />
+      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+        <button className="btn-primary" disabled={!out} onClick={copy}>{copied ? "Copied" : "Copy prompt"}</button>
+        <button className="btn-ghost" disabled={!out} onClick={download}>Download .md</button>
+      </div>
+    </Modal>
+  );
+}
+
 function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSchedule, onScheduleRestored, rows, onOpenSetup }) {
   const [ov, setOv] = useState(null);
   const [error, setError] = useState(null);
@@ -10802,6 +10868,7 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
   const [shown, setShown] = useState(null); // an older review picked from history
   const [dismissed, setDismissed] = useState(readCoachDismissed);
   const [goalEditor, setGoalEditor] = useState(null); // { race, form }
+  const [exporting, setExporting] = useState(null); // the request behind the open export window
   // Last schedule apply, for Undo: { before, after, keys, auto, skipped }. Undo
   // only while the schedule is still exactly what the apply left (like the Designer's).
   const [schedUndo, setSchedUndo] = useState(null);
@@ -10831,16 +10898,20 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
     return () => clearTimeout(pollRef.current);
   }, [ov, load]);
 
-  const runReview = async (ai) => {
-    setError(null);
+  // What a review or an export needs from this browser: the daily targets (computed here) and the time zone.
+  const coachRequest = () => {
     const todayKey = toLocalISODate(new Date());
     const targets = (rows || []).filter((r) => !r.blank && r.date < todayKey && r.target != null)
       .map((r) => ({ date: r.date, target: Math.round(r.target), carbTargetG: r.carbTargetG != null ? Math.round(r.carbTargetG) : null,
         proteinTargetG: r.proteinTargetG != null ? Math.round(r.proteinTargetG) : null, demand: r.demand != null ? Math.round(r.demand) : null }));
+    return { stance, targets, tzOffsetMin: -new Date().getTimezoneOffset() };
+  };
+  const runReview = async (ai) => {
+    setError(null);
     try {
       const res = await fetch("/api/coach/review", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ stance, ai, targets, tzOffsetMin: -new Date().getTimezoneOffset() }),
+        body: JSON.stringify({ ...coachRequest(), ai }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok && res.status !== 409) throw new Error(data.error || `Request failed (${res.status}).`);
@@ -11004,6 +11075,10 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
               <button className="btn-link" onClick={onOpenSetup} style={{ fontSize: 12 }}>Setup → Connected apps</button>.
             </span>
           )}
+          <button className="btn-ghost" onClick={() => setExporting(coachRequest())}
+            title="Your recent training as a prompt to paste into any AI agent. Uses no API tokens.">
+            Export prompt
+          </button>
           {latest && latest.mode === "agent" && (
             <div style={{ display: "flex", gap: 4 }}>
               <ChipToggle on={mode === "review" && !shown} onClick={() => { setShown(null); setView("review"); }}>Last AI review</ChipToggle>
@@ -11163,9 +11238,11 @@ function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSche
         <div style={{ fontSize: 11, color: dim, marginTop: 16, lineHeight: 1.5 }}>
           Live checks run on this server. <b>Ask the coach</b> sends a summary of your training, heart rate, HRV / resting HR,
           food log, weight and race goals to the Anthropic API (billed to the connected key){ov?.agent?.connected ? `; model ${ov.agent.model}` : ""}.
+          {" "}<b>Export prompt</b> sends nothing: you choose where to paste it.
           Coaching, not medical advice.
         </div>
       </div>
+      {exporting && <CoachExportModal request={exporting} onClose={() => setExporting(null)} />}
       {goalEditor && (
         <Modal title={`Goal for ${goalEditor.race.notes || "race"}`} icon={ICONS.trophy} iconColor={gold} onClose={() => setGoalEditor(null)} maxWidth={620}>
           <RaceGoalFields form={goalEditor.form} setForm={(fn) => setGoalEditor((g) => ({ ...g, form: fn(g.form) }))} />

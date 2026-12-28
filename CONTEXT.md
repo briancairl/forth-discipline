@@ -38,6 +38,7 @@ index.html    Served as-is from the project root
 | `src/python/race_training.py` | Race Training Mode models (stdlib only; replaced `ironman_calibrate.py`): per activity type × heart-rate zone session-cost fit, NEAT/EPOC energy-balance fit, accuracy gates, empirical intake-vs-load relation, whole-plan projection. CLI + imported by `server.py`. |
 | `src/python/test_*.py` | Unit tests (synthetic fixtures only): `python3 -m unittest discover -s src/python -p 'test_*.py'`. |
 | `src/python/coach.py` | The Coach tab: data digest, rule-based checks, race-goal feasibility, settings suggestions, and the optional Claude tool-use loop (raw HTTP). CLI (rules only) + imported by `server.py`. See Coach below. Tests: `test_coach.py` (fake Claude), `test_coach_api.py` (real Handler). |
+| `src/python/coach_export.py` | The coach's digest as a prompt to paste into an AI agent outside the app (no API call). CLI + imported by `server.py`. See Coach below. Tests: `test_coach_export.py`. |
 | `src/python/schedule_history.py` | Version history of `training-schedule` (every write, by whom, restorable), in `secrets/schedule_history.json`. See Schedule history below. Tests: `test_schedule_history.py`. |
 | `src/python/calendar_export.py` | Calendar export logic (stdlib, no I/O): schedule → events, `.ics` text, Google event bodies and the replace diff. |
 | `src/python/google_calendar.py` | Google Calendar API client + OAuth helpers used by `server.py`. |
@@ -821,6 +822,14 @@ stance). Two layers over one digest (`build_digest`):
   `is_error` result; refusals / max_tokens / no submission → `CoachError`). Assistant content (thinking blocks
   included) is appended unchanged. Key: the `anthropic` connector (pasted key, checked with `GET /v1/models`).
   A review sends a summary of personal data to the Anthropic API; the tab says so; nothing is sent unasked.
+- **Prompt export** (`coach_export.py`, "Export prompt" on the tab, `POST /api/coach/export` `{stance, days, targets,
+  tzOffsetMin}` → `{text, filename, days, approxTokens}`): the digest and rule findings as one Markdown prompt for an
+  agent outside the app, for coaching without API tokens. The app sends it nowhere and saves nothing. That agent has
+  no tools and no `submit_review` schema, so the prompt lists the last 14 / 28 / 42 days session by session and day by
+  day plus 28 days of planned sessions, gives the HR zones in bpm, and spells out how specific each adjustment must
+  be (structure, targets, fueling, reason, day-of fallback). Pipe tables with empty columns dropped, not JSON, to
+  keep it short. A new digest field meant for coaching has to be added to a section there too. CLI:
+  `python3 src/python/coach_export.py --store app_store.json [--days 14]`.
 - **Setting suggestions**: rules and Claude both go through `validate_suggestion`: whitelisted keys only
   (`coach.SETTINGS`: protein, carb profile, gut ceiling, pre-load, fat floors, NEAT/EPOC, fatigue buffer, goal
   rates, trend pull-down, Race Training Mode; `RACE_SETTINGS`: a race's `carbLoadDays`), clamped to the Setup

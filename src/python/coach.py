@@ -2404,14 +2404,17 @@ def add_answer(store, ans):
 
 # ------------------------------------------------------------------------ CLI
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description="Rule-based coach review of an app_store.json (no API calls).")
+def cli_parser(description):
+    ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--store", required=True)
     ap.add_argument("--stance", default=DEFAULT_STANCE, choices=STANCES)
     ap.add_argument("--fitness-cache", help="caches/intervals_cache.json (for CTL/ATL/HRV)")
     ap.add_argument("--plan", action="append", help="a plan file (configs/schedule_sources/*.json), repeatable")
-    ap.add_argument("--digest", action="store_true", help="print the digest instead of the review")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def cli_digest(args):
+    """(store, digest) from the files named on the command line."""
     with open(args.store) as f:
         store = json.load(f)
     fit = None
@@ -2422,7 +2425,14 @@ def main(argv=None):
     for path in args.plan or []:
         with open(path) as f:
             plans.append((path.rsplit("/", 1)[-1].rsplit(".", 1)[0], json.load(f)))
-    digest = build_digest(store, fitness_by_date=fit, answers=store.get(ANSWERS_KEY), plans=plans)
+    return store, build_digest(store, fitness_by_date=fit, answers=store.get(ANSWERS_KEY), plans=plans)
+
+
+def main(argv=None):
+    ap = cli_parser("Rule-based coach review of an app_store.json (no API calls).")
+    ap.add_argument("--digest", action="store_true", help="print the digest instead of the review")
+    args = ap.parse_args(argv)
+    store, digest = cli_digest(args)
     out = public_digest(digest) if args.digest else rules_review(digest, args.stance, store)
     print(json.dumps(out, indent=2, default=str))
 

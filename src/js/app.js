@@ -8135,6 +8135,91 @@ The current schedule is kept in this history, so you can switch back.`)) return;
     const moved = ch.weeks.filter((w) => w.afterLiveMin !== w.beforeLiveMin || w.zoneTo);
     return /* @__PURE__ */ React.createElement("div", { style: { padding: "10px 12px", border: `1px solid ${line}`, borderRadius: 5, background: panel2 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "flex-start" } }, /* @__PURE__ */ React.createElement(CoachChip, { color: lavender }, (BLOCK_OP[ch.op] || ch.op).toUpperCase()), /* @__PURE__ */ React.createElement("div", { style: { flex: 1, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, ch.label), " ", /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "\xB7 ", fmtCoachDay(ch.fromWeek), " \u2192 week of ", fmtCoachDay(ch.toWeek), " ", "\xB7 ", ch.weeks.length, " week", ch.weeks.length === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 10.5, color: dim, marginLeft: 6 } }, ch.source === "coach" ? "AI coach" : "rule")), ch.reason && /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 3, lineHeight: 1.45 } }, ch.reason), (ch.planFileWeeks || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 3, fontSize: 11.5 } }, ch.planFileWeeks.length, " week(s) in this range are only in a plan file and aren't changed until they're on the schedule."), /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: () => setOpen((o) => !o), style: { fontSize: 11.5, marginTop: 4 } }, open ? "Hide weeks" : "Show weeks"), open && /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 2, marginTop: 4, fontFamily: mono, fontSize: 11 } }, moved.map((w) => /* @__PURE__ */ React.createElement("div", { key: w.weekStart }, fmtCoachDay(w.weekStart), ": ", w.zoneTo ? `${w.sessions} session(s) Z${w.zoneFrom} \u2192 Z${w.zoneTo}` : `${fmtHours(w.beforeLiveMin)} \u2192 ${fmtHours(w.afterLiveMin)}`)))), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => onApply([ch]), style: { padding: "4px 10px", fontSize: 12 } }, "Apply"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => onDismiss(ch), style: { padding: "4px 10px", fontSize: 12 } }, "Dismiss")));
   }
+  const COACH_EXPORT_DAYS = [14, 28, 42];
+  function CoachExportModal({ request, onClose }) {
+    const [days, setDays] = useState(28);
+    const [out, setOut] = useState(null);
+    const [error, setError] = useState(null);
+    const [copied, setCopied] = useState(false);
+    const textRef = useRef(null);
+    useEffect(() => {
+      let stale = false;
+      setOut(null);
+      setError(null);
+      setCopied(false);
+      (async () => {
+        try {
+          const res = await fetch("/api/coach/export", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...request, days })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `Export failed (${res.status}).`);
+          if (!stale) setOut(data);
+        } catch (e) {
+          if (!stale) setError(e.message || "Export failed.");
+        }
+      })();
+      return () => {
+        stale = true;
+      };
+    }, [request, days]);
+    const copy = async () => {
+      let ok = false;
+      try {
+        await navigator.clipboard.writeText(out.text);
+        ok = true;
+      } catch {
+        const el = textRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(0, el.value.length);
+          try {
+            ok = document.execCommand("copy");
+          } catch {
+          }
+        }
+      }
+      setCopied(ok);
+      setError(ok ? null : "Couldn't copy. Select the text and copy it by hand, or download the file.");
+    };
+    const download = () => {
+      const url = URL.createObjectURL(new Blob([out.text], { type: "text/markdown;charset=utf-8" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = out.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1e3);
+    };
+    return /* @__PURE__ */ React.createElement(Modal, { title: "Export a coaching prompt", icon: ICONS.user, iconColor: lavender, onClose, maxWidth: 820 }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, "Paste this into any AI agent for coaching feedback without using your API key. It holds your training, heart rate, recovery, food log, weight, races and planned sessions, and asks for specific changes to your plan."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 14 } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: dim } }, "Daily detail for the last"), COACH_EXPORT_DAYS.map((n) => /* @__PURE__ */ React.createElement(ChipToggle, { key: n, on: days === n, onClick: () => setDays(n) }, n, " days")), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }), out && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim, fontFamily: mono } }, "about ", out.approxTokens.toLocaleString(), " tokens")), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), /* @__PURE__ */ React.createElement(
+      "textarea",
+      {
+        ref: textRef,
+        readOnly: true,
+        value: out ? out.text : error ? "" : "Preparing\u2026",
+        "aria-label": "Coaching prompt",
+        spellCheck: false,
+        style: {
+          width: "100%",
+          boxSizing: "border-box",
+          height: "45vh",
+          marginTop: 10,
+          resize: "vertical",
+          fontFamily: mono,
+          fontSize: 11.5,
+          lineHeight: 1.5,
+          color: "inherit",
+          background: panel,
+          border: `1px solid ${line}`,
+          borderRadius: 4,
+          padding: 10
+        }
+      }
+    ), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 12 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: !out, onClick: copy }, copied ? "Copied" : "Copy prompt"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", disabled: !out, onClick: download }, "Download .md")));
+  }
   function CoachPanel({ profile, setProfile, schedule, onUpdateRace, onReplaceSchedule, onScheduleRestored, rows, onOpenSetup }) {
     var _a, _b, _c, _d, _e, _f, _g, _h;
     const [ov, setOv] = useState(null);
@@ -8143,6 +8228,7 @@ The current schedule is kept in this history, so you can switch back.`)) return;
     const [shown, setShown] = useState(null);
     const [dismissed, setDismissed] = useState(readCoachDismissed);
     const [goalEditor, setGoalEditor] = useState(null);
+    const [exporting, setExporting] = useState(null);
     const [schedUndo, setSchedUndo] = useState(null);
     const [appliedLocal, setAppliedLocal] = useState(() => /* @__PURE__ */ new Set());
     const autoTried = useRef(/* @__PURE__ */ new Set());
@@ -8171,8 +8257,7 @@ The current schedule is kept in this history, so you can switch back.`)) return;
       if (((_a2 = ov == null ? void 0 : ov.job) == null ? void 0 : _a2.state) === "running") pollRef.current = setTimeout(load, COACH_POLL_MS);
       return () => clearTimeout(pollRef.current);
     }, [ov, load]);
-    const runReview = async (ai) => {
-      setError(null);
+    const coachRequest = () => {
       const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
       const targets = (rows || []).filter((r) => !r.blank && r.date < todayKey && r.target != null).map((r) => ({
         date: r.date,
@@ -8181,11 +8266,15 @@ The current schedule is kept in this history, so you can switch back.`)) return;
         proteinTargetG: r.proteinTargetG != null ? Math.round(r.proteinTargetG) : null,
         demand: r.demand != null ? Math.round(r.demand) : null
       }));
+      return { stance, targets, tzOffsetMin: -(/* @__PURE__ */ new Date()).getTimezoneOffset() };
+    };
+    const runReview = async (ai) => {
+      setError(null);
       try {
         const res = await fetch("/api/coach/review", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ stance, ai, targets, tzOffsetMin: -(/* @__PURE__ */ new Date()).getTimezoneOffset() })
+          body: JSON.stringify({ ...coachRequest(), ai })
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok && res.status !== 409) throw new Error(data.error || `Request failed (${res.status}).`);
@@ -8341,7 +8430,15 @@ The current schedule is kept in this history, so you can switch back.`)) return;
         },
         ((_b2 = (_a2 = ov == null ? void 0 : ov.stances) == null ? void 0 : _a2[id]) == null ? void 0 : _b2.label) || id
       );
-    }))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, ((_c = ov == null ? void 0 : ov.stances) == null ? void 0 : _c[stance]) && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim } }, ov.stances[stance].blurb), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), (ov == null ? void 0 : ov.liveError) && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, ov.liveError), job.state === "error" && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, job.error), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 12 } }, ((_d = ov == null ? void 0 : ov.agent) == null ? void 0 : _d.connected) ? /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => runReview(true), disabled: running }, running && job.useAgent ? "Coach is reviewing\u2026" : "Ask the coach") : /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: dim } }, "For an AI review, connect Claude in", " ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: onOpenSetup, style: { fontSize: 12 } }, "Setup \u2192 Connected apps"), "."), latest && latest.mode === "agent" && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 } }, /* @__PURE__ */ React.createElement(ChipToggle, { on: mode === "review" && !shown, onClick: () => {
+    }))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, ((_c = ov == null ? void 0 : ov.stances) == null ? void 0 : _c[stance]) && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim } }, ov.stances[stance].blurb), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), (ov == null ? void 0 : ov.liveError) && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, ov.liveError), job.state === "error" && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, job.error), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 12 } }, ((_d = ov == null ? void 0 : ov.agent) == null ? void 0 : _d.connected) ? /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => runReview(true), disabled: running }, running && job.useAgent ? "Coach is reviewing\u2026" : "Ask the coach") : /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: dim } }, "For an AI review, connect Claude in", " ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: onOpenSetup, style: { fontSize: 12 } }, "Setup \u2192 Connected apps"), "."), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setExporting(coachRequest()),
+        title: "Your recent training as a prompt to paste into any AI agent. Uses no API tokens."
+      },
+      "Export prompt"
+    ), latest && latest.mode === "agent" && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 } }, /* @__PURE__ */ React.createElement(ChipToggle, { on: mode === "review" && !shown, onClick: () => {
       setShown(null);
       setView("review");
     } }, "Last AI review"), /* @__PURE__ */ React.createElement(ChipToggle, { on: mode === "live" && !shown, onClick: () => {
@@ -8377,7 +8474,7 @@ The current schedule is kept in this history, so you can switch back.`)) return;
           raceDistanceKm: race.raceDistanceKm ? String(race.raceDistanceKm) : ""
         } })
       }
-    )))), (review.recommendations || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What to do"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.recommendations.map((r, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { fontSize: 12.5, display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 10.5, color: r.priority === 1 ? amber : dim, minWidth: 72 } }, COACH_HORIZON[r.horizon] || r.horizon), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, r.title), r.detail ? ` \u2014 ${r.detail}` : ""))))), review.block && (review.block.weeks || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, targetRace ? `The block to ${targetRace.notes || "your race"}` : "The next weeks"), /* @__PURE__ */ React.createElement(CoachBlockView, { block: review.block, raceName: targetRace == null ? void 0 : targetRace.notes }), blockChanges.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "Proposed block changes"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 6 } }, "Structural changes over ranges of weeks. Never applied automatically; every change is kept in the schedule history."), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, blockChanges.map((ch) => /* @__PURE__ */ React.createElement(CoachBlockChange, { key: ch.key, ch, onApply: (list) => applyChanges(list, review.id), onDismiss: dismissChange }))))), (changes.length > 0 || undoable) && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel", style: { margin: 0 } }, "Proposed schedule changes"), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }), changes.length > 1 && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => applyChanges(changes, review.id), style: { padding: "4px 10px", fontSize: 12 } }, "Apply all ", changes.length)), undoable && /* @__PURE__ */ React.createElement(Banner, { kind: "success" }, schedUndo.auto ? "The coach updated your schedule" : "Schedule updated", ": ", schedUndo.keys.length, " change", schedUndo.keys.length === 1 ? "" : "s", schedUndo.skipped ? ` (${schedUndo.skipped} skipped: those sessions had changed)` : "", ".", " ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: undoSchedule }, "Undo")), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8, marginTop: 8 } }, changes.map((ch) => /* @__PURE__ */ React.createElement(CoachScheduleChange, { key: ch.key, ch, onApply: (list) => applyChanges(list, review.id), onDismiss: dismissChange })))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 10, fontSize: 12, color: dim, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: scheduleAuto, onChange: (e) => setScheduleAuto(e.target.checked) }), "Let the coach update my schedule automatically after each AI review (next 4 weeks only, races never; every change is kept in the schedule history below)"), suggestions.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "Suggested app settings"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, suggestions.map((s) => /* @__PURE__ */ React.createElement(CoachSuggestion, { key: coachSuggestionKey(s), s, current: currentOf(s), onApply: apply, onDismiss: dismiss })))), (review.findings || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What the coach sees"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.findings.map((f, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { display: "flex", gap: 8, fontSize: 12.5, alignItems: "baseline" } }, /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, background: COACH_SEVERITY[f.severity] || dim, flex: "none", transform: "translateY(-1px)" } }), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, f.title), f.detail ? /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \u2014 ", f.detail) : null)))))), /* @__PURE__ */ React.createElement("details", { style: { marginTop: 18 } }, /* @__PURE__ */ React.createElement("summary", { style: { cursor: "pointer", fontSize: 12.5, fontWeight: 600 } }, "Schedule history"), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10 } }, /* @__PURE__ */ React.createElement(ScheduleHistoryCard, { schedule, onRestored: onScheduleRestored }))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 16, lineHeight: 1.5 } }, "Live checks run on this server. ", /* @__PURE__ */ React.createElement("b", null, "Ask the coach"), " sends a summary of your training, heart rate, HRV / resting HR, food log, weight and race goals to the Anthropic API (billed to the connected key)", ((_h = ov == null ? void 0 : ov.agent) == null ? void 0 : _h.connected) ? `; model ${ov.agent.model}` : "", ". Coaching, not medical advice.")), goalEditor && /* @__PURE__ */ React.createElement(Modal, { title: `Goal for ${goalEditor.race.notes || "race"}`, icon: ICONS.trophy, iconColor: gold, onClose: () => setGoalEditor(null), maxWidth: 620 }, /* @__PURE__ */ React.createElement(RaceGoalFields, { form: goalEditor.form, setForm: (fn) => setGoalEditor((g) => ({ ...g, form: fn(g.form) })) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 14 } }, /* @__PURE__ */ React.createElement(
+    )))), (review.recommendations || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What to do"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.recommendations.map((r, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { fontSize: 12.5, display: "flex", gap: 8 } }, /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 10.5, color: r.priority === 1 ? amber : dim, minWidth: 72 } }, COACH_HORIZON[r.horizon] || r.horizon), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, r.title), r.detail ? ` \u2014 ${r.detail}` : ""))))), review.block && (review.block.weeks || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, targetRace ? `The block to ${targetRace.notes || "your race"}` : "The next weeks"), /* @__PURE__ */ React.createElement(CoachBlockView, { block: review.block, raceName: targetRace == null ? void 0 : targetRace.notes }), blockChanges.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "Proposed block changes"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 6 } }, "Structural changes over ranges of weeks. Never applied automatically; every change is kept in the schedule history."), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, blockChanges.map((ch) => /* @__PURE__ */ React.createElement(CoachBlockChange, { key: ch.key, ch, onApply: (list) => applyChanges(list, review.id), onDismiss: dismissChange }))))), (changes.length > 0 || undoable) && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel", style: { margin: 0 } }, "Proposed schedule changes"), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }), changes.length > 1 && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => applyChanges(changes, review.id), style: { padding: "4px 10px", fontSize: 12 } }, "Apply all ", changes.length)), undoable && /* @__PURE__ */ React.createElement(Banner, { kind: "success" }, schedUndo.auto ? "The coach updated your schedule" : "Schedule updated", ": ", schedUndo.keys.length, " change", schedUndo.keys.length === 1 ? "" : "s", schedUndo.skipped ? ` (${schedUndo.skipped} skipped: those sessions had changed)` : "", ".", " ", /* @__PURE__ */ React.createElement("button", { className: "btn-link", onClick: undoSchedule }, "Undo")), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8, marginTop: 8 } }, changes.map((ch) => /* @__PURE__ */ React.createElement(CoachScheduleChange, { key: ch.key, ch, onApply: (list) => applyChanges(list, review.id), onDismiss: dismissChange })))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 10, fontSize: 12, color: dim, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: scheduleAuto, onChange: (e) => setScheduleAuto(e.target.checked) }), "Let the coach update my schedule automatically after each AI review (next 4 weeks only, races never; every change is kept in the schedule history below)"), suggestions.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "Suggested app settings"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, suggestions.map((s) => /* @__PURE__ */ React.createElement(CoachSuggestion, { key: coachSuggestionKey(s), s, current: currentOf(s), onApply: apply, onDismiss: dismiss })))), (review.findings || []).length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 16 } }, /* @__PURE__ */ React.createElement("div", { className: "fieldlabel" }, "What the coach sees"), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 6 } }, review.findings.map((f, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { display: "flex", gap: 8, fontSize: 12.5, alignItems: "baseline" } }, /* @__PURE__ */ React.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, background: COACH_SEVERITY[f.severity] || dim, flex: "none", transform: "translateY(-1px)" } }), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("b", null, f.title), f.detail ? /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \u2014 ", f.detail) : null)))))), /* @__PURE__ */ React.createElement("details", { style: { marginTop: 18 } }, /* @__PURE__ */ React.createElement("summary", { style: { cursor: "pointer", fontSize: 12.5, fontWeight: 600 } }, "Schedule history"), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10 } }, /* @__PURE__ */ React.createElement(ScheduleHistoryCard, { schedule, onRestored: onScheduleRestored }))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 16, lineHeight: 1.5 } }, "Live checks run on this server. ", /* @__PURE__ */ React.createElement("b", null, "Ask the coach"), " sends a summary of your training, heart rate, HRV / resting HR, food log, weight and race goals to the Anthropic API (billed to the connected key)", ((_h = ov == null ? void 0 : ov.agent) == null ? void 0 : _h.connected) ? `; model ${ov.agent.model}` : "", ".", " ", /* @__PURE__ */ React.createElement("b", null, "Export prompt"), " sends nothing: you choose where to paste it. Coaching, not medical advice.")), exporting && /* @__PURE__ */ React.createElement(CoachExportModal, { request: exporting, onClose: () => setExporting(null) }), goalEditor && /* @__PURE__ */ React.createElement(Modal, { title: `Goal for ${goalEditor.race.notes || "race"}`, icon: ICONS.trophy, iconColor: gold, onClose: () => setGoalEditor(null), maxWidth: 620 }, /* @__PURE__ */ React.createElement(RaceGoalFields, { form: goalEditor.form, setForm: (fn) => setGoalEditor((g) => ({ ...g, form: fn(g.form) })) }), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, marginTop: 14 } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-primary",

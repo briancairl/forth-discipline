@@ -123,6 +123,18 @@ class CoachApiTests(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/api/schedule/history/version?id={before['id']}")[1]["schedule"], mine)
         self.assertEqual(self.call("POST", "/api/schedule/history/restore", {"id": "nope"})[0], 404)
 
+    def test_export_prompt(self):
+        reviews = len(self.call("GET", "/api/coach")[1]["history"])
+        st, out = self.call("POST", "/api/coach/export", {"stance": "aggressive", "days": 14, "tzOffsetMin": 300})
+        self.assertEqual((st, out["days"]), (200, 14))
+        self.assertTrue(out["filename"].endswith(".md"))
+        self.assertIn("AGGRESSIVE", out["text"])
+        self.assertIn("Ironman 70.3 Lake Town", out["text"])
+        self.assertEqual(self.call("POST", "/api/coach/export", {"days": "all"})[1]["days"], 28)
+        self.assertEqual(self.call("POST", "/api/coach/export", ["x"])[0], 400)
+        self.assertEqual(self.req(None, "POST", "/api/coach/export", {})[0].status, 401)
+        self.assertEqual(len(self.call("GET", "/api/coach")[1]["history"]), reviews)   # an export isn't a review
+
     def test_answers(self):
         st, out = self.call("POST", "/api/coach/answer", {"question": "Hilly course?", "answer": "Yes, 1200 m"})
         self.assertEqual(st, 200)

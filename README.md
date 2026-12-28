@@ -265,6 +265,15 @@ bricks count as one effort). Each model is only used once it's accurate:
 until then the app's standard model fills in, and the card shows what's
 still missing. Race Training Mode switches over by itself as soon as it can.
 
+## Coaching from your own AI agent
+
+Coach → **Export prompt** turns your recent training into one prompt you can
+copy or download and paste into any AI agent, so you get coaching feedback
+without paying for API tokens. It covers the last 14, 28 or 42 days session
+by session, 12 weeks of totals, recovery, food, weight, races and the coming
+plan, and asks the agent for specific changes to your sessions. The app
+doesn't send it anywhere; it's personal data, so mind where you paste it.
+
 ## Calendar export
 
 Planned sessions and races can go to **Google Calendar** (Setup → Calendar
